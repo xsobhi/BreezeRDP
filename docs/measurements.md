@@ -20,7 +20,7 @@ Relevant protocol references include Microsoft's [connection sequence](https://l
 ## Display path
 
 1. After authentication, a capture worker opens the primary screen. It scales frames to the chosen profile. A single latest snapshot replaces any snapshot the encoder hasn't consumed.
-2. The damage tracker compares tile rows against the last pixels handed to IronRDP. The first update covers every tile, including black areas. Adjacent dirty tiles share a rectangle. A new snapshot discards the old rectangle list and resumes scanning at the last delivery position.
+2. The damage tracker compares tile rows against the last pixels handed to IronRDP. The first update covers every tile, including black areas. Adjacent dirty tiles share a rectangle. When all the tiles have been sent at least once, the sender trims unchanged rows and four-pixel columns to keep small text edits small on the wire. A full refresh resets the sweep to the top left. A new snapshot discards the old rectangle list and resumes scanning at the last delivery position.
 3. The sender measures bytes accepted by the TCP socket after TLS framing. It charges the next update for those bytes at the current target rate. TCP buffers and RDP control traffic can produce bursts. Socket acceptance does not prove a client has displayed the pixels.
 4. The host requests network measurements once a second. When the client supports them, observed bandwidth and the difference between current and minimum round-trip time influence capture frequency, rectangle width and pacing. A 65 ms rise above the minimum reduces the target rate by one third. This threshold is a starting point for testing.
 5. The viewer processes incoming RDP traffic and submits mouse and key events separately from image updates. It sends key and button releases when the window loses focus. The server discards input in view-only mode.
@@ -34,17 +34,19 @@ cargo test --locked --release shaped_link -- --nocapture
 
 The tests use ephemeral TLS certificates, random session passwords, loopback sockets, a synthetic 640×384 desktop and an in-memory input recorder. They need no interactive desktop. The simulated connection places a FIFO queue in each direction and limits delivery to 64,000 bytes/s with 50 ms one-way propagation. The edit changes a 48×16 patch crossing a tile boundary.
 
-One Windows release run yielded these measurements.
+The baseline in commit `07e7270` sent 2,058 bytes for the edit. The same test sent 510 bytes with margin trimming, a 75% reduction for this particular patch. One Windows release run with trimming yielded the following measurements.
 
 | Measurement | Loopback, balanced | Simulated 512 kbit/s, slow |
 | --- | ---: | ---: |
-| Host bytes through first desktop, including handshake | 32,956 | 33,689 |
+| Host bytes through first desktop, including handshake | 32,959 | 33,688 |
 | Host bytes during 130 ms after identical snapshot | 0 | 0 |
-| Host bytes for the edit | 2,058 | 2,058 |
-| Edit submitted to changed pixel decoded | 1.1 ms | 102.0 ms |
+| Host bytes for the edit | 510 | 510 |
+| Edit submitted to changed pixel decoded | 0.44 ms | 62.7 ms |
 
-The host measured a 125 ms round-trip time on the simulated path. Scheduling and serialization add to the configured propagation delay. The byte counts cover server-to-client TCP payload, including TLS overhead. The short idle sample excludes later periodic network probes. Certificate and timer variation can change the results.
+The host measured a 124 ms round-trip time on the simulated path. Scheduling and serialization add to the configured propagation delay. The byte counts cover server-to-client TCP payload, including TLS overhead. The short idle sample excludes later periodic network probes. Certificate and timer variation can change the results.
 
 The edit timing starts when the host publishes its changed image. It excludes user input transit, physical screen capture, compositor presentation and monitor refresh. These are individual observations on a synthetic workload. The tests have no packet loss model, video workload, or side-by-side measurement of xrdp or Windows.
+
+The Linux desktop test in `tests/desktop.sh` starts two Xvfb servers. A fixture on the first changes color in response to a click and a key press. The second runs the viewer and checks its pixels before and after each interaction. This exercises the graphical applications in separate displays without driving a user's real keyboard or mouse.
 
 For a separate local display check, run `breezerdp check --roundtrip` from an unlocked desktop. It captures the actual primary monitor, connects a temporary local viewer with input disabled, waits for decoded updates covering every pixel, prints aggregate counts and closes. No files are recorded. The displayed time includes connection setup and first-frame pacing.

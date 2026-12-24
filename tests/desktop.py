@@ -1,0 +1,114 @@
+"""Exercise two separately running desktop apps in isolated Xvfb sessions."""
+import contextlib
+import os
+import pathlib
+import secrets
+import subprocess
+import sys
+import time
+
+import pexpect
+from PIL import ImageGrab
+
+BINARY = str(pathlib.Path("target/release/breezerdp").resolve())
+
+
+def fixture():
+    # Paint the host's whole display. Each kind of input changes its color.
+    import tkinter as tk
+
+    window = tk.Tk()
+    window.overrideredirect(True)
+    window.geometry("1024x768+0+0")
+    window.configure(bg="#194db5")
+    label = tk.Label(window, text="BreezeRDP input fixture", fg="#ffffff", bg="#121212")
+    label.pack()
+    window.bind("<ButtonPress-1>", lambda e: window.configure(bg="#bd362d"))
+    window.bind("<KeyPress-a>", lambda e: window.configure(bg="#23ae58"))
+    window.after(100, window.focus_force)
+    window.mainloop()
+
+
+def xdo(*args):
+    return subprocess.check_output(["xdotool", *args], text=True, timeout=4).strip()
+
+
+def wait_for_window(name):
+    for _ in range(100):
+        try:
+            return xdo("search", "--onlyvisible", "--name", name).splitlines()[0]
+        except (subprocess.CalledProcessError, IndexError):
+            time.sleep(0.1)
+    raise RuntimeError(f"No window matching {name}")
+
+
+def expect_color(child, point, expected):
+    end = time.monotonic() + 10
+    last = None
+    while time.monotonic() < end:
+        if not child.isalive():
+            raise RuntimeError("The viewer exited unexpectedly")
+        image = ImageGrab.grab(xdisplay=os.environ["DISPLAY"])
+        last = image.getpixel(point)[:3]
+        if max(abs(x - y) for x, y in zip(expected, last)) < 30:
+            return
+        time.sleep(0.12)
+    raise RuntimeError(f"Expected {expected} at {point} but saw {last}")
+
+
+def exercise(viewer, title):
+    window = wait_for_window(title)
+    xdo("windowmove", window, "0", "0")
+    xdo("windowfocus", window)
+    point = (230, 160)
+    expect_color(viewer, point, (25, 77, 181))
+    xdo("mousemove", "--window", window, "230", "160")
+    xdo("mousedown", "1")
+    time.sleep(0.18)
+    xdo("mouseup", "1")
+    expect_color(viewer, point, (189, 54, 45))
+    xdo("keydown", "a")
+    time.sleep(0.18)
+    xdo("keyup", "a")
+    expect_color(viewer, point, (35, 174, 88))
+    print("Verified viewer pixels, native click, keyboard and updated pixels", flush=True)
+
+
+def run():
+    # The wrapper owns both displays. Never run on an existing desktop.
+    host_env = dict(os.environ, DISPLAY=os.environ["HOST_DISPLAY"], XAUTHORITY=os.environ["HOST_AUTH"])
+    if host_env["DISPLAY"] == os.environ["DISPLAY"] or not os.environ.get("CI"):
+        raise RuntimeError("Use tests/desktop.sh on an isolated CI runner")
+    password = secrets.token_hex(18)
+    with contextlib.ExitStack() as stack:
+        def spawn(command, args, env):
+            child = pexpect.spawn(command, args, env=env, encoding="utf-8", timeout=30, echo=False)
+            stack.callback(child.close, force=True)
+            return child
+
+        app = subprocess.Popen([sys.executable, __file__, "fixture"], env=host_env)
+        stack.callback(app.wait, timeout=5)
+        stack.callback(app.terminate)
+        time.sleep(1)
+        subprocess.run([BINARY, "check", "--roundtrip"], env=host_env, check=True, timeout=40)
+        host = spawn(BINARY, ["host", "--bind", "127.0.0.1:0", "--profile", "slow", "--control"], host_env)
+        host.expect("Set a temporary sharing password")
+        host.sendline(password)
+        host.expect(r"--port ([0-9]+) --pin ([a-f0-9]{64})")
+        port, pin = host.match.groups()
+        viewer = spawn(BINARY, ["connect", "127.0.0.1", "--pin", pin, "--port", port], os.environ.copy())
+        viewer.expect("RDP password")
+        viewer.sendline(password)
+        host.expect("Authenticated viewer connected")
+        exercise(viewer, "^BreezeRDP$")
+        viewer.close(force=True)
+        host.expect("Disconnected")
+        host.sendcontrol("c")
+        host.expect("Sharing stopped")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["fixture"]:
+        fixture()
+    else:
+        run()

@@ -37,7 +37,7 @@ The default bind address is `127.0.0.1:3390`. The app accepts specific loopback,
 
 Start with `slow` on a weak connection. Move up to `balanced` for clearer small text. A profile sets targets. Short bursts, control messages, hardware and the negotiated codec affect the actual rate. The viewer's own `--profile` changes the resolution it requests from hosts that honor client sizing. A BreezeRDP host selects the shared size.
 
-The host compares 64×64 tiles against the pixels already submitted to the encoder. It combines neighboring changes, replaces stale captures and paces later updates from actual socket writes and RDP network measurements. The viewer advertises RemoteFX and drawing orders. See [measurements and design](docs/measurements.md) for what was tested.
+The host compares 64×64 tiles against the pixels already submitted to the encoder. It combines neighboring changes and trims unchanged margins to four-pixel columns. It replaces stale captures and paces later updates using socket writes and RDP network measurements. The viewer advertises RemoteFX and drawing orders. See [measurements and design](docs/measurements.md) for what was tested.
 
 ## Connecting to an existing RDP server
 
@@ -48,6 +48,10 @@ breezerdp connect workstation.example.net --port 3389 --user alice --domain EXAM
 The viewer requires CredSSP and verifies the certificate against the machine's trusted roots by default. For a self-signed server, obtain the full SHA-256 leaf certificate fingerprint independently from the administrator and pass it as `--pin` followed by 64 hex digits. Pin mode trusts that exact certificate in place of CA, hostname and expiry checks. Automatic redirects are disabled.
 
 The viewer and host have been tested together. Full interactive sessions with native Windows Remote Desktop and third-party clients still need interoperability testing.
+
+## Getting a build
+
+Open [Desktop builds](https://github.com/xsobhi/BreezeRDP/actions/workflows/desktop.yml), select a successful run and download the artifact for your operating system. Extract the archive before running it. On macOS or Linux, restore execute permission with `chmod +x breezerdp`. The builds are unsigned.
 
 ## Building
 
@@ -71,7 +75,7 @@ The executable is in `target/release`. To make it available to all users on macO
 
 | Platform | Capture and input | Verification |
 | --- | --- | --- |
-| Windows | Windows Graphics Capture and standard desktop input | Built on Windows 11 x64. A nested RDP session produced a uniform 1920×1080 frame. Visible desktop content and OS input still need verification. Protocol tests used synthetic input and graphics. |
+| Windows | Windows Graphics Capture and standard desktop input | Built on Windows 11 x64. Captured a visible 1920×1080 desktop and decoded a 1024×576 version over an authenticated loopback session. Input tests use a test receiver. |
 | macOS | ScreenCaptureKit and Accessibility input | Requires Screen Recording permission and Accessibility for control. Pending hardware tests. |
 | Linux X11 | XCap and X11 input | Requires a graphical session. Pending hardware tests. |
 | Linux Wayland | Experimental view-only capture through the compositor or portal | Use X11 for control. Portal availability depends on the desktop. |

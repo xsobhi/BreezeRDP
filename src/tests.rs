@@ -257,7 +257,10 @@ async fn scenario(case: Case) -> Result<()> {
             delta,
             start.elapsed()
         );
-        ensure!(delta > 0 && delta < before);
+        ensure!(
+            delta > 0 && delta < 1200,
+            "Edit sent {delta} bytes instead of a tight rectangle"
+        );
         session
             .send(Some(vec![
                 Operation::MouseMove(MousePosition { x: 35, y: 42 }),
