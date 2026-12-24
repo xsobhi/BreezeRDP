@@ -65,7 +65,9 @@ async fn run() -> Result<()> {
         let mut drawn = vec![false; width * height];
         let mut remaining = drawn.len();
         while remaining > 0 {
-            let outputs = session.read().await?;
+            let outputs = session.read().await.context(
+                "Desktop stream ended before the first full image. Run breezerdp check on the host.",
+            )?;
             for output in &outputs {
                 if let ActiveStageOutput::GraphicsUpdate(rect) = output {
                     let right = usize::from(rect.right).min(width - 1);

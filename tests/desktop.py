@@ -10,7 +10,8 @@ import time
 import pexpect
 from PIL import ImageGrab
 
-BINARY = str(pathlib.Path("target/release/breezerdp").resolve())
+BIN_DIR = pathlib.Path(os.environ["TEST_ROOT"], "usr/bin")
+BINARY = str(BIN_DIR / "breezerdp")
 
 
 def fixture():
@@ -91,20 +92,36 @@ def run():
         stack.callback(app.terminate)
         time.sleep(1)
         subprocess.run([BINARY, "check", "--roundtrip"], env=host_env, check=True, timeout=40)
-        host = spawn(BINARY, ["host", "--bind", "127.0.0.1:0", "--profile", "slow", "--control"], host_env)
-        host.expect("Set a temporary sharing password")
-        host.sendline(password)
-        host.expect(r"--port ([0-9]+) --pin ([a-f0-9]{64})")
-        port, pin = host.match.groups()
-        viewer = spawn(BINARY, ["connect", "127.0.0.1", "--pin", pin, "--port", port], os.environ.copy())
-        viewer.expect("RDP password")
-        viewer.sendline(password)
-        host.expect("Authenticated viewer connected")
-        exercise(viewer, "^BreezeRDP$")
-        viewer.close(force=True)
-        host.expect("Disconnected")
-        host.sendcontrol("c")
+        args = ["--bind", "127.0.0.1:0", "--profile", "slow", "--control"]
+
+        def verify(host):
+            host.expect("Set a temporary sharing password")
+            host.sendline(password)
+            host.expect(r"--port ([0-9]+) --pin ([a-f0-9]{64})")
+            port, pin = host.match.groups()
+            viewer = spawn(BINARY, ["connect", "127.0.0.1", "--pin", pin, "--port", port], os.environ.copy())
+            viewer.expect("RDP password")
+            viewer.sendline(password)
+            host.expect("Authenticated viewer connected")
+            exercise(viewer, "^BreezeRDP$")
+            viewer.close(force=True)
+            host.expect("Disconnected")
+            host.sendcontrol("c")
+
+        host = spawn(BINARY, ["host", *args], host_env)
+        verify(host)
         host.expect("Sharing stopped")
+
+        # Start a separate display from a terminal with no desktop variables.
+        print("Checking a new headless session", flush=True)
+        env = os.environ.copy()
+        for key in ["DISPLAY", "XAUTHORITY", "HOST_DISPLAY", "HOST_AUTH"]:
+            env.pop(key, None)
+        session = spawn(str(BIN_DIR / "breezerdp-session"), [
+            *args, "--", sys.executable, __file__, "fixture"
+        ], env)
+        verify(session)
+        session.expect(pexpect.EOF, timeout=10)
 
 
 if __name__ == "__main__":

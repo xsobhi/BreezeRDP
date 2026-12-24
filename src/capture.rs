@@ -31,13 +31,31 @@ fn primary() -> Result<Monitor> {
 
 // Keep one native capture session open. In particular this avoids asking a
 // portal to select a screen again for every frame on Wayland.
-struct Stream {
+enum Stream {
+    Recording(Recording),
+    #[cfg(any(target_os = "linux", windows))]
+    Snapshot(Monitor),
+}
+
+struct Recording {
     recorder: xcap::VideoRecorder,
     frames: xcap::FrameReceiver,
 }
 
 impl Stream {
     fn new(display: &Monitor, _fps: u32) -> Result<Self> {
+        // XCap's continuous X11 recorder polls the root window even while
+        // the connection is backlogged. Pull at the negotiated pace instead.
+        #[cfg(target_os = "linux")]
+        if std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("x11")) {
+            return Ok(Self::Snapshot(display.clone()));
+        }
+        // With XCap's WGC feature off, capture_image uses GDI BitBlt.
+        // The default video recorder would still request DXGI here.
+        #[cfg(windows)]
+        if !cfg!(feature = "wgc") {
+            return Ok(Self::Snapshot(display.clone()));
+        }
         #[cfg(any(windows, target_os = "macos"))]
         let (recorder, frames) = display.video_recorder_with_options(
             xcap::VideoRecorderOptions::default()
@@ -45,18 +63,27 @@ impl Stream {
                 .channel_capacity(1)
                 .captures_cursor(false)
                 .output_size(xcap::OutputSize::Logical),
-        )?;
+        ).context("Unable to open the desktop. Unlock the session, keep any outer Remote Desktop session connected and allow screen recording.")?;
         #[cfg(target_os = "linux")]
         let (recorder, frames) = display.video_recorder()?;
         recorder
             .start()
             .context("Start screen capture in an unlocked graphical session")?;
-        Ok(Self { recorder, frames })
+        Ok(Self::Recording(Recording { recorder, frames }))
     }
 
     fn next(&self) -> Result<Option<RgbaImage>> {
         use std::sync::mpsc::RecvTimeoutError;
-        let frame = match self.frames.recv_timeout(Duration::from_millis(150)) {
+        let recording = match self {
+            #[cfg(any(target_os = "linux", windows))]
+            Self::Snapshot(display) => {
+                return Ok(Some(display.capture_image().context(
+                    "Cannot read the desktop. Keep the graphical session open, unlocked and visible.",
+                )?));
+            }
+            Self::Recording(recording) => recording,
+        };
+        let frame = match recording.frames.recv_timeout(Duration::from_millis(150)) {
             Ok(frame) => frame,
             Err(RecvTimeoutError::Timeout) => return Ok(None),
             Err(RecvTimeoutError::Disconnected) => {
@@ -69,7 +96,7 @@ impl Stream {
         Ok(Some(image))
     }
 }
-impl Drop for Stream {
+impl Drop for Recording {
     fn drop(&mut self) {
         let _ = self.recorder.stop();
     }
@@ -98,6 +125,7 @@ pub fn check() -> Result<()> {
         if let Some(image) = stream.next()? {
             if let Err(reason) = check_content(image.as_raw()) {
                 blank = Some(reason);
+                std::thread::sleep(Duration::from_millis(40));
                 continue;
             }
             println!(
@@ -193,6 +221,7 @@ fn capture_loop(
             // The first frame from a new compositor surface may be blank.
             if opened.elapsed() < Duration::from_secs(2) {
                 initial_blank = Some(image);
+                std::thread::sleep(Duration::from_millis(ms));
                 continue;
             }
             eprintln!("Warning: {reason}");
@@ -234,7 +263,7 @@ impl RdpServerDisplay for Display {
                     .name("capture".into())
                     .spawn(move || {
                         if let Err(e) = capture_loop(size, tx, interval) {
-                            eprintln!("Capture stopped: {e}");
+                            eprintln!("Capture stopped: {e:#}");
                         }
                     })
                     .map_err(|e| ServerError::io("Capture thread", e))?;

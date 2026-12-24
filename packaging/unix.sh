@@ -4,6 +4,7 @@ set -euo pipefail
 binary="$PWD/target/release/breezerdp"
 version=$("$binary" --version | awk '{print $2}')
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+src="$PWD/packaging"
 dest="$PWD/package"
 mkdir -p "$dest"
 work=$(mktemp -d)
@@ -21,6 +22,8 @@ case "$(uname -s)" in
     cd "$work"
     mkdir -p root/DEBIAN root/usr/bin debian
     install -m 755 "$binary" root/usr/bin/breezerdp
+    install -m 755 "$src/breezerdp-session" root/usr/bin/breezerdp-session
+    cp root/usr/bin/breezerdp-session "$dest/"
     printf "Source: breezerdp\n\nPackage: breezerdp\nArchitecture: any\n" > debian/control
     deps=$(dpkg-shlibdeps -O root/usr/bin/breezerdp | sed -n 's/^shlibs:Depends=//p')
     [[ -n "$deps" ]]
@@ -32,6 +35,7 @@ Architecture: $arch
 Section: net
 Priority: optional
 Depends: $deps, libx11-6, libxcursor1, libxkbcommon0
+Suggests: xvfb, xauth, dbus-daemon, xfce4
 Description: Interactive RDP host and desktop viewer
  Shares an active desktop with one authenticated viewer over a private network.
 EOF
@@ -40,6 +44,7 @@ EOF
     dpkg-deb --extract "$deb" verify
     cmp "$binary" verify/usr/bin/breezerdp
     verify/usr/bin/breezerdp --version
+    verify/usr/bin/breezerdp-session --help
     ;;
   *) echo "Unsupported system" >&2; exit 1 ;;
 esac

@@ -47,6 +47,8 @@ The host measured a 124 ms round-trip time on the simulated path. Scheduling and
 
 The edit timing starts when the host publishes its changed image. It excludes user input transit, physical screen capture, compositor presentation and monitor refresh. These are individual observations on a synthetic workload. The tests have no packet loss model, video workload, or side-by-side measurement of xrdp or Windows.
 
-The Linux desktop test in `tests/desktop.sh` starts two Xvfb servers. A fixture on the first changes color in response to a click and a key press. The second runs the viewer and checks its pixels before and after each interaction. This exercises the graphical applications in separate displays without driving a user's real keyboard or mouse.
+The Linux desktop test in `tests/desktop.sh` starts two Xvfb servers. A fixture on the first changes color in response to a click and a key press. The second runs the viewer and checks its pixels before and after each interaction. The test repeats with the virtual session launcher and a new display. Both passes use a small Tk application. They do not test the full Xfce environment or physical input devices.
+
+In an X11 session identified by `XDG_SESSION_TYPE=x11`, BreezeRDP requests each image at the current capture rate. This avoids continuously capturing the root window while the encoder is waiting for network capacity. Wayland keeps a single capture stream open to avoid repeated portal requests.
 
 For a separate local display check, run `breezerdp check --roundtrip` from an unlocked desktop. It captures the actual primary monitor, connects a temporary local viewer with input disabled, waits for decoded updates covering every pixel, prints aggregate counts and closes. No files are recorded. The displayed time includes connection setup and first-frame pacing.

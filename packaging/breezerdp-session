@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# A foreground X11 session for an already signed-in, unprivileged user.
+set -euo pipefail
+
+if [[ ${1:-} == --help ]]; then
+    echo 'Usage: breezerdp-session [host options] [-- desktop-command [args...]]'
+    echo 'Starts a separate virtual display with Xfce by default. Ctrl+C ends the session.'
+    echo 'Example: breezerdp-session --profile slow --bind 192.168.1.25:3390 --control'
+    exit 0
+fi
+if (( EUID == 0 )); then
+    echo 'Start the session as an ordinary desktop user.' >&2
+    exit 1
+fi
+
+host=()
+size=1600x900
+while (($#)); do
+    if [[ $1 == -- ]]; then
+        shift
+        break
+    fi
+    case "$1:${2:-}" in
+        --profile:slow|--profile=slow:*) size=1024x768 ;;
+    esac
+    host+=("$1")
+    shift
+done
+if (($# == 0)); then set -- xfce4-session; fi
+cli="$(dirname -- "$0")/breezerdp"
+if [[ ! -x "$cli" ]]; then cli=breezerdp; fi
+for program in xvfb-run Xvfb xauth dbus-run-session "$cli" "$1"; do
+    if ! command -v -- "$program" >/dev/null; then
+        echo "Missing command: $program. See the Linux session instructions." >&2
+        exit 1
+    fi
+done
+
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS SESSION_MANAGER
+export XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb
+# Keep the desktop and host on a private X display, with a session bus of
+# their own. Arguments stay separate so no shell evaluates host settings.
+exec xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp -noreset" \
+    dbus-run-session -- bash -c '
+    set -u
+    cli=$1
+    count=$2
+    shift 2
+    host=("${@:1:count}")
+    shift "$count"
+    "$@" </dev/null &
+    desktop=$!
+    "$cli" host "${host[@]}" </dev/tty &
+    server=$!
+    cleanup() {
+        kill "$server" "$desktop" 2>/dev/null || true
+    }
+    trap cleanup EXIT
+    trap "exit 130" INT HUP TERM
+    wait -n "$server" "$desktop"
+' breezerdp-session "$cli" "${#host[@]}" "${host[@]}" "$@"
