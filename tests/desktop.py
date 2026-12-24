@@ -3,6 +3,9 @@ import contextlib
 import os
 import pathlib
 import secrets
+import select
+import socket
+import threading
 import subprocess
 import sys
 import time
@@ -85,6 +88,44 @@ def exercise(host, viewer, title):
     print("Verified viewer pixels, native click, keyboard and updated pixels", flush=True)
 
 
+def relay(listener, port, drop):
+    # Break the first transport without touching the actual host or desktop.
+    for attempt in range(2):
+        downstream, _ = listener.accept()
+        with downstream, socket.create_connection(("127.0.0.1", int(port))) as upstream:
+            while attempt or not drop.is_set():
+                ready, _, _ = select.select([downstream, upstream], [], [], 0.05)
+                for src in ready:
+                    try:
+                        data = src.recv(65536)
+                        if not data:
+                            return
+                        (downstream if src is upstream else upstream).sendall(data)
+                    except OSError:
+                        return
+
+
+def launch_gui(spawn):
+    gui = spawn(BINARY, [], dict(os.environ, WINIT_X11_SCALE_FACTOR="1"))
+    win = wait_for_window("^BreezeRDP - Remote Desktop$")
+    xdo("windowmove", win, "0", "0")
+    xdo("windowfocus", win)
+    expect_color(gui, (90, 517), (28, 85, 211))
+    return gui, win
+
+
+def click(win, x, y):
+    xdo("mousemove", "--window", win, str(x), str(y))
+    time.sleep(0.1)
+    xdo("click", "1")
+    time.sleep(0.1)
+
+
+def enter(value):
+    subprocess.run(["xdotool", "type", "--delay", "15", "--file", "-"],
+                   input=value, text=True, timeout=8, check=True)
+
+
 def run():
     # The wrapper owns both displays. Never run on an existing desktop.
     host_env = dict(os.environ, DISPLAY=os.environ["HOST_DISPLAY"], XAUTHORITY=os.environ["HOST_AUTH"])
@@ -104,16 +145,31 @@ def run():
         subprocess.run([BINARY, "check", "--roundtrip"], env=host_env, check=True, timeout=40)
         args = ["--bind", "127.0.0.1:0", "--profile", "slow", "--control"]
 
-        def verify(host):
+        def verify(host, gui_test=False):
             host.expect("Set a temporary sharing password")
             host.sendline(password)
             host.expect(r"--port ([0-9]+) --pin ([a-f0-9]{64})")
             port, pin = host.match.groups()
-            viewer = spawn(BINARY, ["connect", "127.0.0.1", "--pin", pin, "--port", port], os.environ.copy())
+            listener = stack.enter_context(socket.socket())
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            drop = threading.Event()
+            worker = threading.Thread(target=relay, args=(listener, port, drop), daemon=True)
+            worker.start()
+            viewer = spawn(BINARY, ["connect", "127.0.0.1", "--pin", pin, "--port",
+                                    str(listener.getsockname()[1]), "--reconnect"], os.environ.copy())
             viewer.expect("RDP password")
             viewer.sendline(password)
             host.expect("Authenticated viewer connected")
+            viewer.expect("Desktop ready")
             exercise(host, viewer, "^BreezeRDP$")
+            drop.set()
+            viewer.expect("Reconnecting 1/3")
+            host.expect("Disconnected")
+            host.expect("sharing 1024 x 768")
+            viewer.expect("Desktop ready")
+            expect_color(viewer, (230, 160), (35, 174, 88))
+            print("Verified automatic recovery after a network interruption", flush=True)
             viewer.close(force=True)
             host.expect("Disconnected")
 
@@ -128,10 +184,29 @@ def run():
             print("Verified resized input and desktop continuity after reconnect", flush=True)
             again.close(force=True)
             host.expect("Disconnected")
+            if gui_test:
+                gui, win = launch_gui(spawn)
+                click(win, 120, 195)
+                enter(f"breezerdp connect 127.0.0.1 --port {port} --pin {pin}")
+                click(win, 400, 260)
+                enter(password)
+                click(win, 140, 517)
+                host.expect("Authenticated viewer connected")
+                child = wait_for_window("^BreezeRDP$")
+                xdo("windowmove", child, "0", "0")
+                expect_color(gui, (230, 160), (35, 174, 88))
+                xdo("windowraise", win)
+                xdo("windowfocus", win)
+                expect_color(gui, (95, 235), (179, 42, 52))
+                click(win, 95, 235)
+                host.expect("Disconnected")
+                expect_color(gui, (90, 517), (28, 85, 211))
+                gui.close(force=True)
+                print("Verified graphical login, private password pipe and disconnect", flush=True)
             host.sendcontrol("c")
 
         host = spawn(BINARY, ["host", *args], host_env)
-        verify(host)
+        verify(host, gui_test=True)
         host.expect("Sharing stopped")
 
         # Start a separate display from a terminal with no desktop variables.

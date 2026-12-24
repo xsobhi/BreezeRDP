@@ -169,6 +169,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
             password,
             Recorder(keys),
             display,
+            &host::Control::default(),
         ))
         .await
     };

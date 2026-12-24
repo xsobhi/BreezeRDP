@@ -7,10 +7,14 @@
     <MediaTemplate EmbedCab="yes" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/xsobhi/BreezeRDP" />
     <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder" />
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="BREEZEDIR" Name="BreezeRDP">
           <Component Id="BreezeCLI" Guid="be0ece3f-aa39-48d5-b311-449b54fd02b9" Win64="yes">
-            <File Id="BreezeExe" Source="$(var.Binary)" KeyPath="yes" />
+            <File Id="BreezeExe" Source="$(var.Binary)" KeyPath="yes">
+              <Shortcut Id="BreezeMenu" Directory="ProgramMenuFolder" Name="BreezeRDP"
+                        WorkingDirectory="BREEZEDIR" Arguments="gui" Advertise="yes" />
+            </File>
             <Environment Id="BreezePath" Action="set" Name="PATH" Part="last"
                          System="yes" Value="[BREEZEDIR]" Permanent="no" />
           </Component>

@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::{client::TlsStream, rustls::pki_types::ServerName};
 
+#[derive(Clone)]
 pub struct Options {
     pub host: String,
     pub port: u16,
@@ -117,6 +118,14 @@ fn framebuffer(size: conn::DesktopSize) -> Result<DecodedImage> {
     ))
 }
 
+#[derive(Debug)]
+pub struct SocketOpen;
+impl std::fmt::Display for SocketOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not reach the computer. Check the address and port.")
+    }
+}
+
 pub struct Session {
     activation: conn::connection_activation::ConnectionActivationFactory,
     refresh: bool,
@@ -138,7 +147,7 @@ async fn handshake(options: Options) -> Result<Session> {
     let tls = auth::connector(options.pin)?;
     let tcp = TcpStream::connect((name.as_str(), options.port))
         .await
-        .context("TCP connection")?;
+        .context(SocketOpen)?;
     tcp.set_nodelay(true)?;
     let display = ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new()));
     let channels = ironrdp_dvc::DrdynvcClient::new().with_dynamic_channel(display);

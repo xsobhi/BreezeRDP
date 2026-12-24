@@ -1,11 +1,15 @@
 use crate::Profile;
-use crate::{client::Session, input::scan};
+use crate::{
+    client::{self, Options, Session},
+    input::scan,
+};
 use anyhow::Result;
 use ironrdp_input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_session::ActiveStageOutput;
 use minifb::{KeyRepeat, MouseButton as Button, MouseMode, ScaleMode, Window, WindowOptions};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 // Use the very same integer viewport for rendering and input. Platforms
 // differ in how they align a letterboxed image in the window.
@@ -156,15 +160,36 @@ impl Damage {
     }
 }
 
-pub async fn show(mut session: Session, profile: Profile, fixed_size: bool) -> Result<()> {
-    let (mut w, mut h) = (
-        session.image.width() as usize,
-        session.image.height() as usize,
-    );
+fn interrupted(error: &anyhow::Error) -> bool {
+    use std::io::{Error, ErrorKind::*};
+    error.downcast_ref::<Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            UnexpectedEof
+                | ConnectionAborted
+                | ConnectionReset
+                | BrokenPipe
+                | TimedOut
+                | NotConnected
+        )
+    })
+}
+
+pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Result<()> {
+    let profile = options.profile;
+    let retry = if reconnect && options.pin.is_some() {
+        let secret = Zeroizing::new(std::mem::take(&mut options.password));
+        let template = options.clone();
+        options.password = secret.to_string();
+        Some((template, secret))
+    } else {
+        None
+    };
+    let mut session = client::connect(options).await?;
     let mut window = Window::new(
         "BreezeRDP",
-        w,
-        h,
+        session.image.width() as usize,
+        session.image.height() as usize,
         WindowOptions {
             resize: true,
             scale_mode: ScaleMode::Stretch,
@@ -172,6 +197,65 @@ pub async fn show(mut session: Session, profile: Profile, fixed_size: bool) -> R
         },
     )?;
     window.set_target_fps(0);
+    let mut attempts = 0u32;
+    loop {
+        let failure = match show(&mut window, &mut session, profile, fixed_size).await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let Some((template, secret)) = &retry else {
+            return Err(failure);
+        };
+        if !window.is_open() || !interrupted(&failure) || attempts >= 3 {
+            return Err(failure);
+        }
+        drop(session);
+        loop {
+            attempts += 1;
+            window.set_title(&format!("BreezeRDP    Reconnecting {attempts}/3"));
+            eprintln!("Reconnecting {attempts}/3");
+            let next = async {
+                tokio::time::sleep(Duration::from_secs(1 << attempts)).await;
+                let mut target = template.clone();
+                target.password = secret.to_string();
+                client::connect(target).await
+            };
+            let mut next = Box::pin(next);
+            let result = loop {
+                tokio::select! {
+                    r=&mut next=>break r,
+                    _=tokio::time::sleep(Duration::from_millis(32))=>{
+                        window.update_with_buffer(&[0x102436; 64],8,8)?;
+                        if !window.is_open() {return Ok(());}
+                    }
+                }
+            };
+            match result {
+                Ok(new_session) => {
+                    window.set_title("BreezeRDP");
+                    session = new_session;
+                    break;
+                }
+                // Retry a failed socket open only. A peer that rejects TLS
+                // or authentication must never be given a second attempt.
+                Err(e) if attempts < 3 && e.is::<client::SocketOpen>() => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+async fn show(
+    window: &mut Window,
+    session: &mut Session,
+    profile: Profile,
+    fixed_size: bool,
+) -> Result<()> {
+    let (mut w, mut h) = (
+        session.image.width() as usize,
+        session.image.height() as usize,
+    );
+    eprintln!("Desktop ready");
     let mut pixels = Vec::new();
     let mut canvas = (0usize, 0usize);
     let mut tick = tokio::time::interval(Duration::from_millis(12));
@@ -221,7 +305,7 @@ pub async fn show(mut session: Session, profile: Profile, fixed_size: bool) -> R
                     } else { pending=None; }
                 }
                 if window.is_active() {
-                    session.send(Some(actions(&window,w,h))).await?;
+                    session.send(Some(actions(window,w,h))).await?;
                     focused=true;
                 } else if focused {
                     session.send(None).await?;
@@ -230,7 +314,19 @@ pub async fn show(mut session: Session, profile: Profile, fixed_size: bool) -> R
             }
         }
     }
-    session.close().await
+    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+    Ok(())
+}
+
+#[test]
+fn retry_only_on_transport_loss() {
+    assert!(interrupted(
+        &std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()
+    ));
+    assert!(!interrupted(&anyhow::anyhow!("Server closed the session")));
+    assert!(!interrupted(
+        &std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()
+    ));
 }
 
 #[test]

@@ -10,17 +10,48 @@ mkdir -p "$dest"
 work=$(mktemp -d)
 case "$(uname -s)" in
   Darwin)
-    mkdir -p "$work/root/usr/local/bin"
-    install -m 755 "$binary" "$work/root/usr/local/bin/breezerdp"
+    app="$work/root/Applications/BreezeRDP.app/Contents"
+    mkdir -p "$work/root/usr/local/bin" "$app/MacOS"
+    install -m 755 "$binary" "$app/MacOS/breezerdp"
+    ln -s /Applications/BreezeRDP.app/Contents/MacOS/breezerdp "$work/root/usr/local/bin/breezerdp"
+    cat > "$app/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>breezerdp</string>
+  <key>CFBundleName</key><string>BreezeRDP</string>
+  <key>CFBundleIdentifier</key><string>com.github.xsobhi.breezerdp</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+EOF
+    plutil -lint "$app/Info.plist"
+    codesign --force --sign - "$work/root/Applications/BreezeRDP.app"
+    codesign --verify "$work/root/Applications/BreezeRDP.app"
     pkg="$dest/BreezeRDP-$version-$(uname -m).pkg"
     pkgbuild --root "$work/root" --identifier com.github.xsobhi.breezerdp \
       --version "$version" --install-location / --ownership recommended "$pkg"
     pkgutil --payload-files "$pkg" | grep 'usr/local/bin/breezerdp$'
+    pkgutil --payload-files "$pkg" | grep 'Applications/BreezeRDP.app/Contents/MacOS/breezerdp$'
     ;;
   Linux)
     arch=$(dpkg --print-architecture)
     cd "$work"
-    mkdir -p root/DEBIAN root/usr/bin debian
+    mkdir -p root/DEBIAN root/usr/bin debian root/usr/share/applications
+    cat > root/usr/share/applications/breezerdp.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=BreezeRDP
+Comment=Share your desktop or connect to a remote computer
+Exec=/usr/bin/breezerdp gui
+Icon=preferences-desktop-remote-desktop
+Terminal=false
+Categories=Network;RemoteAccess;
+EOF
     install -m 755 "$binary" root/usr/bin/breezerdp
     install -m 755 "$src/breezerdp-session" root/usr/bin/breezerdp-session
     cp root/usr/bin/breezerdp-session "$dest/"

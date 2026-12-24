@@ -2,9 +2,23 @@
 
 A small RDP host and desktop viewer for working over a limited connection. One Rust binary can share the primary monitor of a signed-in user, open a resizable viewer, or check local screen capture.
 
-**Experimental.** By default the host mirrors the current desktop. Linux also has an optional virtual desktop launcher. Anyone at the host can see the same screen. The host has no separate login session, lock-screen access, background service or unattended startup. Use it with a trusted peer over a private network or VPN.
+By default the host mirrors the current desktop. Linux also has an optional virtual desktop launcher. Anyone at the host can see the same screen. The host has no separate login session, lock-screen access, background service or unattended startup. Use it with a trusted peer over a private network or VPN.
 
 ## Try it on two computers
+
+Download the [latest release](https://github.com/xsobhi/BreezeRDP/releases/latest) on both computers. Open BreezeRDP from the Start menu, Applications or the Linux application menu. You can also double-click the extracted Windows executable or run `breezerdp gui`. The connection window renders on the CPU.
+
+1. Choose **Share this desktop** on the host. Enter its private LAN or VPN address. Leave the port at 3390. For a weak connection, choose **Slow**. Leave mouse and keyboard control off for the first test.
+2. Enter a new sharing password of at least 12 characters. Choose **Start sharing**. The app checks capture and shows an invitation after it starts listening.
+3. Choose **Copy invitation**. Send it through a trusted channel and give the viewer the password separately.
+4. On the other computer, paste the invitation into **Computer**. Check the certificate pin with the host. Enter the password, select **Slow** if needed, and choose **Connect**.
+5. The host can see the connected address, round-trip time and outgoing traffic. Choose **Stop sharing** to end the session and invalidate the invitation. Closing the launcher stops its host or viewer.
+
+The default address `127.0.0.1` works locally. If you already have SSH access to the host, you can leave that address in both apps. Run `ssh -N -L 127.0.0.1:3390:127.0.0.1:3390 user@host` on the laptop, substituting your SSH account and host. Keep the tunnel open while connected.
+
+**Reconnect after a network interruption** is optional and requires a certificate pin. The viewer keeps the password in memory for that session and can reconnect to the same pinned host up to three times. It stops on certificate or logon errors. A restarted host needs a new invitation. The equivalent command-line option is `connect --reconnect` together with `--pin`.
+
+## Command line
 
 Use a terminal on each machine. On Windows, run `.\breezerdp.exe` in the folder containing the executable. On macOS or Linux, use `./breezerdp` or install it on your PATH.
 
@@ -16,7 +30,7 @@ Use a terminal on each machine. On Windows, run `.\breezerdp.exe` in the folder 
    ```
 
 3. Set a unique temporary password when prompted. Use at least 12 characters. Keep your OS password separate. The host prints a viewer command that contains a SHA-256 certificate fingerprint. Send that command over a trusted channel.
-4. On the viewer, run the printed command and enter the temporary password when prompted. The viewer opens the remote screen in a window. The host prints estimated round-trip time and outgoing throughput every ten seconds.
+4. On the viewer, run the printed command and enter the temporary password when prompted. The viewer opens the remote screen in a window. The host prints estimated round-trip time and outgoing throughput every three seconds.
 5. Close the viewer to disconnect. Press **Ctrl+C on the host** to end sharing and invalidate the temporary certificate. Until then, another connection with the same credentials can take its turn.
 
 For remote keyboard and mouse control, start the host with `--control`. A connected user can then operate applications as the local user. Run it from an ordinary user account. Keep the terminal visible. Stop sharing before opening private documents or entering sensitive information.
@@ -90,12 +104,12 @@ The viewer and host have been tested together. A local Windows test verified the
 
 ## Getting a build
 
-Get a packaged build from [Releases](https://github.com/xsobhi/BreezeRDP/releases). For a specific commit, open [Desktop builds](https://github.com/xsobhi/BreezeRDP/actions/workflows/desktop.yml), select a successful run and download the artifact for your operating system. Extract the archive before running it. The builds are unsigned. Each contains a portable executable and an optional installer for all users.
+Get a packaged build from [Releases](https://github.com/xsobhi/BreezeRDP/releases). For a specific commit, open [Desktop builds](https://github.com/xsobhi/BreezeRDP/actions/workflows/desktop.yml), select a successful run and download the artifact for your operating system. Extract the archive before running it. The installers are unsigned. The Windows ZIP includes a portable build and the MSI.
 
 | Platform | System-wide installation |
 | --- | --- |
-| Windows x64 | Run the `.msi` and open a new terminal. It installs in Program Files and adds BreezeRDP to the machine PATH. |
-| macOS | Open the `.pkg` for the matching architecture. It installs `/usr/local/bin/breezerdp`. macOS may block unsigned packages. You can also build from source. |
+| Windows x64 | Run the `.msi` and launch BreezeRDP from Start. It installs in Program Files and adds BreezeRDP to the machine PATH. |
+| macOS | Open the `.pkg` for the matching architecture. It installs `/Applications/BreezeRDP.app` and `/usr/local/bin/breezerdp`. macOS may block unsigned packages. You can also build from source. |
 | Ubuntu 24.04 x64 | In the extracted directory, run `sudo apt install ./breezerdp_*_amd64.deb` to install `/usr/bin/breezerdp` and its dependencies. |
 
 Run the installed command as your normal desktop user. The installers do not start a host or change firewall settings. For portable use on macOS and Linux, restore execute permission with `chmod +x breezerdp`.
@@ -135,4 +149,4 @@ No UDP transport, AVC/H.264 graphics pipeline, audio, clipboard, printer or driv
 
 ## Project components
 
-[BreezeRDP uses IronRDP](https://github.com/Devolutions/IronRDP) for RDP protocol handling, [XCap](https://github.com/nashaofu/xcap) for screen capture, [Enigo](https://github.com/enigo-rs/enigo) for local input and [minifb](https://github.com/emoon/rust_minifb) for the viewer. Cargo.lock records the dependency versions. The repository contains no Microsoft binaries or extracted implementation code.
+[BreezeRDP uses IronRDP](https://github.com/Devolutions/IronRDP) for RDP protocol handling, [XCap](https://github.com/nashaofu/xcap) for screen capture, [Enigo](https://github.com/enigo-rs/enigo) for local input [egui](https://github.com/emilk/egui) with a software renderer for the launcher and [minifb](https://github.com/emoon/rust_minifb) for the viewer. Cargo.lock records the dependency versions. The repository contains no Microsoft binaries or extracted implementation code.

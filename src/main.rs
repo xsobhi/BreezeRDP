@@ -2,6 +2,7 @@ mod auth;
 mod capture;
 mod client;
 mod delta;
+mod desktop;
 mod diagnostics;
 mod host;
 mod input;
@@ -20,11 +21,13 @@ use std::net::SocketAddr;
 #[command(version, about = "Share your desktop or connect to an RDP host")]
 struct Args {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the desktop connection and sharing window
+    Gui,
     /// Open Microsoft's built-in Remote Desktop Connection on Windows
     #[cfg(windows)]
     Mstsc(native::WindowsClient),
@@ -50,6 +53,11 @@ enum Command {
         /// Keep the negotiated pixel size when resizing the viewer window
         #[arg(long)]
         fixed_size: bool,
+        /// Retry a dropped connection to the same pinned host up to three times
+        #[arg(long, requires = "pin")]
+        reconnect: bool,
+        #[arg(long, hide = true)]
+        password_stdin: bool,
         #[arg(long, default_value_t = 3390)]
         port: u16,
         #[arg(short, long, default_value = "breeze")]
@@ -70,7 +78,7 @@ enum Command {
     },
 }
 
-#[derive(Debug, Copy, Clone, ValueEnum, Default)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum, Default)]
 enum Profile {
     Slow,
     #[default]
@@ -95,13 +103,17 @@ impl Profile {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let command = Args::parse().command.unwrap_or(Command::Gui);
+    if matches!(command, Command::Gui) {
+        return desktop::run();
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    match args.command {
+    match command {
+        Command::Gui => unreachable!(),
         #[cfg(windows)]
         Command::Mstsc(client) => client.launch(),
         Command::Check { roundtrip: false } => capture::check(),
@@ -124,19 +136,38 @@ fn main() -> Result<()> {
                 "Sharing password must be at least 12 characters"
             );
             rt.block_on(Box::pin(host::serve(
-                bind, profile, password, control, max_kbps,
+                bind,
+                profile,
+                password,
+                control,
+                max_kbps,
+                host::Control::default(),
             )))
         }
         Command::Connect {
             host,
             fixed_size,
+            reconnect,
+            password_stdin,
             port,
             user,
             domain,
             pin,
             profile,
         } => {
-            let password = rpassword::prompt_password("RDP password: ")?;
+            let password = if password_stdin {
+                use std::io::{IsTerminal, Read};
+                ensure!(
+                    !std::io::stdin().is_terminal(),
+                    "A private pipe is required"
+                );
+                let mut value = String::new();
+                std::io::stdin().take(4097).read_to_string(&mut value)?;
+                ensure!(value.len() <= 4096, "Password too long");
+                value
+            } else {
+                rpassword::prompt_password("RDP password: ")?
+            };
             ensure!(!password.is_empty(), "Empty password");
             let options = client::Options {
                 host,
@@ -147,8 +178,7 @@ fn main() -> Result<()> {
                 profile,
                 password,
             };
-            let session = rt.block_on(Box::pin(client::connect(options)))?;
-            rt.block_on(Box::pin(viewer::show(session, profile, fixed_size)))
+            rt.block_on(Box::pin(viewer::open(options, fixed_size, reconnect)))
         }
     }
 }

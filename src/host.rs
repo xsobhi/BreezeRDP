@@ -3,7 +3,52 @@ use crate::{
     capture::{self, Display, Source},
     input::Controller,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use std::sync::{atomic::AtomicBool, mpsc};
+use tokio::sync::Notify;
+use zeroize::Zeroizing;
+
+pub enum Status {
+    Listening(SocketAddr, String),
+    Connected(SocketAddr),
+    Traffic(String),
+    Waiting,
+    Failed(String),
+    Stopped,
+}
+
+#[derive(Clone, Default)]
+pub struct Control {
+    events: Option<mpsc::Sender<Status>>,
+    stopped: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+
+impl Control {
+    pub fn reporting(events: mpsc::Sender<Status>) -> Self {
+        Self {
+            events: Some(events),
+            ..Self::default()
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    async fn cancelled(&self) {
+        if !self.stopped.load(Ordering::Acquire) {
+            self.wake.notified().await;
+        }
+    }
+
+    fn send(&self, status: Status) {
+        if let Some(tx) = &self.events {
+            let _ = tx.send(status);
+        }
+    }
+}
 use ironrdp_server::{Credentials, RdpServer, RdpServerInputHandler};
 use std::{
     io,
@@ -69,7 +114,9 @@ pub async fn connection(
     password: String,
     input: impl RdpServerInputHandler + 'static,
     display: Display,
+    control: &Control,
 ) -> Result<()> {
+    let peer = stream.peer_addr()?;
     let addr = stream.local_addr()?;
     stream.set_nodelay(true)?;
     let started = display.started.clone();
@@ -92,21 +139,34 @@ pub async fn connection(
     let probes = server.event_sender().clone();
     let mut session = Box::pin(server.run_connection(socket));
     tokio::select! {
+        biased;
+        _=control.cancelled()=>return Ok(()),
         result=&mut session=>result?,
         _=started.notified()=>{
+            control.send(Status::Connected(peer));
             let mut last=std::time::Instant::now();
             let mut count=bytes.load(Ordering::Relaxed);
             loop {
                 tokio::select! {
+                    biased;
+                    _=control.cancelled()=>{
+                        use ironrdp_pdu::rdp::server_error_info::{ErrorInfo,ProtocolIndependentCode};
+                        let reason=ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedDisconnectByuser);
+                        let _=probes.send(ironrdp_server::ServerEvent::Disconnect(reason));
+                        let _=tokio::time::timeout(Duration::from_secs(1),&mut session).await;
+                        break;
+                    }
                     result=&mut session=>{result?;break;},
                     _=sleep(Duration::from_secs(1))=>{
                         let _=probes.send(ironrdp_server::ServerEvent::AutoDetectRttRequest);
                         let seconds=last.elapsed().as_secs_f64();
-                        if seconds>=10. {
+                        if seconds>=3. {
                             let total=bytes.load(Ordering::Relaxed);
                             let rtt=metrics.get().map(|m|m.rtt.load(Ordering::Relaxed))
                                 .filter(|value|*value!=u32::MAX).map(|v|format!("{v} ms")).unwrap_or_else(||"unknown".into());
-                            eprintln!("Viewer connected   RTT {rtt}   sent {:.0} kbit/s",(total-count) as f64*0.008/seconds);
+                            let traffic=format!("RTT {rtt}    {:.0} kbit/s sent",(total-count) as f64*0.008/seconds);
+                            eprintln!("Viewer connected   {traffic}");
+                            control.send(Status::Traffic(traffic));
                             last=std::time::Instant::now();
                             count=total;
                         }
@@ -125,11 +185,22 @@ pub async fn serve(
     password: String,
     control: bool,
     max_kbps: Option<u32>,
+    lifecycle: Control,
 ) -> Result<()> {
+    ensure!(
+        local_address(bind.ip()),
+        "Choose a private LAN, VPN or loopback address."
+    );
+    ensure!(
+        password.chars().count() >= 12,
+        "Use at least 12 characters."
+    );
+    let password = Zeroizing::new(password);
     let size = capture::dimensions(profile)?;
     let identity = auth::identity()?;
     let listener = TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
+    lifecycle.send(Status::Listening(addr, auth::format_pin(&identity.pin)));
     let mode = if control {
         "VIEW AND CONTROL"
     } else {
@@ -145,7 +216,11 @@ pub async fn serve(
     println!("Share the password through a private channel. Press Ctrl+C here to stop.");
     let run = async {
         loop {
-            let (stream, peer) = listener.accept().await?;
+            let (stream, peer) = tokio::select! {
+                biased;
+                _=lifecycle.cancelled()=>return Ok(()),
+                incoming=listener.accept()=>incoming?,
+            };
             eprintln!("Connection request from {peer}");
             let layout = crate::layout::Layout::new(size);
             let input = Controller::new(control, layout.clone())?;
@@ -164,21 +239,33 @@ pub async fn serve(
             if let Err(e) = Box::pin(connection(
                 stream,
                 &identity,
-                password.clone(),
+                password.to_string(),
                 input,
                 display,
+                &lifecycle,
             ))
             .await
             {
                 eprintln!("Connection ended: {e}");
             }
             eprintln!("Disconnected. Waiting for the next viewer.");
-            sleep(Duration::from_secs(1)).await;
+            lifecycle.send(Status::Waiting);
+            tokio::select! { _=lifecycle.cancelled()=>return Ok(()), _=sleep(Duration::from_secs(1))=>{} }
         }
     };
+    let mut run = Box::pin(run);
+    if lifecycle.events.is_some() {
+        return run.await;
+    }
     tokio::select! {
-        result=Box::pin(run)=>result,
-        signal=tokio::signal::ctrl_c()=>{signal?;println!("Sharing stopped.");Ok(())}
+        result=&mut run=>result,
+        signal=tokio::signal::ctrl_c()=>{
+            signal?;
+            lifecycle.stop();
+            let result=run.await;
+            println!("Sharing stopped.");
+            result
+        }
     }
 }
 
