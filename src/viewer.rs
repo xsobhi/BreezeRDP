@@ -1,16 +1,54 @@
+use crate::Profile;
 use crate::{client::Session, input::scan};
 use anyhow::Result;
 use ironrdp_input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
+use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_session::ActiveStageOutput;
 use minifb::{KeyRepeat, MouseButton as Button, MouseMode, ScaleMode, Window, WindowOptions};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+// Match minifb's centered AspectRatioStretch viewport. A click on a black
+// bar must never land on a button along the edge of the remote desktop.
+fn pointer(
+    (x, y): (f32, f32),
+    (ww, wh): (usize, usize),
+    (w, h): (usize, usize),
+) -> Option<MousePosition> {
+    if ww == 0 || wh == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let dw = ww.min(wh * w / h).max(1);
+    let dh = wh.min(ww * h / w).max(1);
+    let x = x - ((ww - dw) / 2) as f32;
+    let y = y - ((wh - dh) / 2) as f32;
+    if !(0.0..dw as f32).contains(&x) || !(0.0..dh as f32).contains(&y) {
+        return None;
+    }
+    Some(MousePosition {
+        x: ((x as usize * w) / dw).min(w - 1) as u16,
+        y: ((y as usize * h) / dh).min(h - 1) as u16,
+    })
+}
+
+fn requested_size((ww, wh): (usize, usize), profile: Profile) -> Option<(u32, u32)> {
+    if ww < 200 || wh < 200 {
+        return None;
+    }
+    let edge = ww.max(wh);
+    let limit = edge.min(profile.width() as usize);
+    let w = (ww * limit / edge) as u32 & !3;
+    let h = (wh * limit / edge) as u32 & !1;
+    (w >= 200 && h >= 200).then_some((w, h))
+}
 
 fn actions(window: &Window, w: usize, h: usize) -> Vec<Operation> {
     let mut list = Vec::new();
-    if let Some((x, y)) = window.get_unscaled_mouse_pos(MouseMode::Clamp) {
-        let (ww, wh) = window.get_size();
-        let x = (x * w as f32 / ww.max(1) as f32).clamp(0., (w - 1) as f32) as u16;
-        let y = (y * h as f32 / wh.max(1) as f32).clamp(0., (h - 1) as f32) as u16;
-        list.push(Operation::MouseMove(MousePosition { x, y }));
+    let pos = window
+        .get_unscaled_mouse_pos(MouseMode::Discard)
+        .and_then(|p| pointer(p, window.get_size(), (w, h)));
+    let inside = pos.is_some();
+    if let Some(pos) = pos {
+        list.push(Operation::MouseMove(pos));
     }
     for key in window
         .get_keys_pressed(KeyRepeat::No)
@@ -24,13 +62,13 @@ fn actions(window: &Window, w: usize, h: usize) -> Vec<Operation> {
         (Button::Right, MouseButton::Right),
         (Button::Middle, MouseButton::Middle),
     ] {
-        list.push(if window.get_mouse_down(local) {
+        list.push(if inside && window.get_mouse_down(local) {
             Operation::MouseButtonPressed(remote)
         } else {
             Operation::MouseButtonReleased(remote)
         });
     }
-    if let Some((dx, dy)) = window.get_scroll_wheel() {
+    if inside && let Some((dx, dy)) = window.get_scroll_wheel() {
         for (is_vertical, delta) in [(true, dy), (false, dx)] {
             if delta != 0.0 {
                 list.push(Operation::WheelRotations(WheelRotations {
@@ -46,7 +84,43 @@ fn actions(window: &Window, w: usize, h: usize) -> Vec<Operation> {
     list
 }
 
-pub async fn show(mut session: Session) -> Result<()> {
+// Coalesce damage until the next display tick. Keep only a bounding box so
+// a slow viewer never builds up an unbounded queue of small rectangles.
+#[derive(Default)]
+struct Damage(Option<InclusiveRectangle>);
+
+impl Damage {
+    fn add(&mut self, r: &InclusiveRectangle) {
+        if let Some(old) = &mut self.0 {
+            old.left = old.left.min(r.left);
+            old.top = old.top.min(r.top);
+            old.right = old.right.max(r.right);
+            old.bottom = old.bottom.max(r.bottom);
+        } else {
+            self.0 = Some(r.clone());
+        }
+    }
+
+    fn render(&mut self, src: &[u8], dst: &mut [u32], width: usize, height: usize) {
+        let Some(r) = self.0.take() else {
+            return;
+        };
+        let left = r.left as usize;
+        let right = (r.right as usize + 1).min(width);
+        if left >= right {
+            return;
+        }
+        let src = src.as_chunks::<4>().0;
+        for y in r.top as usize..(r.bottom as usize + 1).min(height) {
+            let row = y * width + left..y * width + right;
+            for (dst, pixel) in dst[row.clone()].iter_mut().zip(&src[row]) {
+                *dst = u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]);
+            }
+        }
+    }
+}
+
+pub async fn show(mut session: Session, profile: Profile, fixed_size: bool) -> Result<()> {
     let (mut w, mut h) = (
         session.image.width() as usize,
         session.image.height() as usize,
@@ -57,7 +131,7 @@ pub async fn show(mut session: Session) -> Result<()> {
         h,
         WindowOptions {
             resize: true,
-            scale_mode: ScaleMode::Stretch,
+            scale_mode: ScaleMode::AspectRatioStretch,
             ..Default::default()
         },
     )?;
@@ -65,23 +139,43 @@ pub async fn show(mut session: Session) -> Result<()> {
     let mut pixels = vec![0u32; w * h];
     let mut tick = tokio::time::interval(Duration::from_millis(12));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut dirty = true;
+    let mut dirty = Damage::default();
+    let mut last_window = window.get_size();
+    let mut pending = None;
+    let mut last_request = (w as u32, h as u32);
     let mut focused = false;
     while window.is_open() {
         tokio::select! {
             outputs=session.read()=>{
-                dirty|=session.outputs(outputs?).await?;
+                let outputs=outputs?;
+                for output in &outputs {
+                    match output {
+                        ActiveStageOutput::GraphicsUpdate(r)=>dirty.add(r),
+                        ActiveStageOutput::DeactivateAll=>dirty.add(&InclusiveRectangle{
+                            left:0,top:0,right:u16::MAX,bottom:u16::MAX,
+                        }),
+                        _=>{}
+                    }
+                }
+                session.outputs(outputs).await?;
             }
             _=tick.tick()=>{
-                if dirty{
-                    (w,h)=(session.image.width() as usize,session.image.height() as usize);
-                    pixels.resize(w*h,0);
-                    for (dst,pixel) in pixels.iter_mut().zip(session.image.data().as_chunks::<4>().0){
-                        *dst=u32::from_be_bytes([0,pixel[0],pixel[1],pixel[2]]);
-                    }
-                    dirty=false;
-                }
+                (w,h)=(session.image.width() as usize,session.image.height() as usize);
+                pixels.resize(w*h,0);
+                dirty.render(session.image.data(),&mut pixels,w,h);
                 window.update_with_buffer(&pixels,w,h)?;
+                if !fixed_size && window.get_size()!=last_window {
+                    last_window=window.get_size();
+                    pending=Some(Instant::now());
+                }
+                if let Some(since) = pending && since.elapsed() >= Duration::from_millis(300) {
+                    if let Some(size) = requested_size(last_window,profile) && size!=last_request && since.elapsed()<Duration::from_secs(5) {
+                        if session.resize(size.0,size.1).await? {
+                            last_request=size;
+                            pending=None;
+                        }
+                    } else { pending=None; }
+                }
                 if window.is_active() {
                     session.send(Some(actions(&window,w,h))).await?;
                     focused=true;
@@ -93,4 +187,53 @@ pub async fn show(mut session: Session) -> Result<()> {
         }
     }
     session.close().await
+}
+
+#[test]
+fn redraw_changed_rows_and_clip_bounds() {
+    let mut d = Damage::default();
+    let mut dst = [0; 12];
+    let src = [0x25; 48];
+    d.add(&InclusiveRectangle {
+        left: 2,
+        top: 1,
+        right: 2,
+        bottom: 1,
+    });
+    d.add(&InclusiveRectangle {
+        left: 3,
+        top: 2,
+        right: u16::MAX,
+        bottom: u16::MAX,
+    });
+    d.render(&src, &mut dst, 4, 3);
+    assert_eq!(
+        dst,
+        [
+            0, 0, 0, 0, 0, 0, 0x252525, 0x252525, 0, 0, 0x252525, 0x252525
+        ]
+    );
+    d.render(&[0; 48], &mut dst, 4, 3);
+    assert_eq!(dst[11], 0x252525);
+}
+
+#[test]
+fn letterbox_mapping() {
+    let win = (1200, 600);
+    let buffer = (1024, 768);
+    assert!(pointer((199., 200.), win, buffer).is_none());
+    assert!(pointer((1000., 200.), win, buffer).is_none());
+    let p = pointer((600., 300.), win, buffer).unwrap();
+    assert_eq!((p.x, p.y), (512, 384));
+    assert!(pointer((200., 299.), (800, 1200), buffer).is_none());
+    assert!(pointer((0., 0.), (0, 0), buffer).is_none());
+    assert_eq!(
+        requested_size((3840, 2160), Profile::Slow),
+        Some((1024, 576))
+    );
+    assert_eq!(
+        requested_size((801, 601), Profile::Balanced),
+        Some((800, 600))
+    );
+    assert_eq!(requested_size((200, 2000), Profile::Slow), None);
 }

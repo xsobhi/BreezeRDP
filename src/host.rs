@@ -124,6 +124,7 @@ pub async fn serve(
     profile: Profile,
     password: String,
     control: bool,
+    max_kbps: Option<u32>,
 ) -> Result<()> {
     let size = capture::dimensions(profile)?;
     let identity = auth::identity()?;
@@ -146,9 +147,11 @@ pub async fn serve(
         loop {
             let (stream, peer) = listener.accept().await?;
             eprintln!("Connection request from {peer}");
-            let input = Controller::new(control, size)?;
+            let layout = crate::layout::Layout::new(size);
+            let input = Controller::new(control, layout.clone())?;
             let display = Display {
-                size,
+                layout,
+                max_kbps,
                 profile,
                 source: Source::Desktop,
                 bytes: Arc::default(),

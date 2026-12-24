@@ -5,6 +5,9 @@ mod delta;
 mod diagnostics;
 mod host;
 mod input;
+mod layout;
+#[cfg(any(windows, test))]
+mod native;
 #[cfg(test)]
 mod tests;
 mod viewer;
@@ -22,6 +25,9 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open Microsoft's built-in Remote Desktop Connection on Windows
+    #[cfg(windows)]
+    Mstsc(native::WindowsClient),
     /// Share the primary display of this signed-in session until Ctrl+C
     Host {
         /// Listen on loopback or a specific private LAN/VPN address
@@ -30,6 +36,9 @@ enum Command {
         /// Allow the authenticated viewer to operate this desktop
         #[arg(long)]
         control: bool,
+        /// Cap the screen update target on a constrained uplink, in kbit/s
+        #[arg(long, value_parser = clap::value_parser!(u32).range(128..=50000))]
+        max_kbps: Option<u32>,
         /// Select the resolution and maximum frame rate
         #[arg(long, value_enum, default_value_t)]
         profile: Profile,
@@ -38,6 +47,9 @@ enum Command {
     Connect {
         /// DNS name or IP address
         host: String,
+        /// Keep the negotiated pixel size when resizing the viewer window
+        #[arg(long)]
+        fixed_size: bool,
         #[arg(long, default_value_t = 3390)]
         port: u16,
         #[arg(short, long, default_value = "breeze")]
@@ -90,10 +102,13 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     match args.command {
+        #[cfg(windows)]
+        Command::Mstsc(client) => client.launch(),
         Command::Check { roundtrip: false } => capture::check(),
         Command::Check { roundtrip: true } => rt.block_on(Box::pin(diagnostics::roundtrip())),
         Command::Host {
             bind,
+            max_kbps,
             control,
             profile,
         } => {
@@ -108,10 +123,13 @@ fn main() -> Result<()> {
                 password.chars().count() >= 12,
                 "Sharing password must be at least 12 characters"
             );
-            rt.block_on(Box::pin(host::serve(bind, profile, password, control)))
+            rt.block_on(Box::pin(host::serve(
+                bind, profile, password, control, max_kbps,
+            )))
         }
         Command::Connect {
             host,
+            fixed_size,
             port,
             user,
             domain,
@@ -130,7 +148,7 @@ fn main() -> Result<()> {
                 password,
             };
             let session = rt.block_on(Box::pin(client::connect(options)))?;
-            rt.block_on(Box::pin(viewer::show(session)))
+            rt.block_on(Box::pin(viewer::show(session, profile, fixed_size)))
         }
     }
 }

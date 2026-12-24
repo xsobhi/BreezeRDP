@@ -27,10 +27,7 @@ impl RdpServerInputHandler for Recorder {
     }
 }
 
-const WIDTH: u16 = 640;
-const HEIGHT: u16 = 384;
-
-fn test_frame() -> Vec<u8> {
+fn test_frame<const WIDTH: u16, const HEIGHT: u16>() -> Vec<u8> {
     let mut p = Vec::new();
     for y in 0..HEIGHT {
         for x in 0..WIDTH {
@@ -53,6 +50,8 @@ fn test_frame() -> Vec<u8> {
 enum Case {
     Connect,
     SlowLink,
+    Interactive(Option<u32>),
+    Resize,
     CaptureClosed,
     Negotiation,
     WrongPin,
@@ -114,18 +113,15 @@ async fn slow_link(backend: u16) -> Result<u16> {
     Ok(port)
 }
 
-async fn scenario(case: Case) -> Result<()> {
+async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()> {
+    let shaped = matches!(case, Case::SlowLink | Case::Interactive(_));
     let identity = auth::identity()?;
     let pin = identity.pin;
     let password = format!("{:032x}", rand::random::<u128>());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let port = if case == Case::SlowLink {
-        slow_link(port).await?
-    } else {
-        port
-    };
-    let profile = if case == Case::SlowLink {
+    let port = if shaped { slow_link(port).await? } else { port };
+    let profile = if shaped {
         Profile::Slow
     } else {
         Profile::Balanced
@@ -144,13 +140,18 @@ async fn scenario(case: Case) -> Result<()> {
         },
     };
     let (keys, mut events) = mpsc::unbounded_channel();
-    let (frames, rx) = watch::channel(Arc::new(test_frame()));
+    let (frames, rx) = watch::channel(Arc::new(test_frame::<WIDTH, HEIGHT>()));
     let display = Display {
-        size: DesktopSize {
+        layout: crate::layout::Layout::new(DesktopSize {
             width: WIDTH,
             height: HEIGHT,
+        }),
+        max_kbps: if let Case::Interactive(kbps) = case {
+            kbps
+        } else {
+            None
         },
-        source: Source::Test(rx),
+        source: Source::Test(rx, (WIDTH, HEIGHT)),
         profile,
         bytes: Arc::default(),
         metrics: Arc::default(),
@@ -214,6 +215,27 @@ async fn scenario(case: Case) -> Result<()> {
             reads += 1;
         }
         ensure!(session.image.data()[2] > 80, "No blue header");
+        if case == Case::Resize {
+            for (width, height) in [(400, 240), (640, 384)] {
+                loop {
+                    if session.resize(width, height).await? {
+                        break;
+                    }
+                    let outputs = session.read().await?;
+                    session.outputs(outputs).await?;
+                }
+                while session.image.width() != width as u16
+                    || session.image.height() != height as u16
+                    || session.image.data()[2] < 80
+                    || session.image.data()[((width * height - 1) * 4) as usize] < 180
+                {
+                    let outputs = session.read().await?;
+                    session.outputs(outputs).await?;
+                }
+                eprintln!("Received fresh pixels on resized {width} x {height} desktop");
+            }
+            return session.close().await;
+        }
         if case == Case::CaptureClosed {
             drop(frames);
             timeout(Duration::from_secs(3), async {
@@ -228,11 +250,13 @@ async fn scenario(case: Case) -> Result<()> {
             return Ok(());
         }
         let before = bytes.load(Ordering::Relaxed);
-        frames.send(Arc::new(test_frame())).unwrap();
+        frames
+            .send(Arc::new(test_frame::<WIDTH, HEIGHT>()))
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(130)).await;
         let idle = bytes.load(Ordering::Relaxed) - before;
         ensure!(idle < 512, "Unchanged frame retransmitted");
-        let mut frame = test_frame();
+        let mut frame = test_frame::<WIDTH, HEIGHT>();
         for row in 100..116 {
             let start = (row * usize::from(WIDTH) + 180) * 4;
             for pixel in frame[start..start + 48 * 4].as_chunks_mut::<4>().0 {
@@ -240,6 +264,21 @@ async fn scenario(case: Case) -> Result<()> {
             }
         }
         let start = Instant::now();
+        if let Case::Interactive(_) = case {
+            session
+                .send(Some(vec![
+                    Operation::KeyPressed(Scancode::from_u16(30)),
+                    Operation::KeyReleased(Scancode::from_u16(30)),
+                ]))
+                .await?;
+            // Wait for input to traverse the shaped uplink before changing pixels.
+            loop {
+                let key = events.recv().await.context("Input channel closed")?;
+                if key.starts_with("Released") {
+                    break;
+                }
+            }
+        }
         frames.send(Arc::new(frame)).unwrap();
         let probe = (108 * usize::from(WIDTH) + 200) * 4;
         while session.image.data()[probe + 1] > 100 {
@@ -259,7 +298,7 @@ async fn scenario(case: Case) -> Result<()> {
         );
         ensure!(
             delta > 0 && delta < 1200,
-            "Edit sent {delta} bytes instead of a tight rectangle"
+            "Unexpected size for the edit, {delta} bytes"
         );
         session
             .send(Some(vec![
@@ -286,7 +325,7 @@ async fn scenario(case: Case) -> Result<()> {
                 && seen[2].contains("Released"),
             "Input mismatch {seen:?}"
         );
-        if case == Case::SlowLink {
+        if shaped {
             let samples = metrics.get().context("Missing session metrics")?;
             timeout(Duration::from_secs(4), async {
                 while samples.rtt.load(Ordering::Relaxed) == u32::MAX {
@@ -321,7 +360,14 @@ fn run(case: Case) {
                 .build()
                 .unwrap()
                 .block_on(async {
-                    timeout(Duration::from_secs(12), Box::pin(scenario(case)))
+                    let test = async {
+                        if matches!(case, Case::Interactive(_)) {
+                            Box::pin(scenario::<1024, 576>(case)).await
+                        } else {
+                            Box::pin(scenario::<640, 384>(case)).await
+                        }
+                    };
+                    timeout(Duration::from_secs(15), Box::pin(test))
                         .await
                         .expect("Loopback timeout")
                         .unwrap();
@@ -330,6 +376,10 @@ fn run(case: Case) {
         .unwrap()
         .join()
         .unwrap();
+}
+#[test]
+fn dynamic_resize() {
+    run(Case::Resize);
 }
 #[test]
 fn rdp_roundtrip() {
@@ -342,6 +392,15 @@ fn closed_capture_disconnects() {
 #[test]
 fn shaped_link() {
     run(Case::SlowLink);
+}
+#[test]
+fn key_to_pixel() {
+    run(Case::Interactive(None));
+}
+#[test]
+#[ignore = "comparison with the old startup rate for the slow profile"]
+fn key_to_pixel_fast_start() {
+    run(Case::Interactive(Some(1200)));
 }
 #[test]
 fn windows_negotiation() {

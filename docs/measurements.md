@@ -25,7 +25,28 @@ Relevant protocol references include Microsoft's [connection sequence](https://l
 4. The host requests network measurements once a second. When the client supports them, observed bandwidth and the difference between current and minimum round-trip time influence capture frequency, rectangle width and pacing. A 65 ms rise above the minimum reduces the target rate by one third. This threshold is a starting point for testing.
 5. The viewer processes incoming RDP traffic and submits mouse and key events separately from image updates. It sends key and button releases when the window loses focus. The server discards input in view-only mode.
 
-## Reproducing the tests
+## Startup pacing and interactive latency in 0.2.0
+
+A Windows x64 release build ran each case five times with the test process restricted to one logical CPU and one Rayon worker. Both cases used the same synthetic 1024×576 desktop, 512 kbit/s FIFO link with 50 ms propagation each way, and a 48×16 update. A key release received at the server triggers the edit. The client times from submitting the key events to decoding the updated pixel.
+
+| Median over five runs | 1200 kbit/s start | 448 kbit/s start |
+| --- | ---: | ---: |
+| Host network RTT reading during startup | 591 ms | 140 ms |
+| First desktop and handshake | 84,163 bytes | 88,555 bytes |
+| Key to decoded change after first desktop | 123.0 ms | 123.2 ms |
+
+The slower initial rate reduced queueing during the first screen. It also sent more small rectangles, added about 5% to initial traffic and can increase first-screen time on a fast connection. Steady typing latency was similar in both cases. These tests omit physical keyboard, compositor, capture and monitor latency. No direct comparison with Microsoft or xrdp was performed.
+
+Run each case separately on an otherwise idle machine. Repeat five times for the median. On Windows the measurements above used process affinity mask 1 and `RAYON_NUM_THREADS=1`.
+
+```sh
+cargo test --release --locked tests::key_to_pixel -- --exact --nocapture
+cargo test --release --locked tests::key_to_pixel_fast_start -- --exact --ignored --nocapture
+```
+
+The slow profile starts conservatively whenever a bandwidth sample is unavailable. A supplied `--max-kbps` overrides that starting target within the profile's ceiling. A usable network measurement reserves 10% for other traffic before applying profile, user and congestion limits.
+
+## Reproducing the 0.1.0 tests
 
 ```sh
 cargo test --locked --release -- --nocapture
@@ -47,7 +68,9 @@ The host measured a 124 ms round-trip time on the simulated path. Scheduling and
 
 The edit timing starts when the host publishes its changed image. It excludes user input transit, physical screen capture, compositor presentation and monitor refresh. These are individual observations on a synthetic workload. The tests have no packet loss model, video workload, or side-by-side measurement of xrdp or Windows.
 
-The Linux desktop test in `tests/desktop.sh` starts two Xvfb servers. A fixture on the first changes color in response to a click and a key press. The second runs the viewer and checks its pixels before and after each interaction. The test repeats with the virtual session launcher and a new display. Both passes use a small Tk application. They do not test the full Xfce environment or physical input devices.
+## Desktop checks in 0.2.0
+
+The Linux desktop test in `tests/desktop.sh` starts two Xvfb servers. A fixture on the first changes color in response to a click and a key press. The second runs the viewer, resizes it, clicks a target using the resized coordinates, verifies the resulting pixels and reconnects to check the desktop state. The test repeats with the virtual session launcher and a new display. Both passes use a small Tk application. They do not test the full Xfce environment or physical input devices.
 
 In an X11 session identified by `XDG_SESSION_TYPE=x11`, BreezeRDP requests each image at the current capture rate. This avoids continuously capturing the root window while the encoder is waiting for network capacity. Wayland keeps a single capture stream open to avoid repeated portal requests.
 

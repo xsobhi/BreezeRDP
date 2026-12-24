@@ -1,10 +1,11 @@
+use crate::layout::Layout;
 use anyhow::{Context, Result};
 use enigo::{
     Axis, Button, Coordinate,
     Direction::{self, Press, Release},
     Enigo, Keyboard, Mouse, Settings,
 };
-use ironrdp_server::{DesktopSize, KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
+use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
 use minifb::Key::{self, *};
 
 // Physical keys. Columns are minifb, RDP Set 1 (including E0), Linux
@@ -130,14 +131,14 @@ fn native(scan: u16) -> Option<u16> {
 
 pub struct Controller {
     device: Option<Enigo>,
-    remote: DesktopSize,
+    remote: Layout,
     local: (i32, i32),
     held: Vec<Button>,
     wheel: [i32; 2],
 }
 
 impl Controller {
-    pub fn new(allowed: bool, remote: DesktopSize) -> Result<Self> {
+    pub fn new(allowed: bool, remote: Layout) -> Result<Self> {
         let mut device = None;
         let mut local = (0, 0);
         if allowed {
@@ -170,8 +171,9 @@ impl Controller {
     }
     fn position(&mut self, x: u16, y: u16) {
         if let Some(d) = &mut self.device {
-            let x = scale(x, self.remote.width, self.local.0);
-            let y = scale(y, self.remote.height, self.local.1);
+            let remote = self.remote.current();
+            let x = scale(x, remote.width, self.local.0);
+            let y = scale(y, remote.height, self.local.1);
             let _ = d.move_mouse(x, y, Coordinate::Abs);
         }
     }

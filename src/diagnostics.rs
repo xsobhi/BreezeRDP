@@ -21,7 +21,8 @@ async fn run() -> Result<()> {
     let profile = Profile::Slow;
     let size = capture::dimensions(profile)?;
     let display = Display {
-        size,
+        layout: crate::layout::Layout::new(size),
+        max_kbps: None,
         profile,
         source: Source::Desktop,
         bytes: Arc::default(),
@@ -50,7 +51,7 @@ async fn run() -> Result<()> {
             tcp,
             &identity,
             password,
-            Controller::new(false, size)?,
+            Controller::new(false, display.layout.clone())?,
             display,
         )
         .await

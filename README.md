@@ -27,6 +27,17 @@ breezerdp host --bind 192.168.1.25:3390 --profile slow --control
 
 The default bind address is `127.0.0.1:3390`. The app accepts specific loopback, private, IPv6 ULA and shared-address-space interfaces. It does not configure the system RDP service, firewall or router. Keep port 3390 off the public internet.
 
+## Windows connections
+
+For a Windows PC that already runs Remote Desktop Services, the existing service handles Windows sign-in, session switching and disconnected desktops. The cross-platform viewer can connect to that service with `breezerdp connect`. See [existing servers](#connecting-to-an-existing-rdp-server) below.
+
+On a Windows laptop, `breezerdp mstsc` opens [Microsoft Remote Desktop Connection](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/mstsc). This is an explicit handoff to the installed Windows client. Windows handles credentials, certificate prompts and redirection settings. No BreezeRDP password or certificate pin is passed to the application. This command does not enable any service.
+
+```powershell
+.\breezerdp.exe mstsc workstation.example.net --fullscreen
+.\breezerdp.exe mstsc workstation.example.net --multimon
+```
+
 ## Windows without a dedicated GPU
 
 The server compares pixels and encodes RDP updates on the CPU. The normal Windows build uses Windows Graphics Capture for the desktop. The Windows ZIP also includes `breezerdp-software.exe`, which reads pixels with GDI BitBlt and skips the Direct3D capture pipeline. Run it from the extracted directory.
@@ -59,7 +70,11 @@ The `slow` desktop starts at 1024×768. Other profiles start at 1600×900. To su
 | `balanced` (default) | 1600 px | 25 fps | 8 Mbit/s |
 | `native` | 4096 px | 45 fps | 50 Mbit/s |
 
-Start with `slow` on a weak connection. Move up to `balanced` for clearer small text. A profile sets targets. Short bursts, control messages, hardware and the negotiated codec affect the actual rate. The viewer's own `--profile` changes the resolution it requests from hosts that honor client sizing. A BreezeRDP host selects the shared size.
+Start with `slow` on a weak connection. Move up to `balanced` for clearer small text. The viewer's own `--profile` changes the resolution it requests from hosts that honor client sizing. The host sets the maximum shared size.
+
+On the slow profile, pacing starts at 448 kbit/s until the first usable estimate. For a known link, set the host's starting target and ceiling with `--max-kbps` (128 to 50000, bounded by the profile). For example, `breezerdp host --profile slow --max-kbps 300` starts a loopback host suitable for a private tunnel. The target covers screen updates. Short bursts and setup traffic can exceed it.
+
+When you resize the viewer, it waits 300 ms for the window to settle and sends an [RDP display control request](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/bdc90b21-4b14-43bc-9c03-b7fecbfc6a1f) if the server advertises support. BreezeRDP scales the shared image within the profile, preserves the host's aspect ratio and leaves the physical display settings alone. Other servers can change the remote desktop geometry. Use `connect --fixed-size` to scale the image locally only.
 
 The host compares 64×64 tiles against the pixels already submitted to the encoder. It combines neighboring changes and trims unchanged margins to four-pixel columns. It replaces stale captures and paces later updates using socket writes and RDP network measurements. The viewer advertises RemoteFX and drawing orders. See [measurements and design](docs/measurements.md) for what was tested.
 
@@ -71,7 +86,7 @@ breezerdp connect workstation.example.net --port 3389 --user alice --domain EXAM
 
 The viewer requires CredSSP and verifies the certificate against the machine's trusted roots by default. For a self-signed server, obtain the full SHA-256 leaf certificate fingerprint independently from the administrator and pass it as `--pin` followed by 64 hex digits. Pin mode trusts that exact certificate in place of CA, hostname and expiry checks. Automatic redirects are disabled.
 
-The viewer and host have been tested together. Full interactive sessions with native Windows Remote Desktop and third-party clients still need interoperability testing.
+The viewer and host have been tested together. A local Windows test verified the BreezeRDP viewer's negotiation and certificate pin against the installed Microsoft service before logon. Full interactive sessions with that service and third-party clients still need interoperability testing.
 
 ## Getting a build
 

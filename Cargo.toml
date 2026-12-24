@@ -1,6 +1,6 @@
 [package]
 name = "breezerdp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.94"
 description = "Remote desktop host and viewer for interactive work on limited links"
@@ -17,6 +17,8 @@ enigo = "0.6"
 ironrdp-server = { version = "0.15", default-features = false, features = ["rayon", "nscodec", "rustls-ring"] }
 ironrdp-connector = "0.14"
 ironrdp-core = "0.3"
+ironrdp-dvc = "0.11"
+ironrdp-displaycontrol = "0.12"
 ironrdp-pdu = "0.12"
 ironrdp-tokio = "0.14"
 ironrdp-session = "0.15"

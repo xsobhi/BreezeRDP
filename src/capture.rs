@@ -171,12 +171,13 @@ type Snapshot = Arc<Vec<u8>>;
 pub enum Source {
     Desktop,
     #[cfg(test)]
-    Test(watch::Receiver<Snapshot>),
+    Test(watch::Receiver<Snapshot>, (u16, u16)),
 }
 
 #[derive(Clone)]
 pub struct Display {
-    pub size: DesktopSize,
+    pub layout: crate::layout::Layout,
+    pub max_kbps: Option<u32>,
     pub source: Source,
     pub profile: Profile,
     pub bytes: Arc<AtomicU64>,
@@ -244,7 +245,13 @@ fn capture_loop(
 #[async_trait::async_trait]
 impl RdpServerDisplay for Display {
     async fn size(&mut self) -> DesktopSize {
-        self.size
+        self.layout.current()
+    }
+    fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
+        if layout.monitors().len() == 1 {
+            let (w, h) = layout.desktop_size();
+            self.layout.request(w, h);
+        }
     }
     fn request_redraw(&mut self, _: InclusiveRectangle) {
         self.refresh.store(true, Ordering::Release);
@@ -254,7 +261,7 @@ impl RdpServerDisplay for Display {
         ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         let delay = Arc::new(AtomicU64::new(1000 / u64::from(self.profile.fps())));
-        let size = self.size;
+        let size = self.layout.current();
         let mut frames = match &self.source {
             Source::Desktop => {
                 let (tx, rx) = watch::channel(Arc::new(Vec::new()));
@@ -270,7 +277,7 @@ impl RdpServerDisplay for Display {
                 rx
             }
             #[cfg(test)]
-            Source::Test(rx) => rx.clone(),
+            Source::Test(rx, _) => rx.clone(),
         };
         frames.mark_changed();
         let now = Instant::now();
@@ -290,6 +297,7 @@ impl RdpServerDisplay for Display {
             suppressed: None,
             previous_bytes,
             next: now,
+            resize_after: now + Duration::from_millis(350),
             first: true,
         }))
     }
@@ -304,6 +312,7 @@ struct Updates {
     suppressed: Option<Instant>,
     previous_bytes: u64,
     next: Instant,
+    resize_after: Instant,
     first: bool,
 }
 
@@ -312,17 +321,27 @@ struct Budget {
     tiles: usize,
     kbps: u32,
 }
-fn budget(profile: Profile, rtt: u32, base: u32, kbps: u32) -> Budget {
+fn budget(profile: Profile, rtt: u32, base: u32, kbps: u32, limit: Option<u32>) -> Budget {
     let congested = rtt != u32::MAX && rtt.saturating_sub(base) > 65;
     let ceiling = match profile {
         Profile::Slow => 1200,
         Profile::Balanced => 8000,
         Profile::Native => 50000,
     };
-    let rate = kbps.clamp(128, ceiling);
+    // Reserve room for TLS, interactive traffic and the upstream tunnel.
+    // Avoid filling a 512 kbit/s link with an initial 1.2 Mbit/s burst.
+    let ceiling = limit.unwrap_or(ceiling).min(ceiling);
+    let available = if kbps != u32::MAX {
+        kbps.saturating_mul(9) / 10
+    } else if matches!(profile, Profile::Slow) {
+        limit.unwrap_or(448)
+    } else {
+        ceiling
+    };
+    let rate = available.clamp(128, ceiling);
     let rate = if congested { rate * 2 / 3 } else { rate };
     let (fps, tiles) = if rate < 800 {
-        (7, 2)
+        (12, 2)
     } else if rate < 2500 {
         (12, 5)
     } else if rate < 6000 {
@@ -346,12 +365,18 @@ impl RdpServerDisplayUpdates for Updates {
             if self.frames.has_changed().is_err() {
                 return Ok(None);
             }
+            if Instant::now() >= self.resize_after
+                && let Some(size) = self.display.layout.apply()
+            {
+                return Ok(Some(DisplayUpdate::Resize(size)));
+            }
             let metrics = &self.ctx.autodetect;
             let cap = budget(
                 self.display.profile,
                 metrics.rtt.load(Ordering::Relaxed),
                 metrics.baseline_rtt.load(Ordering::Relaxed),
                 metrics.bandwidth.load(Ordering::Relaxed),
+                self.display.max_kbps,
             );
             if !self.first && self.ctx.display_suppressed.load(Ordering::Relaxed) {
                 if self.suppressed.get_or_insert_with(Instant::now).elapsed()
@@ -384,6 +409,19 @@ impl RdpServerDisplayUpdates for Updates {
             if self.frames.has_changed().unwrap_or(false) {
                 let frame = self.frames.borrow_and_update().clone();
                 if !frame.is_empty() {
+                    #[cfg(test)]
+                    let frame = if let Source::Test(_, (w, h)) = self.display.source {
+                        let size = self.display.layout.current();
+                        if (w, h) != (size.width, size.height) {
+                            let raw =
+                                RgbaImage::from_raw(w.into(), h.into(), (*frame).clone()).unwrap();
+                            Arc::new(sample(raw, size))
+                        } else {
+                            frame
+                        }
+                    } else {
+                        frame
+                    };
                     self.damage.replace(frame, cap.tiles);
                 }
             }
@@ -408,8 +446,20 @@ fn ignores_alpha_when_checking_for_a_blank_desktop() {
 
 #[test]
 fn pressure_reduces_the_budget() {
-    let base = budget(Profile::Native, 40, 40, 3400);
-    let loaded = budget(Profile::Native, 150, 40, 3400);
+    let base = budget(Profile::Native, 40, 40, 3400, None);
+    let loaded = budget(Profile::Native, 150, 40, 3400, None);
     assert!(loaded.fps < base.fps && loaded.tiles < base.tiles && loaded.kbps < base.kbps);
-    assert_eq!(budget(Profile::Slow, u32::MAX, u32::MAX, u32::MAX).fps, 12);
+    assert_eq!(
+        budget(Profile::Slow, u32::MAX, u32::MAX, u32::MAX, None).kbps,
+        448
+    );
+    assert_eq!(budget(Profile::Slow, 10, 10, 512, None).kbps, 460);
+    assert_eq!(
+        budget(Profile::Balanced, 10, 10, u32::MAX, Some(300)).kbps,
+        300
+    );
+    assert_eq!(
+        budget(Profile::Slow, 10, 10, u32::MAX, Some(9999)).kbps,
+        1200
+    );
 }

@@ -140,7 +140,10 @@ async fn handshake(options: Options) -> Result<Session> {
         .await
         .context("TCP connection")?;
     tcp.set_nodelay(true)?;
-    let mut machine = ClientConnector::new(config(options)?, tcp.local_addr()?);
+    let display = ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new()));
+    let channels = ironrdp_dvc::DrdynvcClient::new().with_dynamic_channel(display);
+    let mut machine =
+        ClientConnector::new(config(options)?, tcp.local_addr()?).with_static_channel(channels);
     let mut socket = TokioFramed::new(tcp);
     let start = rdp::connect_begin(&mut socket, &mut machine)
         .await
@@ -299,6 +302,14 @@ impl Session {
             .process_fastpath_input(&mut self.image, &events)?;
         self.outputs(outputs).await?;
         Ok(())
+    }
+
+    pub async fn resize(&mut self, width: u32, height: u32) -> Result<bool> {
+        let Some(packet) = self.stage.encode_resize(width, height, None, None) else {
+            return Ok(false);
+        };
+        self.socket.write_all(&packet?).await?;
+        Ok(true)
     }
 
     pub async fn close(&mut self) -> Result<()> {

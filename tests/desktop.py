@@ -24,7 +24,13 @@ def fixture():
     window.configure(bg="#194db5")
     label = tk.Label(window, text="BreezeRDP input fixture", fg="#ffffff", bg="#121212")
     label.pack()
-    window.bind("<ButtonPress-1>", lambda e: window.configure(bg="#bd362d"))
+    # After the viewer resizes, (230,160) lies near (222,273) on the host.
+    # A stretched viewport or stale scale factor misses this small target.
+    def click(event):
+        hit = abs(event.x_root - 222) < 10 and abs(event.y_root - 273) < 10
+        window.configure(bg="#bd362d" if hit else "#502567")
+
+    window.bind("<ButtonPress-1>", click)
     window.bind("<KeyPress-a>", lambda e: window.configure(bg="#23ae58"))
     window.after(100, window.focus_force)
     window.mainloop()
@@ -57,12 +63,16 @@ def expect_color(child, point, expected):
     raise RuntimeError(f"Expected {expected} at {point} but saw {last}")
 
 
-def exercise(viewer, title):
+def exercise(host, viewer, title):
     window = wait_for_window(title)
     xdo("windowmove", window, "0", "0")
     xdo("windowfocus", window)
     point = (230, 160)
     expect_color(viewer, point, (25, 77, 181))
+    xdo("windowsize", window, "800", "450")
+    host.expect("sharing 600 x 450")
+    expect_color(viewer, point, (25, 77, 181))
+    expect_color(viewer, (50, 180), (0, 0, 0))
     xdo("mousemove", "--window", window, "230", "160")
     xdo("mousedown", "1")
     time.sleep(0.18)
@@ -103,8 +113,20 @@ def run():
             viewer.expect("RDP password")
             viewer.sendline(password)
             host.expect("Authenticated viewer connected")
-            exercise(viewer, "^BreezeRDP$")
+            exercise(host, viewer, "^BreezeRDP$")
             viewer.close(force=True)
+            host.expect("Disconnected")
+
+            # A new authenticated viewer should still see the work left behind.
+            again = spawn(BINARY, ["connect", "127.0.0.1", "--pin", pin, "--port", port], os.environ.copy())
+            again.expect("RDP password")
+            again.sendline(password)
+            host.expect("sharing 1024 x 768")
+            window = wait_for_window("^BreezeRDP$")
+            xdo("windowmove", window, "0", "0")
+            expect_color(again, (230, 160), (35, 174, 88))
+            print("Verified resized input and desktop continuity after reconnect", flush=True)
+            again.close(force=True)
             host.expect("Disconnected")
             host.sendcontrol("c")
 
