@@ -1,4 +1,5 @@
 /target/
+/package/
 *.pem
 *.key
 *.crt

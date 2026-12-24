@@ -17,10 +17,16 @@ use xcap::{
 };
 
 fn primary() -> Result<Monitor> {
-    Monitor::all()?
+    let mut monitors = Monitor::all()?;
+    // XRandR can leave even a lone output unmarked. Do not guess which
+    // display the user intended when there is more than one.
+    if monitors.len() == 1 {
+        return Ok(monitors.remove(0));
+    }
+    monitors
         .into_iter()
         .find(|m| m.is_primary().unwrap_or(false))
-        .context("No primary monitor in this session")
+        .context("No primary monitor. Select a primary display in the desktop settings.")
 }
 
 // Keep one native capture session open. In particular this avoids asking a

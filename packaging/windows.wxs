@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Language="1033" Manufacturer="xsobhi" Name="BreezeRDP"
+           Version="$(var.Version)" UpgradeCode="745e4bc7-7942-4899-8464-92d5bf2e01ee">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of BreezeRDP is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/xsobhi/BreezeRDP" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="BREEZEDIR" Name="BreezeRDP">
+          <Component Id="BreezeCLI" Guid="be0ece3f-aa39-48d5-b311-449b54fd02b9" Win64="yes">
+            <File Id="BreezeExe" Source="$(var.Binary)" KeyPath="yes" />
+            <Environment Id="BreezePath" Action="set" Name="PATH" Part="last"
+                         System="yes" Value="[BREEZEDIR]" Permanent="no" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Breeze" Title="BreezeRDP host and viewer" Level="1">
+      <ComponentRef Id="BreezeCLI" />
+    </Feature>
+  </Product>
+</Wix>

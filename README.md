@@ -51,7 +51,15 @@ The viewer and host have been tested together. Full interactive sessions with na
 
 ## Getting a build
 
-Open [Desktop builds](https://github.com/xsobhi/BreezeRDP/actions/workflows/desktop.yml), select a successful run and download the artifact for your operating system. Extract the archive before running it. On macOS or Linux, restore execute permission with `chmod +x breezerdp`. The builds are unsigned.
+Open [Desktop builds](https://github.com/xsobhi/BreezeRDP/actions/workflows/desktop.yml), select a successful run and download the artifact for your operating system. Extract the archive before running it. The builds are unsigned. Each contains a portable executable and an optional installer for all users.
+
+| Platform | System-wide installation |
+| --- | --- |
+| Windows x64 | Run the `.msi` and open a new terminal. It installs in Program Files and adds BreezeRDP to the machine PATH. |
+| macOS | Open the `.pkg` for the matching architecture. It installs `/usr/local/bin/breezerdp`. macOS may block unsigned packages. You can also build from source. |
+| Ubuntu 24.04 x64 | In the extracted directory, run `sudo apt install ./breezerdp_*_amd64.deb` to install `/usr/bin/breezerdp` and its dependencies. |
+
+Run the installed command as your normal desktop user. The installers do not start a host or change firewall settings. For portable use on macOS and Linux, restore execute permission with `chmod +x breezerdp`.
 
 ## Building
 
@@ -69,7 +77,7 @@ cargo test --locked --release
 cargo build --locked --release
 ```
 
-The executable is in `target/release`. To make it available to all users on macOS or Linux, an administrator can run `sudo install -m 755 target/release/breezerdp /usr/local/bin/breezerdp` after building as a regular user. On Windows, place the executable in a shared application folder and run it from a terminal. Each host runs with the permissions of the user who starts it.
+The executable is in `target/release`. To package a release locally, run `bash packaging/unix.sh` on Ubuntu (requires `dpkg-dev`) or macOS, or `./packaging/windows.ps1` in PowerShell with WiX Toolset 3.14 on Windows x64. Packages are written to `package/`.
 
 ## Platform status
 
