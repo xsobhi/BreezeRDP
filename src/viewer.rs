@@ -7,8 +7,13 @@ use ironrdp_session::ActiveStageOutput;
 use minifb::{KeyRepeat, MouseButton as Button, MouseMode, ScaleMode, Window, WindowOptions};
 use std::time::{Duration, Instant};
 
-// Match minifb's centered AspectRatioStretch viewport. A click on a black
-// bar must never land on a button along the edge of the remote desktop.
+// Use the very same integer viewport for rendering and input. Platforms
+// differ in how they align a letterboxed image in the window.
+fn viewport((ww, wh): (usize, usize), (w, h): (usize, usize)) -> (usize, usize, usize, usize) {
+    let dw = ww.min(wh * w / h).max(1);
+    let dh = wh.min(ww * h / w).max(1);
+    ((ww - dw) / 2, (wh - dh) / 2, dw, dh)
+}
 fn pointer(
     (x, y): (f32, f32),
     (ww, wh): (usize, usize),
@@ -17,10 +22,9 @@ fn pointer(
     if ww == 0 || wh == 0 || w == 0 || h == 0 {
         return None;
     }
-    let dw = ww.min(wh * w / h).max(1);
-    let dh = wh.min(ww * h / w).max(1);
-    let x = x - ((ww - dw) / 2) as f32;
-    let y = y - ((wh - dh) / 2) as f32;
+    let (left, top, dw, dh) = viewport((ww, wh), (w, h));
+    let x = x - left as f32;
+    let y = y - top as f32;
     if !(0.0..dw as f32).contains(&x) || !(0.0..dh as f32).contains(&y) {
         return None;
     }
@@ -101,7 +105,22 @@ impl Damage {
         }
     }
 
-    fn render(&mut self, src: &[u8], dst: &mut [u32], width: usize, height: usize) {
+    fn full(&mut self) {
+        self.0 = Some(InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: u16::MAX,
+            bottom: u16::MAX,
+        });
+    }
+
+    fn render(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u32],
+        (width, height): (usize, usize),
+        window: (usize, usize),
+    ) {
         let Some(r) = self.0.take() else {
             return;
         };
@@ -111,10 +130,27 @@ impl Damage {
             return;
         }
         let src = src.as_chunks::<4>().0;
-        for y in r.top as usize..(r.bottom as usize + 1).min(height) {
-            let row = y * width + left..y * width + right;
-            for (dst, pixel) in dst[row.clone()].iter_mut().zip(&src[row]) {
-                *dst = u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]);
+        let (ox, oy, dw, dh) = viewport(window, (width, height));
+        // Invert the nearest-neighbor sampling map to bound the output work.
+        let x1 = (left * dw).div_ceil(width);
+        let x2 = (right * dw).div_ceil(width);
+        let y1 = (r.top as usize * dh).div_ceil(height);
+        let y2 = (((r.bottom as usize + 1).min(height)) * dh).div_ceil(height);
+        for y in y1..y2 {
+            let from = (y * height / dh) * width;
+            let to = (oy + y) * window.0 + ox;
+            let rgb = |pixel: &[u8; 4]| u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]);
+            if dw == width {
+                for (out, pixel) in dst[to + x1..to + x2]
+                    .iter_mut()
+                    .zip(&src[from + x1..from + x2])
+                {
+                    *out = rgb(pixel);
+                }
+            } else {
+                for x in x1..x2 {
+                    dst[to + x] = rgb(&src[from + x * width / dw]);
+                }
             }
         }
     }
@@ -131,12 +167,13 @@ pub async fn show(mut session: Session, profile: Profile, fixed_size: bool) -> R
         h,
         WindowOptions {
             resize: true,
-            scale_mode: ScaleMode::AspectRatioStretch,
+            scale_mode: ScaleMode::Stretch,
             ..Default::default()
         },
     )?;
     window.set_target_fps(0);
-    let mut pixels = vec![0u32; w * h];
+    let mut pixels = Vec::new();
+    let mut canvas = (0usize, 0usize);
     let mut tick = tokio::time::interval(Duration::from_millis(12));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = Damage::default();
@@ -151,19 +188,26 @@ pub async fn show(mut session: Session, profile: Profile, fixed_size: bool) -> R
                 for output in &outputs {
                     match output {
                         ActiveStageOutput::GraphicsUpdate(r)=>dirty.add(r),
-                        ActiveStageOutput::DeactivateAll=>dirty.add(&InclusiveRectangle{
-                            left:0,top:0,right:u16::MAX,bottom:u16::MAX,
-                        }),
+                        ActiveStageOutput::DeactivateAll=>dirty.full(),
                         _=>{}
                     }
                 }
                 session.outputs(outputs).await?;
             }
             _=tick.tick()=>{
-                (w,h)=(session.image.width() as usize,session.image.height() as usize);
-                pixels.resize(w*h,0);
-                dirty.render(session.image.data(),&mut pixels,w,h);
-                window.update_with_buffer(&pixels,w,h)?;
+                let size=(session.image.width() as usize,session.image.height() as usize);
+                let (ww,wh)=window.get_size();
+                let target=(ww.max(1),wh.max(1));
+                if size!=(w,h) || target!=canvas {
+                    (w,h)=size;
+                    canvas=target;
+                    anyhow::ensure!(canvas.0.saturating_mul(canvas.1)<=33_554_432,"Viewer window exceeds 32 megapixels");
+                    pixels.clear();
+                    pixels.resize(canvas.0*canvas.1,0);
+                    dirty.full();
+                }
+                dirty.render(session.image.data(),&mut pixels,(w,h),canvas);
+                window.update_with_buffer(&pixels,canvas.0,canvas.1)?;
                 if !fixed_size && window.get_size()!=last_window {
                     last_window=window.get_size();
                     pending=Some(Instant::now());
@@ -206,15 +250,37 @@ fn redraw_changed_rows_and_clip_bounds() {
         right: u16::MAX,
         bottom: u16::MAX,
     });
-    d.render(&src, &mut dst, 4, 3);
+    d.render(&src, &mut dst, (4, 3), (4, 3));
     assert_eq!(
         dst,
         [
             0, 0, 0, 0, 0, 0, 0x252525, 0x252525, 0, 0, 0x252525, 0x252525
         ]
     );
-    d.render(&[0; 48], &mut dst, 4, 3);
+    d.render(&[0; 48], &mut dst, (4, 3), (4, 3));
     assert_eq!(dst[11], 0x252525);
+}
+
+#[test]
+fn every_mapped_click_hits_the_displayed_pixel() {
+    let mut d = Damage::default();
+    let mut src = vec![0u8; 13 * 7 * 4];
+    for (i, p) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        p[2] = (i + 1) as u8;
+    }
+    for window in [(53, 15), (9, 17), (13, 7), (7, 4), (24, 17)] {
+        let mut dst = vec![0; window.0 * window.1];
+        d.full();
+        d.render(&src, &mut dst, (13, 7), window);
+        for y in 0..window.1 {
+            for x in 0..window.0 {
+                let v = pointer((x as f32, y as f32), window, (13, 7))
+                    .map(|p| u32::from(p.y) * 13 + u32::from(p.x) + 1)
+                    .unwrap_or(0);
+                assert_eq!(dst[y * window.0 + x], v);
+            }
+        }
+    }
 }
 
 #[test]
