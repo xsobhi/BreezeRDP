@@ -53,6 +53,7 @@ enum Case {
     Interactive(Option<u32>),
     Resize,
     CaptureClosed,
+    StopSharing,
     Negotiation,
     WrongPin,
     WrongPassword,
@@ -161,6 +162,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
     let bytes = display.bytes.clone();
     let metrics = display.metrics.clone();
     let started = display.started.clone();
+    let control = host::Control::default();
     let server = async {
         let (tcp, _) = listener.accept().await?;
         Box::pin(host::connection(
@@ -169,7 +171,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
             password,
             Recorder(keys),
             display,
-            &host::Control::default(),
+            &control,
         ))
         .await
     };
@@ -236,6 +238,24 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
                 eprintln!("Received fresh pixels on resized {width} x {height} desktop");
             }
             return session.close().await;
+        }
+        if case == Case::StopSharing {
+            control.stop();
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let messages = session.read().await?;
+                    if messages
+                        .iter()
+                        .any(|e| matches!(e, ironrdp_session::ActiveStageOutput::Terminate(_)))
+                    {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    session.outputs(messages).await?;
+                }
+            })
+            .await
+            .context("The viewer was still connected after Stop sharing")??;
+            return Ok(());
         }
         if case == Case::CaptureClosed {
             drop(frames);
@@ -385,6 +405,10 @@ fn dynamic_resize() {
 #[test]
 fn rdp_roundtrip() {
     run(Case::Connect);
+}
+#[test]
+fn host_stop_sends_disconnect() {
+    run(Case::StopSharing);
 }
 #[test]
 fn closed_capture_disconnects() {

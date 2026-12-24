@@ -45,7 +45,7 @@ The default bind address is `127.0.0.1:3390`. The app accepts specific loopback,
 
 For a Windows PC that already runs Remote Desktop Services, the existing service handles Windows sign-in, session switching and disconnected desktops. The cross-platform viewer can connect to that service with `breezerdp connect`. See [existing servers](#connecting-to-an-existing-rdp-server) below.
 
-On a Windows laptop, `breezerdp mstsc` opens [Microsoft Remote Desktop Connection](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/mstsc). This is an explicit handoff to the installed Windows client. Windows handles credentials, certificate prompts and redirection settings. No BreezeRDP password or certificate pin is passed to the application. This command does not enable any service.
+On a Windows laptop, choose **Windows sign-in**, enter the Windows computer name or IP and the RDP port (normally 3389), then choose **Open Microsoft Remote Desktop**. Use your Windows account in the separate Microsoft prompt. This connection stays open independently of the BreezeRDP launcher. The equivalent `breezerdp mstsc` command opens [Microsoft Remote Desktop Connection](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/mstsc). This is an explicit handoff to the installed Windows client. Windows handles credentials, certificate prompts and redirection settings. No BreezeRDP password or certificate pin is passed to the application. This command does not enable any service.
 
 ```powershell
 .\breezerdp.exe mstsc workstation.example.net --fullscreen

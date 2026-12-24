@@ -121,6 +121,20 @@ def click(win, x, y):
     time.sleep(0.1)
 
 
+def stop_button(gui, win):
+    # Scan inside the launcher, away from text and rounded corners.
+    for _ in range(90):
+        if not gui.isalive():
+            raise RuntimeError("The launcher exited")
+        image = ImageGrab.grab(xdisplay=os.environ["DISPLAY"])
+        for y in range(170, 590, 4):
+            if image.getpixel((95, y))[:3] == (179, 42, 52):
+                click(win, 95, y + 15)
+                return
+        time.sleep(0.1)
+    raise RuntimeError("No disconnect or stop button in the launcher")
+
+
 def enter(value):
     subprocess.run(["xdotool", "type", "--delay", "15", "--file", "-"],
                    input=value, text=True, timeout=8, check=True)
@@ -197,8 +211,7 @@ def run():
                 expect_color(gui, (230, 160), (35, 174, 88))
                 xdo("windowraise", win)
                 xdo("windowfocus", win)
-                expect_color(gui, (95, 235), (179, 42, 52))
-                click(win, 95, 235)
+                stop_button(gui, win)
                 host.expect("Disconnected")
                 expect_color(gui, (90, 517), (28, 85, 211))
                 gui.close(force=True)
@@ -208,6 +221,23 @@ def run():
         host = spawn(BINARY, ["host", *args], host_env)
         verify(host, gui_test=True)
         host.expect("Sharing stopped")
+
+        # Exercise view-only hosting from the menu on the second display.
+        gui, win = launch_gui(spawn)
+        click(win, 440, 104)
+        expect_color(gui, (90, 490), (28, 85, 211))
+        click(win, 395, 260)
+        enter(password)
+        click(win, 90, 490)
+        gui.expect(r"VIEW ONLY +127\.0\.0\.1:3390")
+        gui.expect(r"--port 3390 --pin [a-f0-9]{64}")
+        stop_button(gui, win)
+        expect_color(gui, (90, 490), (28, 85, 211))
+        with socket.socket() as test:
+            test.settimeout(1)
+            assert test.connect_ex(("127.0.0.1", 3390)) != 0
+        gui.close(force=True)
+        print("Verified graphical sharing, stop and listener cleanup", flush=True)
 
         # Start a separate display from a terminal with no desktop variables.
         print("Checking a new headless session", flush=True)

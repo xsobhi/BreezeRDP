@@ -199,7 +199,8 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
     window.set_target_fps(0);
     let mut attempts = 0u32;
     loop {
-        let failure = match show(&mut window, &mut session, profile, fixed_size).await {
+        let failure = match show(&mut window, &mut session, profile, fixed_size, attempts > 0).await
+        {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
@@ -250,6 +251,7 @@ async fn show(
     session: &mut Session,
     profile: Profile,
     fixed_size: bool,
+    resumed: bool,
 ) -> Result<()> {
     let (mut w, mut h) = (
         session.image.width() as usize,
@@ -262,7 +264,7 @@ async fn show(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = Damage::default();
     let mut last_window = window.get_size();
-    let mut pending = None;
+    let mut pending = resumed.then(Instant::now);
     let mut last_request = (w as u32, h as u32);
     let mut focused = false;
     while window.is_open() {

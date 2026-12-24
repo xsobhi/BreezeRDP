@@ -6,15 +6,15 @@ use std::net::IpAddr;
 #[derive(clap::Args)]
 pub struct WindowsClient {
     /// DNS name or IP address. Omit to open Microsoft's connection dialog
-    host: Option<String>,
+    pub(crate) host: Option<String>,
     #[arg(long, default_value_t=3389,value_parser=clap::value_parser!(u16).range(1..))]
-    port: u16,
+    pub(crate) port: u16,
     /// Start full-screen
     #[arg(long, conflicts_with = "multimon")]
-    fullscreen: bool,
+    pub(crate) fullscreen: bool,
     /// Use the Windows client's multi-monitor mode
     #[arg(long)]
-    multimon: bool,
+    pub(crate) multimon: bool,
 }
 
 impl WindowsClient {

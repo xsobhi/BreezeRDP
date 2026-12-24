@@ -148,13 +148,115 @@ impl Drop for Viewer {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+enum Page {
+    Connect,
+    Share,
+    #[cfg(windows)]
+    Windows,
+}
+
+impl Page {
+    const ALL: &'static [(Self, &'static str)] = &[
+        (Self::Connect, "Connect"),
+        (Self::Share, "Share this desktop"),
+        #[cfg(windows)]
+        (Self::Windows, "Windows sign-in"),
+    ];
+
+    #[cfg(test)]
+    fn preview(self) -> &'static str {
+        match self {
+            Self::Connect => "connect.png",
+            Self::Share => "share.png",
+            #[cfg(windows)]
+            Self::Windows => "windows.png",
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Microsoft {
+    host: String,
+    port: String,
+    fullscreen: bool,
+    multimon: bool,
+}
+
+#[cfg(windows)]
+impl Microsoft {
+    fn show(&mut self, ui: &mut Ui) -> Option<Result<()>> {
+        ui.label(
+            Text::new("Remote Desktop Connection")
+                .size(19.)
+                .strong()
+                .color(INK),
+        );
+        note(
+            ui,
+            "Connect to a PC that already has Windows Remote Desktop enabled. Windows handles sign-in and reconnects you to your session.",
+        );
+        ui.add_space(8.);
+        let edit = field(
+            ui,
+            "Windows computer",
+            &mut self.host,
+            "Name or IP address",
+            false,
+        );
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        field(ui, "RDP port", &mut self.port, "3389", false);
+        ui.add_space(6.);
+        if ui
+            .checkbox(&mut self.fullscreen, "Start full screen")
+            .changed()
+            && self.fullscreen
+        {
+            self.multimon = false;
+        }
+        if ui
+            .checkbox(&mut self.multimon, "Use all monitors")
+            .changed()
+            && self.multimon
+        {
+            self.fullscreen = false;
+        }
+        ui.add_space(6.);
+        note(
+            ui,
+            "Enter your Windows credentials only in Microsoft's prompt. BreezeRDP invitations and sharing passwords are for the Connect tab.",
+        );
+        if primary(ui, "Open Microsoft Remote Desktop", BLUE) || enter {
+            Some(self.launch())
+        } else {
+            None
+        }
+    }
+
+    fn launch(&self) -> Result<()> {
+        ensure!(
+            !self.host.trim().is_empty(),
+            "Enter the Windows computer name or IP address."
+        );
+        crate::native::WindowsClient {
+            host: Some(self.host.trim().to_owned()),
+            port: port(&self.port)?,
+            fullscreen: self.fullscreen,
+            multimon: self.multimon,
+        }
+        .launch()
+    }
+}
+
 struct Desktop {
     target: Target,
     address: String,
     bind_port: String,
     budget: String,
     control: bool,
-    share_tab: bool,
+    page: Page,
+    #[cfg(windows)]
+    microsoft: Microsoft,
     profile: Profile,
     secret: Zeroizing<String>,
     sharing: Option<Sharing>,
@@ -175,7 +277,14 @@ impl Default for Desktop {
             bind_port: "3390".into(),
             budget: String::new(),
             control: false,
-            share_tab: false,
+            page: Page::Connect,
+            #[cfg(windows)]
+            microsoft: Microsoft {
+                host: String::new(),
+                port: "3389".into(),
+                fullscreen: true,
+                multimon: false,
+            },
             profile: Profile::Balanced,
             secret: Zeroizing::default(),
             sharing: None,
@@ -450,18 +559,17 @@ impl Desktop {
             });
         });
         ui.add_space(14.);
-        let was_sharing = self.share_tab;
+        let old_page = self.page;
         ui.add_enabled_ui(!busy, |ui| {
-            ui.columns(2, |cols| {
-                if button(&mut cols[0], "Connect", !was_sharing, 37.) {
-                    self.share_tab = false;
-                }
-                if button(&mut cols[1], "Share this desktop", was_sharing, 37.) {
-                    self.share_tab = true;
+            ui.columns(Page::ALL.len(), |cols| {
+                for (col, &(page, label)) in cols.iter_mut().zip(Page::ALL) {
+                    if button(col, label, old_page == page, 37.) {
+                        self.page = page;
+                    }
                 }
             });
         });
-        if self.share_tab != was_sharing {
+        if self.page != old_page {
             self.secret.zeroize();
             self.error.clear();
             self.info.clear();
@@ -470,7 +578,23 @@ impl Desktop {
     }
 
     fn form(&mut self, ui: &mut Ui) {
-        let sharing = self.share_tab;
+        #[cfg(windows)]
+        if self.page == Page::Windows {
+            if let Some(result) = self.microsoft.show(ui) {
+                self.info.clear();
+                self.error.clear();
+                match result {
+                    Ok(()) => {
+                        self.info =
+                            "Microsoft Remote Desktop Connection opened in a separate window."
+                                .into()
+                    }
+                    Err(e) => self.error = e.to_string(),
+                }
+            }
+            return;
+        }
+        let sharing = self.page == Page::Share;
         let mut submit = false;
         ui.horizontal_top(|ui| {
             let left = ui.available_width() - 104.;
@@ -634,63 +758,106 @@ impl Desktop {
         }
     }
 
+    fn card(&mut self, ui: &mut Ui) {
+        ui.set_min_width(ui.available_width());
+        if let Some(active) = &mut self.sharing {
+            let ready = !active.invitation.is_empty();
+            let status = if active.stopping {
+                "Stopping sharing"
+            } else if !ready {
+                "Checking your display"
+            } else if active.peer.is_some() {
+                "Viewer connected"
+            } else {
+                "Waiting for a viewer"
+            };
+            ui.label(Text::new(status).size(20.).strong().color(GREEN));
+            ui.label(if self.control {
+                "Mouse and keyboard enabled"
+            } else {
+                "View only"
+            });
+            if ready {
+                ui.add_space(10.);
+                ui.label(Text::new("Invitation").strong());
+                ui.label(Text::new(&active.invitation).monospace().size(13.));
+                if button(ui, "Copy invitation", true, 36.) {
+                    ui.ctx().copy_text(active.invitation.clone());
+                    self.info = "Invitation copied without the password.".into();
+                }
+                note(
+                    ui,
+                    "Paste this into Computer on the other device. Send the password separately.",
+                );
+                if self
+                    .address
+                    .trim()
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+                {
+                    note(ui, "A remote viewer needs an SSH tunnel for this address.");
+                }
+            }
+            if let Some(peer) = active.peer {
+                ui.add_space(10.);
+                ui.label(format!("Connected from {}", peer.ip()));
+                note(ui, &active.traffic);
+            }
+            if !active.stopping && primary(ui, "Stop sharing", RED) {
+                active.stopping = true;
+                active.control.stop();
+            }
+        } else if self.viewer.is_some() {
+            ui.label(Text::new(&self.target.host).size(20.).strong().color(INK));
+            ui.label(&self.info);
+            if primary(
+                ui,
+                if self.info == "Desktop ready" {
+                    "Disconnect"
+                } else {
+                    "Cancel"
+                },
+                RED,
+            ) {
+                self.viewer = None;
+                self.info = "Viewer closed.".into();
+            }
+        } else {
+            ui.push_id(self.page, |ui| self.form(ui));
+        }
+    }
+
     fn draw(&mut self, ui: &mut Ui) {
         self.poll();
         let busy = self.viewer.is_some() || self.sharing.is_some();
         if busy {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(PAPER).inner_margin(22)).show_inside(ui,|ui|{
-            egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{
-                self.header(ui,busy);
-                egui::Frame::new().fill(Color::WHITE).stroke(Stroke::new(1_f32,LINE))
-                    .inner_margin(19).corner_radius(12).show(ui,|ui|{
-                    ui.set_min_width(ui.available_width());
-                    if let Some(active)=&mut self.sharing{
-                        let ready=!active.invitation.is_empty();
-                        let status=if active.stopping{"Stopping sharing"}else if !ready{"Checking your display"}else if active.peer.is_some(){"Viewer connected"}else{"Waiting for a viewer"};
-                        ui.label(Text::new(status).size(20.).strong().color(GREEN));
-                        ui.label(if self.control{"Mouse and keyboard enabled"}else{"View only"});
-                        if ready{
-                            ui.add_space(10.);
-                            ui.label(Text::new("Invitation").strong());
-                            ui.label(Text::new(&active.invitation).monospace().size(13.));
-                            if button(ui,"Copy invitation",true,36.){
-                                ui.ctx().copy_text(active.invitation.clone());
-                                self.info="Invitation copied without the password.".into();
-                            }
-                            note(ui,"Paste this into Computer on the other device. Send the password separately.");
-                            if self.address.trim().parse::<IpAddr>().is_ok_and(|ip|ip.is_loopback()){
-                                note(ui,"A remote viewer needs an SSH tunnel for this address.");
-                            }
+        let panel = egui::Frame::new().fill(PAPER).inner_margin(22);
+        let card = egui::Frame::new()
+            .fill(Color::WHITE)
+            .stroke(Stroke::new(1_f32, LINE))
+            .inner_margin(19)
+            .corner_radius(12);
+        egui::CentralPanel::default()
+            .frame(panel)
+            .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.header(ui, busy);
+                        card.show(ui, |ui| self.card(ui));
+                        ui.add_space(5.);
+                        if !self.error.is_empty() {
+                            ui.label(Text::new(&self.error).color(RED));
+                        } else if !self.info.is_empty() && self.viewer.is_none() {
+                            ui.label(Text::new(&self.info).color(GREEN));
                         }
-                        if let Some(peer)=active.peer{
-                            ui.add_space(10.);
-                            ui.label(format!("Connected from {}",peer.ip()));
-                            note(ui,&active.traffic);
-                        }
-                        if !active.stopping && primary(ui,"Stop sharing",RED){
-                            active.stopping=true;
-                            active.control.stop();
-                        }
-                    }else if self.viewer.is_some(){
-                        ui.label(Text::new(&self.target.host).size(20.).strong().color(INK));
-                        ui.label(&self.info);
-                        if primary(ui,if self.info=="Desktop ready"{"Disconnect"}else{"Cancel"},RED){
-                            self.viewer=None;
-                            self.info="Viewer closed.".into();
-                        }
-                    }else{
-                        ui.push_id(self.share_tab,|ui|self.form(ui));
-                    }
-                });
-                ui.add_space(5.);
-                if !self.error.is_empty(){ui.label(Text::new(&self.error).color(RED));}
-                else if !self.info.is_empty() && self.viewer.is_none(){ui.label(Text::new(&self.info).color(GREEN));}
+                    });
             });
-        });
     }
 }
+
 fn style(ctx: &egui::Context) {
     ctx.set_visuals(egui::Visuals::light());
     ctx.global_style_mut(|s| {
@@ -792,11 +959,11 @@ mod tests {
 
     #[test]
     fn render_forms_without_gpu() {
-        for sharing in [false, true] {
+        for &(page, _) in Page::ALL {
             let ctx = egui::Context::default();
             style(&ctx);
             let mut app = Desktop {
-                share_tab: sharing,
+                page,
                 ..Default::default()
             };
             let mut pixels = vec![[0u8; 4]; 600 * 634];
@@ -821,11 +988,7 @@ mod tests {
             // The whole primary action should be on screen at the default size.
             assert!(pixels.iter().filter(|p| **p == BLUE.to_array()).count() > 17000);
             if let Some(dir) = std::env::var_os("BREEZE_TEST_PREVIEWS") {
-                let path = std::path::PathBuf::from(dir).join(if sharing {
-                    "share.png"
-                } else {
-                    "connect.png"
-                });
+                let path = std::path::PathBuf::from(dir).join(page.preview());
                 xcap::image::save_buffer(
                     path,
                     pixels.as_flattened(),
