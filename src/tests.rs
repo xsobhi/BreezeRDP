@@ -1,0 +1,354 @@
+//! Loopback integration tests. No real desktop, credentials, or input devices.
+use crate::{
+    Profile, auth,
+    capture::{Display, Source},
+    client, host,
+};
+use anyhow::{Context, Result, ensure};
+use ironrdp_input::{MousePosition, Operation, Scancode};
+use ironrdp_server::{DesktopSize, KeyboardEvent, MouseEvent, RdpServerInputHandler};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, watch},
+    time::{Instant, timeout},
+};
+
+struct Recorder(mpsc::UnboundedSender<String>);
+impl RdpServerInputHandler for Recorder {
+    fn keyboard(&mut self, e: KeyboardEvent) {
+        let _ = self.0.send(format!("{e:?}"));
+    }
+    fn mouse(&mut self, e: MouseEvent) {
+        let _ = self.0.send(format!("{e:?}"));
+    }
+}
+
+const WIDTH: u16 = 640;
+const HEIGHT: u16 = 384;
+
+fn test_frame() -> Vec<u8> {
+    let mut p = Vec::new();
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let value = if y < 48 {
+                [30, 68, 124, 255]
+            } else if x < 140 {
+                [217, 222, 230, 255]
+            } else if y % 24 < 5 && x % 156 < 128 {
+                [44, 55, 60, 255]
+            } else {
+                [245, 245, 245, 255]
+            };
+            p.extend_from_slice(&value);
+        }
+    }
+    p
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Case {
+    Connect,
+    SlowLink,
+    CaptureClosed,
+    Negotiation,
+    WrongPin,
+    WrongPassword,
+}
+
+// Model a FIFO link with a 512 kbit/s bandwidth limit and 50 ms one-way
+// propagation. Capacity is per direction. Chunks can be in flight together.
+async fn relay<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+    mut r: R,
+    mut w: W,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (tx, mut rx) = mpsc::channel::<(Instant, Vec<u8>)>(64);
+    let read = async move {
+        let mut free = Instant::now();
+        let mut buf = [0; 1024];
+        loop {
+            let n = r.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            free = free.max(Instant::now()) + Duration::from_secs_f64(n as f64 / 64_000.0);
+            if tx
+                .send((free + Duration::from_millis(50), buf[..n].to_vec()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let write = async move {
+        while let Some((at, data)) = rx.recv().await {
+            tokio::time::sleep_until(at).await;
+            w.write_all(&data).await?;
+        }
+        w.shutdown().await
+    };
+    tokio::try_join!(read, write)?;
+    Ok(())
+}
+
+async fn slow_link(backend: u16) -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        let (front, _) = listener.accept().await.unwrap();
+        let back = tokio::net::TcpStream::connect(("127.0.0.1", backend))
+            .await
+            .unwrap();
+        front.set_nodelay(true).unwrap();
+        back.set_nodelay(true).unwrap();
+        let (fr, fw) = front.into_split();
+        let (br, bw) = back.into_split();
+        let _ = tokio::try_join!(relay(fr, bw), relay(br, fw));
+    });
+    Ok(port)
+}
+
+async fn scenario(case: Case) -> Result<()> {
+    let identity = auth::identity()?;
+    let pin = identity.pin;
+    let password = format!("{:032x}", rand::random::<u128>());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let port = if case == Case::SlowLink {
+        slow_link(port).await?
+    } else {
+        port
+    };
+    let profile = if case == Case::SlowLink {
+        Profile::Slow
+    } else {
+        Profile::Balanced
+    };
+    let options = client::Options {
+        host: "127.0.0.1".into(),
+        port,
+        user: "breeze".into(),
+        domain: None,
+        pin: Some(if case == Case::WrongPin { [0; 32] } else { pin }),
+        profile,
+        password: if case == Case::WrongPassword {
+            "incorrect".to_string()
+        } else {
+            password.clone()
+        },
+    };
+    let (keys, mut events) = mpsc::unbounded_channel();
+    let (frames, rx) = watch::channel(Arc::new(test_frame()));
+    let display = Display {
+        size: DesktopSize {
+            width: WIDTH,
+            height: HEIGHT,
+        },
+        source: Source::Test(rx),
+        profile,
+        bytes: Arc::default(),
+        metrics: Arc::default(),
+        started: Arc::default(),
+        refresh: Arc::default(),
+    };
+    let bytes = display.bytes.clone();
+    let metrics = display.metrics.clone();
+    let started = display.started.clone();
+    let server = async {
+        let (tcp, _) = listener.accept().await?;
+        Box::pin(host::connection(
+            tcp,
+            &identity,
+            password,
+            Recorder(keys),
+            display,
+        ))
+        .await
+    };
+    let viewer = async {
+        if case == Case::Negotiation {
+            // Same X.224 request and selected protocol as the Windows reference.
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+            tcp.write_all(&[3, 0, 0, 19, 14, 224, 0, 0, 0, 0, 0, 1, 0, 8, 0, 11, 0, 0, 0])
+                .await?;
+            let mut response = [0; 19];
+            tcp.read_exact(&mut response).await?;
+            ensure!(
+                response[5] == 0xd0 && response[11] == 2 && response[15..] == [8, 0, 0, 0],
+                "Expected HYBRID_EX"
+            );
+            return Ok(());
+        }
+        let result = Box::pin(client::connect(options)).await;
+        if matches!(case, Case::WrongPin | Case::WrongPassword) {
+            let error = result.err().context("Should have rejected logon")?;
+            let reason = format!("{error:#}");
+            eprintln!("{case:?} rejected: {reason}");
+            if case == Case::WrongPin {
+                ensure!(reason.contains("fingerprint mismatch"));
+            } else {
+                ensure!(reason.contains("RDP logon"));
+            }
+            ensure!(
+                timeout(Duration::from_millis(100), started.notified())
+                    .await
+                    .is_err(),
+                "Rejected session reached display"
+            );
+            return Ok(());
+        }
+        let mut session = result?;
+        ensure!((session.image.width(), session.image.height()) == (WIDTH, HEIGHT));
+        let bottom = (usize::from(WIDTH) * usize::from(HEIGHT) - 1) * 4;
+        let mut reads = 0;
+        while session.image.data()[bottom] < 180 {
+            let outputs = session.read().await?;
+            session.outputs(outputs).await?;
+            reads += 1;
+        }
+        ensure!(session.image.data()[2] > 80, "No blue header");
+        if case == Case::CaptureClosed {
+            drop(frames);
+            timeout(Duration::from_secs(3), async {
+                while let Ok(p) = session.read().await {
+                    if session.outputs(p).await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .context("Host kept the session alive after capture failed")?;
+            return Ok(());
+        }
+        let before = bytes.load(Ordering::Relaxed);
+        frames.send(Arc::new(test_frame())).unwrap();
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        let idle = bytes.load(Ordering::Relaxed) - before;
+        ensure!(idle < 512, "Unchanged frame retransmitted");
+        let mut frame = test_frame();
+        for row in 100..116 {
+            let start = (row * usize::from(WIDTH) + 180) * 4;
+            for pixel in frame[start..start + 48 * 4].as_chunks_mut::<4>().0 {
+                pixel.copy_from_slice(&[196, 32, 28, 255]);
+            }
+        }
+        let start = Instant::now();
+        frames.send(Arc::new(frame)).unwrap();
+        let probe = (108 * usize::from(WIDTH) + 200) * 4;
+        while session.image.data()[probe + 1] > 100 {
+            let outputs = session.read().await?;
+            session.outputs(outputs).await?;
+        }
+        let delta = bytes.load(Ordering::Relaxed) - before - idle;
+        eprintln!(
+            "{case:?} {}x{} / {} reads / first desktop + handshake {} B / idle {} B / edit {} B / edit latency {:?}",
+            WIDTH,
+            HEIGHT,
+            reads,
+            before,
+            idle,
+            delta,
+            start.elapsed()
+        );
+        ensure!(delta > 0 && delta < before);
+        session
+            .send(Some(vec![
+                Operation::MouseMove(MousePosition { x: 35, y: 42 }),
+                Operation::KeyPressed(Scancode::from_u16(30)),
+                Operation::KeyReleased(Scancode::from_u16(30)),
+            ]))
+            .await?;
+        let mut seen = Vec::new();
+        while let Some(event) = events.recv().await {
+            if event.starts_with("Synchronize") {
+                continue;
+            }
+            seen.push(event);
+            if seen.len() == 3 {
+                break;
+            }
+        }
+        ensure!(
+            seen.len() == 3
+                && seen[0].contains("35")
+                && seen[0].contains("42")
+                && seen[1].contains("Pressed")
+                && seen[2].contains("Released"),
+            "Input mismatch {seen:?}"
+        );
+        if case == Case::SlowLink {
+            let samples = metrics.get().context("Missing session metrics")?;
+            timeout(Duration::from_secs(4), async {
+                while samples.rtt.load(Ordering::Relaxed) == u32::MAX {
+                    if let Ok(p) = timeout(Duration::from_millis(150), session.read()).await {
+                        session.outputs(p?).await?;
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .context("No reply to the RTT probe")??;
+            let ms = samples.rtt.load(Ordering::Relaxed);
+            eprintln!("Host measured {ms} ms RTT");
+            ensure!(ms >= 95, "Measurement missed propagation delay");
+        }
+        session.close().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let (server, viewer) = tokio::join!(Box::pin(server), Box::pin(viewer));
+    if let Err(e) = server {
+        eprintln!("Host ended: {e:#}");
+    }
+    viewer
+}
+
+fn run(case: Case) {
+    std::thread::Builder::new()
+        .stack_size(12 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    timeout(Duration::from_secs(12), Box::pin(scenario(case)))
+                        .await
+                        .expect("Loopback timeout")
+                        .unwrap();
+                });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+#[test]
+fn rdp_roundtrip() {
+    run(Case::Connect);
+}
+#[test]
+fn closed_capture_disconnects() {
+    run(Case::CaptureClosed);
+}
+#[test]
+fn shaped_link() {
+    run(Case::SlowLink);
+}
+#[test]
+fn windows_negotiation() {
+    run(Case::Negotiation);
+}
+#[test]
+fn reject_wrong_pin() {
+    run(Case::WrongPin);
+}
+#[test]
+fn reject_wrong_password() {
+    run(Case::WrongPassword);
+}

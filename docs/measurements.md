@@ -1,0 +1,50 @@
+# How BreezeRDP handles a limited connection
+
+## Windows reference
+
+The reference machine ran Windows 11 Pro. [Reverse Anything](https://github.com/morluto/rea) 7.2.0 inspected PE imports and printable strings in the installed client and host. The analysis used local, read-only CLI commands. The following table lists what the files expose. Offsets are decimal byte positions in these builds and can change on update.
+
+| Component | File version | Observation |
+| --- | --- | --- |
+| mstsc.exe | 10.0.26100.8875 | Network and bandwidth detection settings at 924736 and 924832. Persistent bitmap caching at 935184. Graphics counters distinguish cached rectangles and text. |
+| mstscax.dll | 10.0.26100.8875 | Bandwidth and minimum RTT counters at 7021936 and 7022016. Graphics and transport references. Imports include Direct3D 11 and DXGI. |
+| rdpcorets.dll | 10.0.26100.8737 | References to multiple transports, frame acknowledgment timeouts and display/channel bandwidth controls around 1457248, 1473128 and 1488950. Imports include Direct3D 11 and DXGI. |
+| termsrv.dll | 10.0.26100.8115 | Service component examined separately. The same search yielded no useful evidence about graphics pacing. |
+
+Static evidence can identify a feature or a diagnostic counter. It cannot determine which path was active or reproduce the scheduling algorithm. The source and tuning values in this project are independent design choices.
+
+A local X.224 request offering TLS, HYBRID and HYBRID_EX to the installed Windows listener on TCP 3389 returned a negotiation response selecting HYBRID_EX (8). That connection closed before logon. The test `windows_negotiation` sends the same request to an ephemeral BreezeRDP listener and checks the selected protocol. It does not assert equality of every response flag.
+
+Relevant protocol references include Microsoft's [connection sequence](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/023f1e69-cfe8-4ee6-9ee0-7e759fb4e4ee), [security negotiation](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/db98be23-733a-4fd2-b086-002cd2ba02e5), [network auto-detection](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dc672839-4f4e-40b1-a71c-cd6a959baa38) and [graphics acceleration overview](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi/804c3948-3cd0-4169-ac34-3778b672137b).
+
+## Display path
+
+1. After authentication, a capture worker opens the primary screen. It scales frames to the chosen profile. A single latest snapshot replaces any snapshot the encoder hasn't consumed.
+2. The damage tracker compares tile rows against the last pixels handed to IronRDP. The first update covers every tile, including black areas. Adjacent dirty tiles share a rectangle. A new snapshot discards the old rectangle list and resumes scanning at the last delivery position.
+3. The sender measures bytes accepted by the TCP socket after TLS framing. It charges the next update for those bytes at the current target rate. TCP buffers and RDP control traffic can produce bursts. Socket acceptance does not prove a client has displayed the pixels.
+4. The host requests network measurements once a second. When the client supports them, observed bandwidth and the difference between current and minimum round-trip time influence capture frequency, rectangle width and pacing. A 65 ms rise above the minimum reduces the target rate by one third. This threshold is a starting point for testing.
+5. The viewer processes incoming RDP traffic and submits mouse and key events separately from image updates. It sends key and button releases when the window loses focus. The server discards input in view-only mode.
+
+## Reproducing the tests
+
+```sh
+cargo test --locked --release -- --nocapture
+cargo test --locked --release shaped_link -- --nocapture
+```
+
+The tests use ephemeral TLS certificates, random session passwords, loopback sockets, a synthetic 640×384 desktop and an in-memory input recorder. They need no interactive desktop. The simulated connection places a FIFO queue in each direction and limits delivery to 64,000 bytes/s with 50 ms one-way propagation. The edit changes a 48×16 patch crossing a tile boundary.
+
+One Windows release run yielded these measurements.
+
+| Measurement | Loopback, balanced | Simulated 512 kbit/s, slow |
+| --- | ---: | ---: |
+| Host bytes through first desktop, including handshake | 32,956 | 33,689 |
+| Host bytes during 130 ms after identical snapshot | 0 | 0 |
+| Host bytes for the edit | 2,058 | 2,058 |
+| Edit submitted to changed pixel decoded | 1.1 ms | 102.0 ms |
+
+The host measured a 125 ms round-trip time on the simulated path. Scheduling and serialization add to the configured propagation delay. The byte counts cover server-to-client TCP payload, including TLS overhead. The short idle sample excludes later periodic network probes. Certificate and timer variation can change the results.
+
+The edit timing starts when the host publishes its changed image. It excludes user input transit, physical screen capture, compositor presentation and monitor refresh. These are individual observations on a synthetic workload. The tests have no packet loss model, video workload, or side-by-side measurement of xrdp or Windows.
+
+For a separate local display check, run `breezerdp check --roundtrip` from an unlocked desktop. It captures the actual primary monitor, connects a temporary local viewer with input disabled, waits for decoded updates covering every pixel, prints aggregate counts and closes. No files are recorded. The displayed time includes connection setup and first-frame pacing.

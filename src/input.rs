@@ -1,0 +1,276 @@
+use anyhow::{Context, Result};
+use enigo::{
+    Axis, Button, Coordinate,
+    Direction::{self, Press, Release},
+    Enigo, Keyboard, Mouse, Settings,
+};
+use ironrdp_server::{DesktopSize, KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
+use minifb::Key::{self, *};
+
+// Physical keys. Columns are minifb, RDP Set 1 (including E0), Linux
+// evdev and macOS virtual key. Host keyboard layout determines characters.
+const KEYS: &[(Key, u16, u16, u16)] = &[
+    (Escape, 1, 1, 53),
+    (Key1, 2, 2, 18),
+    (Key2, 3, 3, 19),
+    (Key3, 4, 4, 20),
+    (Key4, 5, 5, 21),
+    (Key5, 6, 6, 23),
+    (Key6, 7, 7, 22),
+    (Key7, 8, 8, 26),
+    (Key8, 9, 9, 28),
+    (Key9, 10, 10, 25),
+    (Key0, 11, 11, 29),
+    (Minus, 12, 12, 27),
+    (Equal, 13, 13, 24),
+    (Backspace, 14, 14, 51),
+    (Tab, 15, 15, 48),
+    (Q, 16, 16, 12),
+    (W, 17, 17, 13),
+    (E, 18, 18, 14),
+    (R, 19, 19, 15),
+    (T, 20, 20, 17),
+    (Y, 21, 21, 16),
+    (U, 22, 22, 32),
+    (I, 23, 23, 34),
+    (O, 24, 24, 31),
+    (P, 25, 25, 35),
+    (LeftBracket, 26, 26, 33),
+    (RightBracket, 27, 27, 30),
+    (Enter, 28, 28, 36),
+    (LeftCtrl, 29, 29, 59),
+    (A, 30, 30, 0),
+    (S, 31, 31, 1),
+    (D, 32, 32, 2),
+    (F, 33, 33, 3),
+    (G, 34, 34, 5),
+    (H, 35, 35, 4),
+    (J, 36, 36, 38),
+    (K, 37, 37, 40),
+    (L, 38, 38, 37),
+    (Semicolon, 39, 39, 41),
+    (Apostrophe, 40, 40, 39),
+    (Backquote, 41, 41, 50),
+    (LeftShift, 42, 42, 56),
+    (Backslash, 43, 43, 42),
+    (Z, 44, 44, 6),
+    (X, 45, 45, 7),
+    (C, 46, 46, 8),
+    (V, 47, 47, 9),
+    (B, 48, 48, 11),
+    (N, 49, 49, 45),
+    (M, 50, 50, 46),
+    (Comma, 51, 51, 43),
+    (Period, 52, 52, 47),
+    (Slash, 53, 53, 44),
+    (RightShift, 54, 54, 60),
+    (NumPadAsterisk, 55, 55, 67),
+    (LeftAlt, 56, 56, 58),
+    (Space, 57, 57, 49),
+    (CapsLock, 58, 58, 57),
+    (F1, 59, 59, 122),
+    (F2, 60, 60, 120),
+    (F3, 61, 61, 99),
+    (F4, 62, 62, 118),
+    (F5, 63, 63, 96),
+    (F6, 64, 64, 97),
+    (F7, 65, 65, 98),
+    (F8, 66, 66, 100),
+    (F9, 67, 67, 101),
+    (F10, 68, 68, 109),
+    (F11, 87, 87, 103),
+    (F12, 88, 88, 111),
+    (NumLock, 69, 69, 71),
+    (ScrollLock, 70, 70, 107),
+    (NumPad7, 71, 71, 89),
+    (NumPad8, 72, 72, 91),
+    (NumPad9, 73, 73, 92),
+    (NumPadMinus, 74, 74, 78),
+    (NumPad4, 75, 75, 86),
+    (NumPad5, 76, 76, 87),
+    (NumPad6, 77, 77, 88),
+    (NumPadPlus, 78, 78, 69),
+    (NumPad1, 79, 79, 83),
+    (NumPad2, 80, 80, 84),
+    (NumPad3, 81, 81, 85),
+    (NumPad0, 82, 82, 82),
+    (NumPadDot, 83, 83, 65),
+    (NumPadEnter, 0xe01c, 96, 76),
+    (RightCtrl, 0xe01d, 97, 62),
+    (NumPadSlash, 0xe035, 98, 75),
+    (RightAlt, 0xe038, 100, 61),
+    (Home, 0xe047, 102, 115),
+    (Up, 0xe048, 103, 126),
+    (PageUp, 0xe049, 104, 116),
+    (Left, 0xe04b, 105, 123),
+    (Right, 0xe04d, 106, 124),
+    (End, 0xe04f, 107, 119),
+    (Down, 0xe050, 108, 125),
+    (PageDown, 0xe051, 109, 121),
+    (Insert, 0xe052, 110, 114),
+    (Delete, 0xe053, 111, 117),
+    (LeftSuper, 0xe05b, 125, 55),
+    (RightSuper, 0xe05c, 126, 54),
+];
+
+pub fn scan(key: Key) -> Option<u16> {
+    KEYS.iter().find(|row| row.0 == key).map(|row| row.1)
+}
+
+fn native(scan: u16) -> Option<u16> {
+    let row = KEYS.iter().find(|row| row.1 == scan)?;
+    Some(if cfg!(windows) {
+        row.1
+    } else if cfg!(target_os = "macos") {
+        row.3
+    } else {
+        row.2 + 8
+    })
+}
+
+pub struct Controller {
+    device: Option<Enigo>,
+    remote: DesktopSize,
+    local: (i32, i32),
+    held: Vec<Button>,
+    wheel: [i32; 2],
+}
+
+impl Controller {
+    pub fn new(allowed: bool, remote: DesktopSize) -> Result<Self> {
+        let mut device = None;
+        let mut local = (0, 0);
+        if allowed {
+            #[cfg(target_os = "linux")]
+            anyhow::ensure!(
+                std::env::var_os("WAYLAND_DISPLAY").is_none(),
+                "Remote control requires an X11 session. Use view-only mode on Wayland."
+            );
+            let enigo = Enigo::new(&Settings {
+                linux_delay: 0,
+                ..Settings::default()
+            })
+            .context("Input permission or device unavailable")?;
+            local = enigo.main_display()?;
+            device = Some(enigo);
+        }
+        Ok(Self {
+            device,
+            remote,
+            local,
+            held: Vec::new(),
+            wheel: [0; 2],
+        })
+    }
+    fn key(&mut self, code: u8, extended: bool, direction: Direction) {
+        let s = u16::from(code) | if extended { 0xe000 } else { 0 };
+        if let (Some(d), Some(k)) = (&mut self.device, native(s)) {
+            let _ = d.raw(k, direction);
+        }
+    }
+    fn position(&mut self, x: u16, y: u16) {
+        if let Some(d) = &mut self.device {
+            let x = scale(x, self.remote.width, self.local.0);
+            let y = scale(y, self.remote.height, self.local.1);
+            let _ = d.move_mouse(x, y, Coordinate::Abs);
+        }
+    }
+    fn scroll(&mut self, value: i32, axis: Axis) {
+        let pending = &mut self.wheel[usize::from(axis == Axis::Vertical)];
+        *pending += value;
+        let ticks = *pending / 120;
+        *pending %= 120;
+        if ticks != 0
+            && let Some(d) = &mut self.device
+        {
+            let _ = d.scroll(ticks, axis);
+        }
+    }
+}
+
+fn scale(value: u16, remote: u16, local: i32) -> i32 {
+    let span = i64::from(remote.saturating_sub(1)).max(1);
+    ((i64::from(value).min(span) * i64::from(local - 1) + span / 2) / span) as i32
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        if let Some(d) = &mut self.device {
+            for button in self.held.drain(..) {
+                let _ = d.button(button, Release);
+            }
+        }
+    }
+}
+impl RdpServerInputHandler for Controller {
+    fn keyboard(&mut self, e: KeyboardEvent) {
+        match e {
+            KeyboardEvent::Pressed {
+                code,
+                extended,
+                extended1: false,
+            } => self.key(code, extended, Press),
+            KeyboardEvent::Released {
+                code,
+                extended,
+                extended1: false,
+            } => self.key(code, extended, Release),
+            KeyboardEvent::UnicodePressed(unit) => {
+                if let (Some(d), Some(c)) = (&mut self.device, char::from_u32(u32::from(unit))) {
+                    let _ = d.key(enigo::Key::Unicode(c), Direction::Click);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn mouse(&mut self, e: MouseEvent) {
+        if self.device.is_none() {
+            return;
+        }
+        match e {
+            MouseEvent::Move { x, y } => self.position(x, y),
+            MouseEvent::Button {
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                self.position(x, y);
+                let b = match button {
+                    MouseButton::Left => Button::Left,
+                    MouseButton::Right => Button::Right,
+                    MouseButton::Middle => Button::Middle,
+                    MouseButton::X1 => Button::Back,
+                    MouseButton::X2 => Button::Forward,
+                    _ => return,
+                };
+                if pressed && !self.held.contains(&b) {
+                    self.held.push(b);
+                }
+                if !pressed {
+                    self.held.retain(|v| *v != b);
+                }
+                if let Some(d) = &mut self.device {
+                    let _ = d.button(b, if pressed { Press } else { Release });
+                }
+            }
+            MouseEvent::VerticalScroll { value } => self.scroll(-i32::from(value), Axis::Vertical),
+            MouseEvent::HorizontalScroll { value } => {
+                self.scroll(i32::from(value), Axis::Horizontal)
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn mapping() {
+    assert_eq!(scale(1023, 1024, 1920), 1919);
+    assert_eq!(scale(65535, 1024, 1920), 1919);
+    assert_eq!(scale(0, 1024, 1920), 0);
+    for &(k, s, _, _) in KEYS {
+        assert_eq!(scan(k), Some(s));
+        assert!(native(s).is_some());
+        assert_eq!(KEYS.iter().filter(|row| row.1 == s).count(), 1);
+    }
+}
