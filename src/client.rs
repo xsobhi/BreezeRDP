@@ -1,5 +1,7 @@
 use crate::{
     Profile, auth,
+    clipboard::Clipboard,
+    late::Late,
     trust::{self, Seen, Store},
     udp,
 };
@@ -49,6 +51,7 @@ pub struct Options {
     pub password: String,
     /// Offer the computer to send the desktop over UDP.
     pub udp: bool,
+    pub clipboard: bool,
 }
 
 fn first_size(profile: Profile) -> conn::DesktopSize {
@@ -98,6 +101,15 @@ pub fn h264() -> Option<Box<dyn H264Decoder>> {
         }
     }
     None
+}
+
+/// The decoder, once it has turned a small known picture (64x64, red above blue)
+/// into the right colors. Some Windows editions have none, or one that only starts.
+pub fn tested_h264() -> Option<Box<dyn H264Decoder>> {
+    let picture = h264()?.decode(include_bytes!("probe.h264")).ok()?;
+    let (red, blue) = (picture.data().get(..4)?, picture.data().last_chunk::<4>()?);
+    let right = red[0] > 200 && red[2] < 60 && blue[0] < 60 && blue[2] > 200;
+    right.then(h264)?
 }
 
 struct Graphics {
@@ -250,6 +262,12 @@ pub fn interrupted(error: &anyhow::Error) -> bool {
     })
 }
 
+/// UDP died under the desktop. Either end can notice first, and a server that
+/// does closes TCP as well.
+pub fn lost_udp(session: &Session, error: &anyhow::Error) -> bool {
+    error.is::<crate::udp::Lost>() || session.over_udp() && interrupted(error)
+}
+
 pub struct Session {
     activation: conn::connection_activation::ConnectionActivationFactory,
     refresh: bool,
@@ -261,7 +279,9 @@ pub struct Session {
     /// Answers on their way out over UDP.
     replies: Vec<TunnelMessage>,
     input: Database,
+    late: Late,
     pub image: DecodedImage,
+    clipboard: Option<Clipboard>,
 }
 
 pub async fn connect(options: Options) -> Result<Session> {
@@ -318,6 +338,7 @@ fn logon_error(error: ConnectorError, nla: bool) -> anyhow::Error {
 async fn negotiate(
     options: Options,
     channels: impl Future<Output = Result<ironrdp_dvc::DrdynvcClient>>,
+    clipboard: Option<ironrdp_cliprdr::CliprdrClient>,
 ) -> Result<(TcpStream, ClientConnector, rdp::ShouldUpgrade, bool)> {
     let open = TcpStream::connect((options.host.clone(), options.port));
     let tcp = timeout(Duration::from_secs(12), open)
@@ -328,6 +349,9 @@ async fn negotiate(
     tcp.set_nodelay(true)?;
     let mut machine = ClientConnector::new(config(options)?, tcp.local_addr()?)
         .with_static_channel(channels.await?);
+    if let Some(clipboard) = clipboard {
+        machine.attach_static_channel(clipboard);
+    }
     let mut socket = TokioFramed::new(tcp);
     let start = rdp::connect_begin(&mut socket, &mut machine)
         .await
@@ -369,9 +393,10 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
             profile: Profile::Slow,
             password: String::new(),
             udp: false,
+            clipboard: false,
         };
         let none = async { Ok(ironrdp_dvc::DrdynvcClient::new()) };
-        let (tcp, _, _, nla) = negotiate(options, none).await?;
+        let (tcp, _, _, nla) = negotiate(options, none, None).await?;
         let (tls, observer) = auth::Observer::connector()?;
         let mut tls = tls
             .connect(ServerName::try_from(host.to_owned())?, tcp)
@@ -398,6 +423,7 @@ async fn finalize(
     name: String,
     leaf: Vec<u8>,
     channel: &mut udp::Channel,
+    old_xrdp: &mut bool,
 ) -> conn::ConnectorResult<conn::ConnectionOutcome> {
     use conn::{MultitransportResult, Sequence, custom_err};
     let mut buf = ironrdp_core::WriteBuf::new();
@@ -433,7 +459,7 @@ async fn finalize(
             Some(hint) if licensing => {
                 let pdu = socket.read_by_hint(hint).await;
                 let mut pdu = pdu.map_err(|e| custom_err!("read license", e))?.to_vec();
-                lengthen_license_key(&mut pdu);
+                *old_xrdp |= lengthen_license_key(&mut pdu);
                 buf.clear();
                 let written = machine.step(&pdu, socket.last_read_at(), &mut buf)?;
                 if written.size().is_some() {
@@ -452,25 +478,29 @@ async fn finalize(
 // xrdp plays the license exchange with a fixed 511-bit key and ignores the
 // answer. IronRDP wants 512 bits, so set the top bit. This key only covers the
 // license data, inside TLS. A server that does use it would refuse the answer.
-fn lengthen_license_key(pdu: &mut [u8]) {
+// True if it was that key: only xrdp up to version 0.10.0 has it.
+fn lengthen_license_key(pdu: &mut [u8]) -> bool {
     use ironrdp_pdu::rdp::server_license::{LicensePdu, cert::CertificateType};
     let request = ironrdp_pdu::mcs::decode_send_data_indication(pdu)
         .and_then(|data| data.decode_user_data::<LicensePdu>());
     let Ok(LicensePdu::ServerLicenseRequest(request)) = request else {
-        return;
+        return false;
     };
     let Some(CertificateType::Proprietary(cert)) =
         request.server_certificate.map(|c| c.certificate)
     else {
-        return;
+        return false;
     };
     // Little-endian, followed by eight zero bytes.
     let modulus = cert.public_key.modulus;
     if modulus.len() == 72
         && let Some(at) = pdu.windows(72).position(|w| w == modulus)
     {
+        let short = pdu[at + 63] < 0x80;
         pdu[at + 63] |= 0x80;
+        return short;
     }
+    false
 }
 
 // xrdp draws and sends pointers as soon as it offers a new desktop size, before
@@ -534,10 +564,21 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
     };
     let known = store.as_ref().and_then(|s| s.get(&address));
     let tls = auth::connector(explicit.or(known.and_then(|k| k.pin)))?;
+    let (mut clipboard, remote) = match options.clipboard.then(Clipboard::start) {
+        Some(Ok((clipboard, backend))) => (
+            Some(clipboard),
+            Some(ironrdp_cliprdr::CliprdrClient::new(backend)),
+        ),
+        Some(Err(error)) => {
+            eprintln!("{error:#}");
+            (None, None)
+        }
+        None => (None, None),
+    };
     // Starting the decoder takes a moment, about as long as reaching the server.
-    let decoder = tokio::task::spawn_blocking(h264);
+    let decoder = tokio::task::spawn_blocking(tested_h264);
     let channels = async { Ok(channels(decoder.await?)) };
-    let (tcp, mut machine, start, nla) = negotiate(options, channels).await?;
+    let (tcp, mut machine, start, nla) = negotiate(options, channels, remote).await?;
     ensure!(
         nla || !known.is_some_and(|k| k.nla),
         "This computer used NLA before and does not offer it now. The password was not sent. Connect again and decide in the question that appears."
@@ -565,8 +606,15 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
     let mut socket = TokioFramed::new(tls);
     // The certificate is verified. Only from here on may the password go out.
     rdp::mark_as_upgraded(start, &mut machine);
-    let mut udp = udp::Channel::new();
-    let outcome = finalize(machine, &mut socket, name, certificate, &mut udp);
+    let (mut udp, mut old_xrdp) = (udp::Channel::new(), false);
+    let outcome = finalize(
+        machine,
+        &mut socket,
+        name,
+        certificate,
+        &mut udp,
+        &mut old_xrdp,
+    );
     let outcome = Box::pin(outcome).await;
     let result = outcome
         .and_then(conn::ConnectionOutcome::into_connected)
@@ -576,6 +624,11 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         && let Some(Err(e)) = store.as_mut().map(|s| s.saw_nla(&address))
     {
         eprintln!("Could not remember that this computer uses NLA: {e:#}");
+    }
+    if let Some(clipboard) = &mut clipboard {
+        let channels = &result.static_channels;
+        let id = channels.get_channel_id_by_type::<ironrdp_cliprdr::CliprdrClient>();
+        clipboard.joined(id, old_xrdp);
     }
     let image = framebuffer(result.desktop_size)?;
     let mut stage = ActiveStageBuilder {
@@ -608,6 +661,8 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         replies: Vec::new(),
         image,
         input: Database::new(),
+        late: Late::default(),
+        clipboard,
     })
 }
 
@@ -790,7 +845,12 @@ impl Session {
         let mut changed = false;
         for output in outputs {
             match output {
-                ActiveStageOutput::ResponseFrame(data) => self.socket.write_all(&data).await?,
+                ActiveStageOutput::ResponseFrame(data) => {
+                    let clipboard = self.clipboard.as_mut();
+                    if !clipboard.is_some_and(|c| c.queue().takes(&data)) {
+                        self.socket.write_all(&data).await?;
+                    }
+                }
                 ActiveStageOutput::GraphicsUpdate(_) => changed = true,
                 ActiveStageOutput::Terminate(reason) => {
                     bail!("Server closed the session ({reason:?})")
@@ -800,6 +860,12 @@ impl Session {
                         .await
                         .context("Desktop reactivation timed out")??;
                     changed = true;
+                    let late = self.late.take();
+                    for output in self.stage.process_fastpath_input(&mut self.image, &late)? {
+                        if let ActiveStageOutput::ResponseFrame(data) = output {
+                            self.socket.write_all(&data).await?;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -822,6 +888,7 @@ impl Session {
             Some(actions) => self.input.apply(actions),
             None => self.input.release_all(),
         };
+        self.late.note(&events);
         let outputs = self
             .stage
             .process_fastpath_input(&mut self.image, &events)?;
@@ -840,9 +907,23 @@ impl Session {
         Ok(())
     }
 
-    #[cfg(test)]
     pub fn over_udp(&self) -> bool {
         self.stage.reliable_udp_dvc_tunnel_in_use()
+    }
+
+    /// Pass on what the clipboards want from each other. Returns something to
+    /// tell the person, if any.
+    pub async fn clipboard(&mut self) -> Result<Option<&'static str>> {
+        let Some(clipboard) = &mut self.clipboard else {
+            return Ok(None);
+        };
+        let notice = clipboard.collect(&mut self.stage)?;
+        if let Some(part) = clipboard.queue().part() {
+            let (length, start) = (part.len(), std::time::Instant::now());
+            self.socket.write_all(part).await?;
+            clipboard.queue().wrote(length, start.elapsed());
+        }
+        Ok(notice)
     }
 
     pub async fn resize(&mut self, width: u32, height: u32) -> Result<bool> {
@@ -860,6 +941,7 @@ impl Session {
             return Ok(false);
         };
         self.send_channel(batch?).await?;
+        self.late.take();
         Ok(true)
     }
 
@@ -928,6 +1010,7 @@ mod tests {
             profile: Profile::Slow,
             password: "secret".into(),
             udp: true,
+            clipboard: false,
         };
         let list = Store::load(store.path().into());
         let (result, (_, sent)) = tokio::join!(
@@ -984,13 +1067,13 @@ mod tests {
         let byte = |i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
         let before: Vec<u8> = (0..hex.len()).step_by(2).map(byte).collect();
         let mut pdu = before.clone();
-        lengthen_license_key(&mut pdu);
+        assert!(lengthen_license_key(&mut pdu));
         let changed: Vec<_> = (0..pdu.len()).filter(|&i| pdu[i] != before[i]).collect();
         assert_eq!(changed.len(), 1);
         assert_eq!((before[changed[0]], pdu[changed[0]]), (0x70, 0xf0));
         // Anything else stays as it came.
         let mut other = before[..40].to_vec();
-        lengthen_license_key(&mut other);
+        assert!(!lengthen_license_key(&mut other));
         assert_eq!(other, before[..40]);
     }
 

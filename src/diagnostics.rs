@@ -43,6 +43,7 @@ async fn run() -> Result<()> {
         user: "breeze".into(),
         domain: None,
         udp: false,
+        clipboard: false,
     };
     let started = Instant::now();
     let host = async {

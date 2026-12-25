@@ -119,6 +119,8 @@ export!(Java_io_github_xsobhi_breezerdp_Native_open(env, host: JString<'a>, port
         },
         password: text(&mut env, &password),
         udp: true,
+        // shortcut: no clipboard sync yet, needs an Android backend in clipboard.rs.
+        clipboard: false,
     };
     let trusted = PathBuf::from(text(&mut env, &trusted));
     Box::into_raw(Box::new(Desktop::open(options, trusted))) as jlong

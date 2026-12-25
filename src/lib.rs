@@ -9,6 +9,8 @@
 mod android;
 mod auth;
 mod client;
+mod clipboard;
+mod late;
 mod profile;
 mod session;
 mod trust;

@@ -1,5 +1,5 @@
 use crate::Profile;
-use crate::client::{self, Options, Session, interrupted};
+use crate::client::{self, Options, Session, interrupted, lost_udp};
 use anyhow::Result;
 use ironrdp_input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::geometry::InclusiveRectangle;
@@ -178,22 +178,40 @@ impl Input {
 // Coalesce damage until the next display tick. Keep only a bounding box so
 // a slow viewer never builds up an unbounded queue of small rectangles.
 #[derive(Default)]
-struct Damage(Option<InclusiveRectangle>);
+struct Damage {
+    area: Option<InclusiveRectangle>,
+    /// Mix neighbors when the picture does not fit the window's pixels.
+    smooth: bool,
+}
+
+// Two colors, `part` of 256 from the second one.
+fn mix(a: u32, b: u32, part: u32) -> u32 {
+    let of = |mask| ((a & mask) * (256 - part) + (b & mask) * part) >> 8 & mask;
+    of(0xff00ff) | of(0xff00)
+}
+
+// The two pixels around the center of pixel `at` of `out`, and the part of the
+// second one.
+fn between(at: usize, out: usize, size: usize) -> (usize, usize, u32) {
+    let position = ((2 * at + 1) * size * 128 / out).saturating_sub(128);
+    let first = (position >> 8).min(size - 1);
+    (first, (first + 1).min(size - 1), (position & 255) as u32)
+}
 
 impl Damage {
     fn add(&mut self, r: &InclusiveRectangle) {
-        if let Some(old) = &mut self.0 {
+        if let Some(old) = &mut self.area {
             old.left = old.left.min(r.left);
             old.top = old.top.min(r.top);
             old.right = old.right.max(r.right);
             old.bottom = old.bottom.max(r.bottom);
         } else {
-            self.0 = Some(r.clone());
+            self.area = Some(r.clone());
         }
     }
 
     fn full(&mut self) {
-        self.0 = Some(InclusiveRectangle {
+        self.area = Some(InclusiveRectangle {
             left: 0,
             top: 0,
             right: u16::MAX,
@@ -208,25 +226,60 @@ impl Damage {
         (width, height): (usize, usize),
         window: (usize, usize),
     ) {
-        let Some(r) = self.0.take() else {
+        let Some(mut r) = self.area.take() else {
             return;
         };
+        let (ox, oy, dw, dh) = viewport(window, (width, height));
+        if self.smooth {
+            // A pixel also shows up in its neighbors.
+            let reach = 1 + width.div_ceil(dw) as u16;
+            r.left = r.left.saturating_sub(reach);
+            r.top = r.top.saturating_sub(reach);
+            r.right = r.right.saturating_add(reach);
+            r.bottom = r.bottom.saturating_add(reach);
+        }
         let left = r.left as usize;
         let right = (r.right as usize + 1).min(width);
         if left >= right {
             return;
         }
         let src = src.as_chunks::<4>().0;
-        let (ox, oy, dw, dh) = viewport(window, (width, height));
         // Invert the nearest-neighbor sampling map to bound the output work.
         let x1 = (left * dw).div_ceil(width);
         let x2 = (right * dw).div_ceil(width);
         let y1 = (r.top as usize * dh).div_ceil(height);
         let y2 = (((r.bottom as usize + 1).min(height)) * dh).div_ceil(height);
+        let rgb = |pixel: &[u8; 4]| u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]);
+        if self.smooth {
+            // Rows are stretched once and kept for the next ones that need them.
+            let columns: Vec<_> = (x1..x2).map(|x| between(x, dw, width)).collect();
+            let mut rows = [
+                (usize::MAX, vec![0; x2 - x1]),
+                (usize::MAX, vec![0; x2 - x1]),
+            ];
+            for y in y1..y2 {
+                let (first, second, part) = between(y, dh, height);
+                for line in [first, second] {
+                    let (known, row) = &mut rows[line & 1];
+                    if *known != line {
+                        *known = line;
+                        let from = &src[line * width..][..width];
+                        for (out, &(a, b, part)) in row.iter_mut().zip(&columns) {
+                            *out = mix(rgb(&from[a]), rgb(&from[b]), part);
+                        }
+                    }
+                }
+                let to = (oy + y) * window.0 + ox;
+                let (above, below) = (&rows[first & 1].1, &rows[second & 1].1);
+                for ((out, a), b) in dst[to + x1..to + x2].iter_mut().zip(above).zip(below) {
+                    *out = mix(*a, *b, part);
+                }
+            }
+            return;
+        }
         for y in y1..y2 {
             let from = (y * height / dh) * width;
             let to = (oy + y) * window.0 + ox;
-            let rgb = |pixel: &[u8; 4]| u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]);
             if dw == width {
                 for (out, pixel) in dst[to + x1..to + x2]
                     .iter_mut()
@@ -243,12 +296,25 @@ impl Damage {
     }
 }
 
+#[cfg(windows)]
+use crate::fullscreen::Screen;
+// shortcut: full screen is for Windows only, the window library has none on
+// Linux and macOS. Those keep a normal window.
+#[cfg(not(windows))]
+struct Screen;
+
 pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Result<()> {
+    #[cfg(windows)]
+    crate::fullscreen::prepare();
     let profile = options.profile;
     // Kept for the whole session: a lost UDP channel means signing in again.
     let secret = Zeroizing::new(std::mem::take(&mut options.password));
     let mut template = options.clone();
     options.password = secret.to_string();
+    #[cfg(windows)]
+    let mut screen = Screen::new(options.host.clone());
+    #[cfg(not(windows))]
+    let mut screen = Screen;
     let mut session = client::connect(options).await?;
     let mut window = Window::new(
         "BreezeRDP",
@@ -261,6 +327,11 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
         },
     )?;
     window.set_target_fps(0);
+    #[cfg(windows)]
+    crate::fullscreen::place(
+        &mut window,
+        (session.image.width().into(), session.image.height().into()),
+    );
     let mut input = Input::new(&mut window);
     let mut attempts = 0u32;
     loop {
@@ -268,6 +339,7 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
         let shown = show(
             &mut window,
             &mut input,
+            &mut screen,
             &mut session,
             profile,
             fixed_size,
@@ -277,7 +349,7 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
-        let lost_udp = template.udp && failure.is::<crate::udp::Lost>();
+        let lost_udp = template.udp && lost_udp(&session, &failure);
         let again = lost_udp || reconnect && interrupted(&failure);
         if !window.is_open() || !again || attempts >= 3 {
             return Err(failure);
@@ -285,6 +357,9 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
         // A line that loses UDP once gets TCP alone from here on.
         template.udp &= !lost_udp;
         drop(session);
+        // The title bar shows how it goes, and the keyboard is free.
+        #[cfg(windows)]
+        let was_full = screen.leave(&window);
         loop {
             attempts += 1;
             window.set_title(&format!("BreezeRDP    Reconnecting {attempts}/3"));
@@ -309,6 +384,10 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
                 Ok(new_session) => {
                     window.set_title("BreezeRDP");
                     session = new_session;
+                    #[cfg(windows)]
+                    if was_full {
+                        screen.enter(&window);
+                    }
                     break;
                 }
                 // Retry a failed socket open only. A peer that rejects TLS
@@ -323,6 +402,7 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
 async fn show(
     window: &mut Window,
     input: &mut Input,
+    #[cfg_attr(not(windows), allow(unused_variables))] screen: &mut Screen,
     session: &mut Session,
     profile: Profile,
     fixed_size: bool,
@@ -342,6 +422,7 @@ async fn show(
     let mut pending = resumed.then(Instant::now);
     let mut last_request = (w as u32, h as u32);
     let mut focused = false;
+    let mut told = None;
     while window.is_open() {
         tokio::select! {
             outputs=session.read()=>{
@@ -366,8 +447,15 @@ async fn show(
                     pixels.clear();
                     pixels.resize(canvas.0*canvas.1,0);
                     dirty.full();
+                    dirty.smooth=!viewport(canvas,(w,h)).2.is_multiple_of(w);
+                }
+                #[cfg(windows)]
+                if screen.lift(&mut pixels,canvas) {
+                    dirty.full();
                 }
                 dirty.render(session.image.data(),&mut pixels,(w,h),canvas);
+                #[cfg(windows)]
+                screen.paint(&mut pixels,canvas);
                 window.update_with_buffer(&pixels,canvas.0,canvas.1)?;
                 if !fixed_size && window.get_size()!=last_window {
                     last_window=window.get_size();
@@ -381,11 +469,26 @@ async fn show(
                         }
                     } else { pending=None; }
                 }
-                let events=input.events(window);
+                if let Some(notice)=session.clipboard().await? {
+                    window.set_title(&format!("BreezeRDP    {notice}"));
+                    told=Some(Instant::now());
+                    #[cfg(windows)]
+                    screen.tell(notice);
+                }
+                if told.is_some_and(|at| at.elapsed()>Duration::from_secs(8)) {
+                    window.set_title("BreezeRDP");
+                    told=None;
+                }
+                #[cfg_attr(not(windows),allow(unused_mut))]
+                let mut events=input.events(window);
                 #[cfg(windows)]
                 let active=crate::native::focused();
                 #[cfg(not(windows))]
                 let active=window.is_active();
+                #[cfg(windows)]
+                let changed=screen.step(window,&mut events,active);
+                #[cfg(not(windows))]
+                let changed=false;
                 if active {
                     #[cfg(windows)]
                     if !focused {
@@ -397,6 +500,9 @@ async fn show(
                 } else if focused {
                     session.send(None).await?;
                     focused=false;
+                }
+                if changed {
+                    session.send(None).await?;
                 }
             }
         }
@@ -431,6 +537,40 @@ fn redraw_changed_rows_and_clip_bounds() {
     );
     d.render(&[0; 48], &mut dst, (4, 3), (4, 3));
     assert_eq!(dst[11], 0x252525);
+}
+
+#[test]
+fn smooth_scaling_has_no_seams() {
+    let (size, window) = ((40, 30), (60, 45));
+    let mut src = vec![0u8; size.0 * size.1 * 4];
+    let mut d = Damage {
+        smooth: true,
+        ..Default::default()
+    };
+    let mut dst = vec![0; window.0 * window.1];
+    d.full();
+    d.render(&src, &mut dst, size, window);
+    // Change a part, and draw only that. It must equal a complete picture.
+    for y in 10..=19 {
+        for x in 10..=14 {
+            src[(y * size.0 + x) * 4..][..3].copy_from_slice(&[(x * 16) as u8, 200, (y * 9) as u8]);
+        }
+    }
+    d.add(&InclusiveRectangle {
+        left: 10,
+        top: 10,
+        right: 14,
+        bottom: 19,
+    });
+    d.render(&src, &mut dst, size, window);
+    let mut whole = vec![0; window.0 * window.1];
+    d.full();
+    d.render(&src, &mut whole, size, window);
+    assert!(dst == whole);
+    assert_eq!(mix(0x102030, 0x102030, 77), 0x102030);
+    assert_eq!(mix(0, 0xffffff, 128), 0x7f7f7f);
+    assert_eq!(between(0, 60, 40), (0, 1, 0));
+    assert_eq!(between(59, 60, 40).1, 39);
 }
 
 #[test]

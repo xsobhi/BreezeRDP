@@ -28,6 +28,7 @@ fn main() -> anyhow::Result<()> {
         profile: Profile::Balanced,
         password,
         udp: true,
+        clipboard: false,
     };
     let desktop = std::sync::Arc::new(Desktop::open(options, trusted));
     let watched = desktop.clone();

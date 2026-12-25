@@ -95,17 +95,39 @@ fn is_modifier(code: u16) -> bool {
     matches!(code & 0xff, 0x1d | 0x2a | 0x36 | 0x38) && code != 0xe02a
 }
 
+// Grabbed keys overtake the others in the message queue. Put them back by time,
+// but never change the order within one of the two: a key must not come up
+// before it goes down.
+#[cfg(any(windows, test))]
+fn merge<T>(events: Vec<(i32, T)>, grabs: Vec<(i32, T)>) -> Vec<T> {
+    let mut all = Vec::with_capacity(events.len() + grabs.len());
+    let mut grabs = grabs.into_iter().peekable();
+    for (time, event) in events {
+        while let Some((_, grab)) = grabs.next_if(|(at, _)| at.wrapping_sub(time) <= 0) {
+            all.push(grab);
+        }
+        all.push(event);
+    }
+    all.extend(grabs.map(|(_, grab)| grab));
+    all
+}
+
 #[cfg(windows)]
-pub use window::{events, focused, hook, locks, work_area};
+pub use window::{
+    DISPLAY_CHANGED, FULL, GRABBED, WANTED, WINDOW, dpi, events, focused, hook, locks, work_area,
+};
 
 // The window library drops Alt, AltGr and other keys, keeps only the last
 // wheel step and misses a tap that starts and ends between two redraws.
 #[cfg(windows)]
 mod window {
-    use super::{is_modifier, key_code};
+    use super::{is_modifier, key_code, merge};
     use crate::viewer::Event;
     use ironrdp_input::MouseButton;
-    use std::cell::{Cell, RefCell};
+    use std::{
+        cell::{Cell, RefCell},
+        sync::atomic::{AtomicIsize, Ordering::Relaxed},
+    };
 
     type Proc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
     #[link(name = "user32")]
@@ -121,15 +143,35 @@ mod window {
         fn SetCapture(window: isize) -> isize;
         fn ReleaseCapture() -> i32;
         fn GetFocus() -> isize;
+        fn GetForegroundWindow() -> isize;
+        fn GetMessageTime() -> i32;
+        fn GetDC(window: isize) -> isize;
+        fn ReleaseDC(window: isize, dc: isize) -> i32;
         fn GetKeyState(key: i32) -> i16;
         fn SystemParametersInfoW(action: u32, param: u32, data: *mut [i32; 4], flags: u32) -> i32;
         fn MapVirtualKeyW(code: u32, kind: u32) -> u32;
     }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn GetDeviceCaps(dc: isize, index: i32) -> i32;
+    }
+
+    /// A key that the full-screen keyboard hook kept from Windows. Scancode,
+    /// 0x10000 for a press, and the time of the event.
+    pub const GRABBED: u32 = 0x8001;
+    /// The viewer's window, for the thread of that hook.
+    pub static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
     thread_local! {
         static PREVIOUS: Cell<isize> = const { Cell::new(0) };
         static FOCUSED: Cell<bool> = const { Cell::new(false) };
-        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        static EVENTS: RefCell<Vec<(i32, Event)>> = const { RefCell::new(Vec::new()) };
+        static GRABS: RefCell<Vec<(i32, Event)>> = const { RefCell::new(Vec::new()) };
+        /// The window covers the screen.
+        pub static FULL: Cell<bool> = const { Cell::new(false) };
+        /// Someone asked for a maximized window.
+        pub static WANTED: Cell<bool> = const { Cell::new(false) };
+        pub static DISPLAY_CHANGED: Cell<bool> = const { Cell::new(false) };
     }
 
     pub fn hook(window: &minifb::Window) {
@@ -142,14 +184,18 @@ mod window {
             PREVIOUS.set(SetWindowLongPtrW(handle, GWLP_WNDPROC, ours));
             FOCUSED.set(GetFocus() == handle);
         }
+        WINDOW.store(handle, Relaxed);
     }
 
     pub fn focused() -> bool {
-        FOCUSED.get()
+        // Ctrl+Alt+Del and permission prompts take the keyboard away without a
+        // message to the window.
+        // SAFETY: no conditions.
+        FOCUSED.get() && unsafe { GetForegroundWindow() } == WINDOW.load(Relaxed)
     }
 
     pub fn events() -> Vec<Event> {
-        EVENTS.take()
+        merge(EVENTS.take(), GRABS.take())
     }
 
     fn button(message: u32, wparam: usize) -> Option<(MouseButton, bool)> {
@@ -176,8 +222,36 @@ mod window {
         wparam: usize,
         lparam: isize,
     ) -> isize {
-        let position = || Event::Move(lparam as i16 as f32, (lparam >> 16) as i16 as f32);
+        let mut wparam = wparam;
+        match message {
+            // Maximize, from the button, a double click on the title bar or
+            // the keyboard. A minimized full-screen window just comes back.
+            0x112 if wparam & 0xfff0 == 0xf030 => {
+                if !FULL.get() {
+                    WANTED.set(true);
+                    return 0;
+                }
+                wparam = 0xf120;
+            }
+            // Dragged to the top edge.
+            0x005 if wparam == 2 => WANTED.set(true),
+            // WM_DISPLAYCHANGE, WM_DPICHANGED
+            0x07e | 0x2e0 => DISPLAY_CHANGED.set(true),
+            // Alt+Space is for the remote computer.
+            0x106 if FULL.get() => return 0,
+            _ => {}
+        }
+        // SAFETY: no conditions.
+        let time = unsafe { GetMessageTime() };
+        let position = || {
+            let (x, y) = (lparam as i16, (lparam >> 16) as i16);
+            (time, Event::Move(f32::from(x), f32::from(y)))
+        };
         EVENTS.with_borrow_mut(|events| match message {
+            GRABBED => {
+                let event = Event::Key(wparam as u16, wparam >> 16 & 1 == 1);
+                GRABS.with_borrow_mut(|grabs| grabs.push((lparam as i32, event)));
+            }
             // WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP
             0x100 | 0x101 | 0x104 | 0x105 => {
                 let down = message & 1 == 0;
@@ -194,15 +268,15 @@ mod window {
                 {
                     // Print Screen has no press message of its own.
                     if code == 0xe037 && !down {
-                        events.push(Event::Key(code, true));
+                        events.push((time, Event::Key(code, true)));
                     }
-                    events.push(Event::Key(code, down));
+                    events.push((time, Event::Key(code, down)));
                 }
             }
             // WM_SETFOCUS, WM_KILLFOCUS
             0x007 | 0x008 => FOCUSED.set(message == 0x007),
             0x200 => {
-                if let Some(last @ Event::Move(..)) = events.last_mut() {
+                if let Some(last @ (_, Event::Move(..))) = events.last_mut() {
                     *last = position();
                 } else {
                     events.push(position());
@@ -210,12 +284,12 @@ mod window {
             }
             0x20a | 0x20e => {
                 let units = i32::from((wparam >> 16) as i16);
-                events.push(Event::Wheel(message == 0x20a, units));
+                events.push((time, Event::Wheel(message == 0x20a, units)));
             }
             _ => {
                 if let Some((button, down)) = button(message, wparam) {
                     events.push(position());
-                    events.push(Event::Button(button, down));
+                    events.push((time, Event::Button(button, down)));
                 }
             }
         });
@@ -247,10 +321,22 @@ mod window {
         // SAFETY: SPI_GETWORKAREA fills one RECT of four 32-bit values.
         let ok = unsafe { SystemParametersInfoW(0x30, 0, &mut area, 0) } != 0;
         let [left, top, right, bottom] = area;
-        // Title bar and borders of a normal window.
-        let width = usize::try_from(right - left - 16).ok()?;
-        let height = usize::try_from(bottom - top - 39).ok()?;
+        // Title bar and borders of a normal window, 16 by 39 at 96 DPI.
+        let border = |size: i32| (size * dpi() as i32 + 95) / 96;
+        let width = usize::try_from(right - left - border(16)).ok()?;
+        let height = usize::try_from(bottom - top - border(39)).ok()?;
         ok.then_some((width, height))
+    }
+
+    /// Of the main screen, 96 for a scale of 100%.
+    pub fn dpi() -> u32 {
+        // SAFETY: the context of the screen, given back. 88 is LOGPIXELSX.
+        unsafe {
+            let dc = GetDC(0);
+            let dpi = GetDeviceCaps(dc, 88);
+            ReleaseDC(0, dc);
+            dpi.max(96) as u32
+        }
     }
 }
 
@@ -273,6 +359,19 @@ fn windows_keys_to_scancodes() {
         assert_eq!(message(scan, extended), expected, "{scan:x} {extended}");
     }
     assert!(is_modifier(0xe01d) && is_modifier(0x2a) && !is_modifier(0x1e));
+}
+
+#[test]
+fn grabbed_keys_go_back_between_the_others() {
+    let merged = merge(vec![(10, 'a'), (30, 'b')], vec![(20, 'X'), (40, 'Y')]);
+    assert_eq!(merged, ['a', 'X', 'b', 'Y']);
+    // A clock that jumps back or wraps around does not turn a key over.
+    assert_eq!(merge(vec![(10, 'a'), (5, 'A')], vec![]), ['a', 'A']);
+    let merged = merge(
+        vec![(i32::MAX, 'a'), (i32::MIN + 5, 'b')],
+        vec![(i32::MIN, 'X')],
+    );
+    assert_eq!(merged, ['a', 'X', 'b']);
 }
 
 #[test]

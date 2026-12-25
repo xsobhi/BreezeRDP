@@ -1,9 +1,8 @@
 //! A desktop session driven from outside: commands go in, events and changed
 //! pixels come out. The Android app and `examples/drive.rs` use this.
 use crate::{
-    client::{self, Options, Session, interrupted},
+    client::{self, Options, Session, interrupted, lost_udp},
     trust::{self, Question, Store},
-    udp,
 };
 use anyhow::{Result, anyhow};
 use ironrdp_input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
@@ -257,7 +256,7 @@ impl Worker {
                 }
                 Ok(End::Retry) => attempts = 1,
                 Err(e) => {
-                    let lost_udp = template.udp && e.is::<udp::Lost>();
+                    let lost_udp = template.udp && lost_udp(&session, &e);
                     if !(lost_udp || interrupted(&e)) || attempts >= 3 {
                         return Err(e);
                     }

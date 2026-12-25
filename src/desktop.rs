@@ -16,7 +16,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -30,6 +30,7 @@ const RED: Color = Color::from_rgb(179, 42, 52);
 const PAPER: Color = Color::from_rgb(246, 249, 253);
 
 const COMPUTER_PORT: &str = "3389";
+const SILENT: &str = "Some computers only answer over their own VPN or from networks they know. If another VPN is switched on, it can be the reason: try without it.";
 const SHARED_PORT: &str = "3390";
 
 #[derive(Default)]
@@ -43,6 +44,8 @@ struct Target {
     pin: String,
     fixed: bool,
     reconnect: bool,
+    /// The clipboard is not shared.
+    apart: bool,
 }
 
 fn port(s: &str) -> Result<u16> {
@@ -141,6 +144,9 @@ impl Target {
         if self.fixed {
             args.push("--fixed-size".into());
         }
+        if self.apart {
+            args.push("--no-clipboard".into());
+        }
         Ok(args)
     }
 }
@@ -153,11 +159,16 @@ struct Computer {
     port: u16,
     user: String,
     profile: Profile,
+    apart: bool,
 }
+
+const APART: &str = "no clipboard";
 
 impl Computer {
     fn parse(line: &str) -> Option<Self> {
-        let [name, host, port, user, profile] = line.split('\t').collect::<Vec<_>>()[..] else {
+        // The last field is missing in lines from before version 0.4.1.
+        let fields = line.split('\t').collect::<Vec<_>>();
+        let [name, host, port, user, profile, ref rest @ ..] = fields[..] else {
             return None;
         };
         Some(Self {
@@ -166,18 +177,20 @@ impl Computer {
             port: port.parse().ok()?,
             user: user.into(),
             profile: Profile::ALL.into_iter().find(|p| p.label() == profile)?,
+            apart: rest.contains(&APART),
         })
     }
 
     fn line(&self) -> String {
         let field = |s: &str| s.replace(char::is_control, " ").trim().to_string();
         format!(
-            "{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
             field(&self.name),
             field(&self.host),
             self.port,
             field(&self.user),
-            self.profile.label()
+            self.profile.label(),
+            if self.apart { APART } else { "clipboard" }
         )
     }
 }
@@ -332,6 +345,7 @@ struct Desktop {
     computers: Vec<Computer>,
     name: String,
     check: Option<Receiver<Result<Option<Question>>>>,
+    check_since: Instant,
     question: Option<Question>,
     sharing: Option<Sharing>,
     viewer: Option<Viewer>,
@@ -349,6 +363,7 @@ impl Default for Desktop {
             computers: Vec::new(),
             name: String::new(),
             check: None,
+            check_since: Instant::now(),
             question: None,
             address: "127.0.0.1".into(),
             bind_port: SHARED_PORT.into(),
@@ -412,6 +427,7 @@ impl Desktop {
             let _ = tx.send(look());
         });
         self.check = Some(check);
+        self.check_since = Instant::now();
         self.info = "Checking the computer…".into();
         Ok(())
     }
@@ -431,6 +447,7 @@ impl Desktop {
             port: port(&self.target.port)?,
             user: self.target.user.trim().into(),
             profile: self.profile,
+            apart: self.target.apart,
         };
         self.name = saved.name.clone();
         self.store_computers(
@@ -458,6 +475,7 @@ impl Desktop {
         self.target.host = computer.host;
         self.target.port = computer.port.to_string();
         self.target.user = computer.user;
+        self.target.apart = computer.apart;
         self.profile = computer.profile;
         self.name = computer.name;
         self.secret.zeroize();
@@ -916,7 +934,15 @@ impl Desktop {
                 },
             );
         } else {
-            ui.checkbox(&mut self.target.fixed, "Keep the remote resolution fixed");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.target.fixed, "Keep the remote resolution fixed");
+                // A desktop shared with BreezeRDP has no clipboard to offer.
+                if !self.target.shared {
+                    let mut share = !self.target.apart;
+                    ui.checkbox(&mut share, "Share clipboard");
+                    self.target.apart = !share;
+                }
+            });
             ui.checkbox(
                 &mut self.target.reconnect,
                 "Reconnect after a network interruption",
@@ -1101,6 +1127,11 @@ impl Desktop {
         } else if self.viewer.is_some() || self.check.is_some() {
             ui.label(Text::new(&self.target.host).size(20.).strong().color(INK));
             ui.label(&self.info);
+            if self.check.is_some() && self.check_since.elapsed() > Duration::from_secs(4) {
+                ui.add_space(6.);
+                ui.label(Text::new("No answer yet.").strong());
+                note(ui, SILENT);
+            }
             if primary(
                 ui,
                 if self.info == "Desktop ready" {
@@ -1251,6 +1282,9 @@ mod tests {
                 "--reconnect"
             ]
         );
+        target.apart = true;
+        let args = target.arguments(Profile::Slow).unwrap();
+        assert_eq!(args.last().unwrap(), "--no-clipboard");
         target.host.push_str(" --control");
         assert!(target.import().is_err());
         assert!(target.arguments(Profile::Native).is_err());
@@ -1288,6 +1322,7 @@ mod tests {
             port: 3389,
             user: r"WORK\alex".into(),
             profile: Profile::Slow,
+            apart: true,
         };
         let line = saved.line();
         assert_eq!(line.lines().count(), 1);
@@ -1295,6 +1330,11 @@ mod tests {
         assert_eq!(back.name, "Desk at work");
         assert_eq!((back.port, back.profile), (3389, Profile::Slow));
         assert_eq!((back.host, back.user), (saved.host, saved.user));
+        assert!(back.apart);
+        // As version 0.4.0 wrote it: the clipboard is shared.
+        let old = Computer::parse("desk\thost\t3389\tuser\tSlow").unwrap();
+        assert!(!old.apart);
+        assert!(!Computer::parse(old.line().trim_end()).unwrap().apart);
         assert!(Computer::parse("desk\thost\tport\tuser\tSlow").is_none());
     }
 
@@ -1336,10 +1376,18 @@ mod tests {
             app.question = Some(question(doubt));
             views.push((name, app));
         }
+        let mut waiting = page(Page::Connect);
+        waiting.target.host = "desk.example".into();
+        waiting.info = "Checking the computer…".into();
+        let (_answer, check) = mpsc::channel();
+        waiting.check = Some(check);
+        waiting.check_since = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        views.push(("waiting.png", waiting));
         for (name, mut app) in views {
             let ctx = egui::Context::default();
             style(&ctx);
-            let action = if app.question.as_ref().is_some_and(Question::is_warning) {
+            let warning = app.question.as_ref().is_some_and(Question::is_warning);
+            let action = if warning || app.check.is_some() {
                 RED
             } else {
                 BLUE
