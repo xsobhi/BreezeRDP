@@ -6,7 +6,7 @@ use crate::{
     capture::{Display, Snapshot},
     delta::Rect,
     pacing::Pacer,
-    tiles::{Canvas, Next, Op, TILE},
+    tiles::{Canvas, Next, Op, Quality, TILE},
 };
 use anyhow::{Context, Result, bail, ensure};
 use ironrdp_core::{Encode, EncodeResult, WriteCursor, encode_vec};
@@ -98,6 +98,8 @@ struct News {
 struct Link {
     wake: Arc<Wake>,
     news: Mutex<News>,
+    /// What the client offered and what was chosen, for the log.
+    offered: Mutex<String>,
 }
 
 struct Handler(Arc<Link>);
@@ -110,8 +112,11 @@ impl Handler {
 }
 
 impl GraphicsPipelineHandler for Handler {
-    fn capabilities_advertise(&mut self, _: &CapabilitiesAdvertisePdu) {}
-    fn on_ready(&mut self, _: &CapabilitySet) {
+    fn capabilities_advertise(&mut self, offer: &CapabilitiesAdvertisePdu) {
+        *self.0.offered.lock().unwrap() = format!("offered {offer:?}");
+    }
+    fn on_ready(&mut self, chosen: &CapabilitySet) {
+        *self.0.offered.lock().unwrap() += &format!(", using {chosen:?}");
         self.tell(|news| news.opened += 1);
     }
     fn on_close(&mut self) {
@@ -164,7 +169,7 @@ impl GfxServerFactory for Graphics {
     fn build_gfx_handler(&self, _: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
         let link = Arc::new(Link {
             wake: self.wake.clone(),
-            news: Mutex::default(),
+            ..Link::default()
         });
         *self.link.lock().unwrap() = link.clone();
         Box::new(Handler(link))
@@ -189,7 +194,7 @@ impl Painter {
         let link = display.graphics.link.lock().unwrap().clone();
         let sender = display.graphics.sender.lock().unwrap().clone();
         let stop = Arc::<AtomicBool>::default();
-        let work = Work {
+        let mut work = Work {
             sender: sender.context("The server has no event channel")?,
             started: Instant::now(),
             pacer: Pacer::new(Instant::now()),
@@ -197,7 +202,11 @@ impl Painter {
             compressor: None,
             settled: None,
             surface: 0,
+            hidden: None,
             ratio: 0.5,
+            drawing: None,
+            shown: Vec::new(),
+            totals: Totals::default(),
             display,
             handle,
             ctx,
@@ -211,6 +220,7 @@ impl Painter {
                 if let Err(e) = work.run() {
                     eprintln!("Desktop sharing stopped: {e:#}");
                 }
+                work.report();
             })?;
         Ok(Self {
             link,
@@ -314,7 +324,23 @@ struct Batch {
     parts: Vec<(Vec<u8>, bool)>,
     frame: Option<u32>,
     size: usize,
-    photos: Vec<([Vec<u8>; 3], Rect, bool)>,
+    photos: Vec<([Vec<u8>; 3], Rect, Quality)>,
+    /// Surface of `photos`.
+    target: u16,
+    /// Has approximate pictures, which take longer to make for their size.
+    pictures: bool,
+    /// Time spent on it.
+    took: Duration,
+    /// When the desktop changed to what this shows completely.
+    since: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Totals {
+    bytes: usize,
+    frames: usize,
+    /// Longest time from a large change until the client showed it.
+    longest: Duration,
 }
 
 impl Batch {
@@ -338,6 +364,13 @@ struct Work {
     /// When the client will not answer out of turn any more.
     settled: Option<Instant>,
     surface: u16,
+    /// Same size, but not shown.
+    hidden: Option<u16>,
+    /// Bytes per second that exact pictures can be made at.
+    drawing: Option<f64>,
+    /// Complete pictures of large changes that are not confirmed.
+    shown: Vec<(u32, Instant)>,
+    totals: Totals,
     /// What compression leaves of the commands, for estimates.
     ratio: f64,
 }
@@ -382,6 +415,43 @@ const ROUGH: [ComponentCodecQuant; 2] = [
     },
 ];
 
+/// The same for a picture that is shown only until there is time for a better
+/// one: a full screen has to fit into a quarter of a second on a slow line.
+const COARSE: [ComponentCodecQuant; 2] = [
+    ComponentCodecQuant {
+        ll3: 8,
+        hl3: 9,
+        lh3: 9,
+        hh3: 10,
+        hl2: 12,
+        lh2: 12,
+        hh2: 13,
+        hl1: 15,
+        lh1: 15,
+        hh1: 15,
+    },
+    ComponentCodecQuant {
+        ll3: 9,
+        hl3: 12,
+        lh3: 12,
+        hh3: 13,
+        hl2: 15,
+        lh2: 15,
+        hh2: 15,
+        hl1: 15,
+        lh1: 15,
+        hh1: 15,
+    },
+];
+
+fn scale(quality: Quality) -> &'static [ComponentCodecQuant; 2] {
+    match quality {
+        Quality::Unknown | Quality::Coarse => &COARSE,
+        Quality::Rough => &ROUGH,
+        Quality::Fine | Quality::Exact => &[SCALE; 2],
+    }
+}
+
 fn edges(r: Rect) -> ExclusiveRectangle {
     ExclusiveRectangle {
         left: r.x as u16,
@@ -396,7 +466,7 @@ fn bytes(pixels: &[u32]) -> Vec<u8> {
 }
 
 /// One tile as three compressed planes.
-fn picture(canvas: &Canvas, r: Rect, fine: bool) -> Result<[Vec<u8>; 3]> {
+fn picture(canvas: &Canvas, r: Rect, quality: Quality) -> Result<[Vec<u8>; 3]> {
     // Beyond the edge of the screen the last pixel goes on.
     let pixels = canvas.pixels(r);
     let mut rgba = Vec::with_capacity(TILE * TILE * 4);
@@ -412,7 +482,7 @@ fn picture(canvas: &Canvas, r: Rect, fine: bool) -> Result<[Vec<u8>; 3]> {
     rgba_to_ycbcr(&rgba, y, cb, cr);
     let mut out = [const { Vec::new() }; 3];
     for (i, (plane, out)) in planes.iter_mut().zip(&mut out).enumerate() {
-        let quant = if fine { &SCALE } else { &ROUGH[i.min(1)] };
+        let quant = &scale(quality)[i.min(1)];
         let mut data = vec![0; 16 * 1024];
         let len = encode_first_pass(
             plane,
@@ -428,9 +498,8 @@ fn picture(canvas: &Canvas, r: Rect, fine: bool) -> Result<[Vec<u8>; 3]> {
     Ok(out)
 }
 
-/// Pictures of tiles that are all rough or all fine.
-fn pictures(tiles: &[([Vec<u8>; 3], Rect, bool)], frame: u32) -> Result<Vec<u8>> {
-    let fine = tiles[0].2;
+/// Pictures of tiles that all have the same quality.
+fn pictures(tiles: &[([Vec<u8>; 3], Rect, Quality)], frame: u32) -> Result<Vec<u8>> {
     let region = ProgressiveRegion {
         tile_size: TILE as u8,
         rects: tiles
@@ -442,7 +511,7 @@ fn pictures(tiles: &[([Vec<u8>; 3], Rect, bool)], frame: u32) -> Result<Vec<u8>>
                 height: r.h as u16,
             })
             .collect(),
-        quant_vals: if fine { vec![SCALE; 2] } else { ROUGH.to_vec() },
+        quant_vals: scale(tiles[0].2).to_vec(),
         quant_prog_vals: Vec::new(),
         flags: FLAG_DWT_REDUCE_EXTRAPOLATE,
         tiles: tiles
@@ -524,7 +593,7 @@ impl Work {
         Ok(Feed::Frames(frames))
     }
 
-    fn run(mut self) -> Result<()> {
+    fn run(&mut self) -> Result<()> {
         while !self.stop.load(Ordering::Acquire) && self.link.news.lock().unwrap().opened == 0 {
             self.link.wake.wait(None);
         }
@@ -549,6 +618,13 @@ impl Work {
             for (frame, blind, at) in news.confirmed {
                 self.pacer.blind = blind;
                 self.pacer.confirmed(frame, at);
+                self.shown.retain(|&(shown, since)| {
+                    let done = frame.wrapping_sub(shown) < u32::MAX / 2;
+                    if done {
+                        self.totals.longest = self.totals.longest.max(at - since);
+                    }
+                    !done
+                });
                 // Its offer would have come before this.
                 if self.settled.is_some() {
                     self.settled = Some(at);
@@ -614,8 +690,15 @@ impl Work {
                     }
                     continue;
                 }
-                for copy in canvas.settle(now) {
-                    self.encode(&mut batch, &mut canvas, copy)?;
+                // Making it takes time as well, on a busy machine more than
+                // sending it.
+                let line = self.pacer.speed();
+                let speed = match (line, self.drawing) {
+                    (Some(line), Some(drawing)) => Some(1. / (1. / line + 1. / drawing)),
+                    _ => line,
+                };
+                for command in canvas.settle(now, speed) {
+                    self.encode(&mut batch, &mut canvas, command)?;
                 }
                 busy = now.elapsed();
             }
@@ -624,6 +707,9 @@ impl Work {
                 && let Next::Op(op) = canvas.next(now, speed, false)
             {
                 self.encode(&mut batch, &mut canvas, op)?;
+            }
+            if let Some(show) = canvas.finish() {
+                self.encode(&mut batch, &mut canvas, show)?;
             }
             // Improvements wait until the line is nearly empty.
             let mut rest = Next::Nothing;
@@ -682,14 +768,19 @@ impl Work {
     fn resize(&mut self, canvas: &mut Canvas, size: DesktopSize) -> Result<()> {
         canvas.resized(size.width.into(), size.height.into());
         let mut batch = Batch::default();
-        let mut surface = None;
+        let (mut surface, mut hidden) = (None, None);
         self.queue(&mut batch, true, |server| {
             server.resize(size.width, size.height);
             surface = server.create_surface(size.width, size.height);
             server.map_surface_to_output(surface?, 0, 0);
+            if canvas.rough {
+                hidden = server.create_surface(size.width, size.height);
+            }
             None
         })?;
         self.surface = surface.context(CLOSED)?;
+        self.hidden = hidden;
+        canvas.stages = hidden.is_some();
         self.flush(&mut batch)?;
         let _ = self.out.send(DisplayUpdate::GraphicsResize(size));
         Ok(())
@@ -728,24 +819,68 @@ impl Work {
     }
 
     fn encode(&mut self, batch: &mut Batch, canvas: &mut Canvas, op: Op) -> Result<()> {
-        if let Op::Photo { rect, fine } = op {
-            if batch.photos.first().is_some_and(|p| p.2 != fine) {
+        let start = Instant::now();
+        let done = self.command(batch, canvas, op);
+        batch.took += start.elapsed();
+        done
+    }
+
+    fn command(&mut self, batch: &mut Batch, canvas: &mut Canvas, op: Op) -> Result<()> {
+        let hidden = self.hidden.unwrap_or(self.surface);
+        let target = |x: usize, y: usize| {
+            if canvas.hidden(x, y) {
+                hidden
+            } else {
+                self.surface
+            }
+        };
+        if let Op::Photo { rect, quality } = op {
+            let id = target(rect.x, rect.y);
+            if batch
+                .photos
+                .first()
+                .is_some_and(|p| p.2 != quality || batch.target != id)
+            {
                 self.photos(batch)?;
             }
-            let picture = picture(canvas, rect, fine)?;
+            batch.target = id;
+            batch.pictures = true;
+            let picture = picture(canvas, rect, quality)?;
             batch.size += picture.iter().map(Vec::len).sum::<usize>() + 32;
-            batch.photos.push((picture, rect, fine));
+            batch.photos.push((picture, rect, quality));
             return Ok(());
         }
-        // In the order decided: a rough tile must not land on its exact pixels.
-        self.photos(batch)?;
         let time = self.started.elapsed().as_millis() as u32;
         let point = |x: usize, y: usize| Point {
             x: x as u16,
             y: y as u16,
         };
-        let id = self.surface;
+        let id = match &op {
+            Op::Text(r) | Op::Exact(r) => target(r.x, r.y),
+            Op::Fill { rects, .. } => target(rects[0].x, rects[0].y),
+            Op::Copy { x, y, .. } | Op::Paste { x, y, .. } => target(*x, *y),
+            _ => self.surface,
+        };
+        // In the order decided: a rough tile must not land on its exact pixels.
+        self.photos(batch)?;
+        let mut between = |from: u16, to: u16, rects: Vec<Rect>| -> Result<bool> {
+            for r in rects {
+                let at = vec![point(r.x, r.y)];
+                let sent = self.queue(batch, true, |s| {
+                    s.try_send_surface_to_surface(from, edges(r), to, at, time)
+                        .ok()
+                })?;
+                ensure!(sent, CLOSED);
+            }
+            Ok(true)
+        };
         let sent = match op {
+            Op::Stage(rects) => between(id, hidden, rects)?,
+            Op::Show { rects, since } => {
+                between(hidden, id, rects)?;
+                batch.since = since;
+                true
+            }
             Op::Photo { .. } => unreachable!(),
             Op::Text(r) => {
                 let source = bytes(&canvas.pixels(r));
@@ -809,7 +944,7 @@ impl Work {
             let data = pictures(&tiles[..count], time)?;
             tiles.drain(..count);
             let size = batch.size;
-            let id = self.surface;
+            let id = batch.target;
             let sent = self.queue(batch, false, |s| {
                 s.send_remotefx_progressive_frame(id, 0, data, time)
             })?;
@@ -820,7 +955,24 @@ impl Work {
         Ok(())
     }
 
+    /// How this connection went, without anything that was shown.
+    fn report(&self) {
+        if self.totals.frames == 0 {
+            return;
+        }
+        println!(
+            "Graphics: {:.0} kbit/s, delay {} ms, {} kB in {} frames, a large change took {} ms at most; {}",
+            self.pacer.speed().unwrap_or(0.) / 125.,
+            self.pacer.delay().as_millis(),
+            self.totals.bytes / 1000,
+            self.totals.frames,
+            self.totals.longest.as_millis(),
+            self.link.offered.lock().unwrap(),
+        );
+    }
+
     fn flush(&mut self, batch: &mut Batch) -> Result<bool> {
+        let start = Instant::now();
         self.photos(batch)?;
         if batch.parts.is_empty() {
             return Ok(false);
@@ -869,6 +1021,16 @@ impl Work {
             messages.push(Box::new(Packed(packed)));
         }
         let now = Instant::now();
+        let took = batch.took + (now - start);
+        if !std::mem::take(&mut batch.pictures) && total > 2000 {
+            let sample = total as f64 / took.as_secs_f64().max(1e-6);
+            self.drawing = Some(self.drawing.map_or(sample, |d| d * 0.8 + sample * 0.2));
+        }
+        self.totals.bytes += total;
+        self.totals.frames += 1;
+        if let (Some(frame), Some(since)) = (batch.frame, batch.since.take()) {
+            self.shown.push((frame, since));
+        }
         let channel = {
             let mut server = self.handle.lock().unwrap();
             // Only the last command of a frame is ever confirmed.

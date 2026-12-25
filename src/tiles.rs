@@ -2,6 +2,10 @@
 //! client shows, cheapest first: a fill, a copy of what it already has, a
 //! picture from its cache, exact text, and for photos a rough picture that is
 //! made exact when nothing else is waiting.
+//!
+//! A large change is a scene: drawn on a second surface the client does not
+//! show, and copied to the visible one in a single step when it is complete.
+//! Small changes go to the visible surface meanwhile.
 use crate::delta::Rect;
 use std::{
     collections::HashMap,
@@ -18,15 +22,37 @@ const INSTANT: f64 = 0.05;
 /// Quiet time before a rough tile gets better, and before it gets exact. The
 /// last step can hardly be seen and costs most, so not for a page passed by.
 const REFINE: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(3000)];
+/// The same for text, which looks bad when it is rough.
+const SHARPEN: Duration = Duration::from_millis(100);
+/// This many tiles with a large change make a scene.
+const MANY: usize = 6;
+/// A scene is exact if that takes no longer than this, in seconds. A band of
+/// text or pictures that gets better is about as long.
+const EXACT_TIME: f64 = 0.15;
+/// The better of the two rough pictures is taken up to this time.
+const ROUGH_TIME: f64 = 0.2;
+/// How long a scene still follows what changes in it, and when the rest of
+/// it is sent as small as possible.
+const FOLLOW: Duration = Duration::from_millis(100);
+const LATE: Duration = Duration::from_millis(250);
+/// Bytes per second until the line is measured.
+const UNMEASURED: f64 = 125_000.;
+/// Compressed text takes about this many bytes per run of colour.
+const RUN_BYTES: f64 = 1.5;
+/// Bytes for a rough tile, by quality.
+const COARSE_BYTES: f64 = 95.;
+const ROUGH_BYTES: f64 = 175.;
 /// Quiet time before the client keeps a copy of a tile.
 const KEEP: Duration = Duration::from_millis(1000);
 /// Tiles below this many runs of colour are cheaper to send than to keep.
 const WORTH_KEEPING: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Quality {
+pub enum Quality {
     /// The client has nothing here yet.
     Unknown,
+    /// The least that shows what is there.
+    Coarse,
     Rough,
     Fine,
     Exact,
@@ -67,7 +93,15 @@ pub enum Op {
     /// One whole tile, approximate.
     Photo {
         rect: Rect,
-        fine: bool,
+        quality: Quality,
+    },
+    /// Copy these parts of the visible surface to the hidden one.
+    Stage(Vec<Rect>),
+    /// Copy these parts of the hidden surface to the visible one. `since` is
+    /// when the desktop changed.
+    Show {
+        rects: Vec<Rect>,
+        since: Option<Instant>,
     },
     /// Any pixels, exact.
     Exact(Rect),
@@ -95,6 +129,23 @@ struct Tile {
     kept: bool,
     /// Grows with each time a tile is sent.
     turn: u64,
+    /// Part of the scene: drawn on the hidden surface.
+    staged: bool,
+    /// `later` has something newer than the scene.
+    newer: bool,
+    /// What the visible surface has while a better picture is drawn.
+    before: Quality,
+}
+
+/// What is drawn on the hidden surface.
+#[derive(Clone, Copy)]
+struct Scene {
+    started: Instant,
+    /// When the desktop changed. None if this only improves what is there.
+    since: Option<Instant>,
+    /// Its tiles do not follow the desktop any more.
+    frozen: bool,
+    quality: Quality,
 }
 
 /// What the client keeps in its bitmap cache, by content.
@@ -148,6 +199,13 @@ pub struct Canvas {
     turn: u64,
     /// The client takes approximate pictures.
     pub rough: bool,
+    /// The client has a second surface.
+    pub stages: bool,
+    scene: Option<Scene>,
+    /// The desktop for tiles of a frozen scene.
+    later: Vec<u32>,
+    /// First large change that waits for the end of the scene.
+    held: Option<Instant>,
 }
 
 impl Canvas {
@@ -164,6 +222,9 @@ impl Canvas {
             touched: true,
             kept: false,
             turn: 0,
+            staged: false,
+            newer: false,
+            before: Quality::Unknown,
         };
         Self {
             width,
@@ -180,6 +241,10 @@ impl Canvas {
             sweep: 0,
             turn: 0,
             rough: true,
+            stages: false,
+            scene: None,
+            later: Vec::new(),
+            held: None,
         }
     }
 
@@ -189,12 +254,14 @@ impl Canvas {
         *self = Self {
             kept,
             rough,
+            stages: self.stages,
             ..Self::new(width, height, 0)
         };
     }
 
     /// The client asks for the whole desktop again.
     pub fn forget(&mut self) {
+        self.end_scene();
         for tile in &mut self.tiles {
             tile.quality = Quality::Unknown;
             tile.touched = true;
@@ -215,7 +282,14 @@ impl Canvas {
             let mut x = r.x;
             while x < r.x + r.w {
                 let end = ((x / TILE + 1) * TILE).min(r.x + r.w);
-                let old = &mut self.now[y * self.width + x..y * self.width + end];
+                let i = y / TILE * self.cols + x / TILE;
+                let frozen = self.tiles[i].staged && self.scene.is_some_and(|s| s.frozen);
+                let screen = if frozen {
+                    &mut self.later
+                } else {
+                    &mut self.now
+                };
+                let old = &mut screen[y * self.width + x..y * self.width + end];
                 let mut changed = 0;
                 for (old, new) in old.iter_mut().zip(&line[x - r.x..end - r.x]) {
                     let new = new | OPAQUE;
@@ -223,9 +297,17 @@ impl Canvas {
                     *old = new;
                 }
                 if changed != 0 {
-                    let tile = &mut self.tiles[y / TILE * self.cols + x / TILE];
-                    tile.touched = true;
+                    let tile = &mut self.tiles[i];
                     tile.changed = at;
+                    if frozen {
+                        tile.newer = true;
+                        self.held.get_or_insert(at);
+                    } else {
+                        tile.touched = true;
+                        if self.scene.is_some_and(|s| s.since.is_none()) {
+                            self.unstage(i);
+                        }
+                    }
                 }
                 x = end;
             }
@@ -324,61 +406,84 @@ impl Canvas {
     }
 
     /// Compare what was read with what the client has and plan the work. The
-    /// copies returned have to be sent before anything else.
-    pub fn settle(&mut self, at: Instant) -> Vec<Op> {
-        let touched: Vec<usize> = (0..self.tiles.len())
+    /// commands returned have to be sent before anything else.
+    pub fn settle(&mut self, at: Instant, speed: Option<f64>) -> Vec<Op> {
+        let mut touched: Vec<usize> = (0..self.tiles.len())
             .filter(|&i| self.tiles[i].touched)
             .collect();
         if touched.is_empty() {
             return Vec::new();
         }
-        let mut large = Vec::new();
         for &i in &touched {
             let whole = self.tile_rect(i);
-            let known = self.tiles[i].quality != Quality::Unknown;
-            let dirty = if known {
-                self.differing(whole)
-            } else {
+            let dirty = if self.tiles[i].quality == Quality::Unknown {
                 Some(whole)
+            } else {
+                self.differing(whole)
             };
             let tile = &mut self.tiles[i];
             tile.dirty = dirty;
             tile.touched = false;
             tile.kept = false;
-            if dirty.is_some_and(|d| d.w * d.h * 4 > whole.w * whole.h) {
-                if known {
-                    large.push(i);
-                }
-                let past = at.saturating_duration_since(tile.heated).as_secs_f32();
-                tile.heat = tile.heat * 0.5f32.powf(past) + 1.;
-                tile.heated = at;
-            }
         }
+        let mut large: Vec<usize> = touched.iter().copied().filter(|&i| self.large(i)).collect();
+        if self.scene.is_some_and(|s| s.frozen) {
+            self.hold(&mut touched, &mut large, at);
+        }
+        for &i in &large {
+            let tile = &mut self.tiles[i];
+            let past = at.saturating_duration_since(tile.heated).as_secs_f32();
+            tile.heat = tile.heat * 0.5f32.powf(past) + 1.;
+            tile.heated = at;
+        }
+        let mut added = self.cast(&touched, &large, at);
+        large.retain(|&i| self.tiles[i].quality != Quality::Unknown);
         let mut copies = Vec::new();
         let mut review = touched;
-        if large.len() >= 6 {
+        if large.len() >= MANY {
             copies = self.scrolled(&large);
+            for copy in &copies {
+                let Op::Copy { from, x, y } = *copy else {
+                    continue;
+                };
+                if self.scene.is_some_and(|s| s.since.is_some()) {
+                    for i in self.over(from).chain(self.over(Rect { x, y, ..from })) {
+                        if !std::mem::replace(&mut self.tiles[i].staged, true) {
+                            added.push(i);
+                        }
+                    }
+                }
+            }
             for copy in &copies {
                 review.extend(self.moved(copy));
             }
             review.sort_unstable();
             review.dedup();
         }
+        // What the visible surface has there is the start of the hidden one.
+        added.retain(|&i| self.tiles[i].quality != Quality::Unknown || !copies.is_empty());
+        added.sort_unstable();
+        if !added.is_empty() {
+            copies.insert(0, Op::Stage(self.areas(&added)));
+        }
         for i in review {
             if let Some(dirty) = self.tiles[i].dirty {
                 self.tiles[i].kind = self.look(dirty);
             }
         }
+        self.plan(at, speed);
         // Small changes first: they are what the user is doing. Video last,
         // and what waited longest first, or its lower half would never move.
         self.queue = (0..self.tiles.len())
             .filter(|&i| self.tiles[i].dirty.is_some())
             .collect();
         let tiles = &self.tiles;
+        let better = self.scene.is_some_and(|s| s.since.is_none());
         self.queue.sort_by_key(|&i| {
             let tile = &tiles[i];
             let area = tile.dirty.map_or(0, |d| d.w * d.h);
             let class = match tile.kind {
+                _ if tile.staged => return std::cmp::Reverse((if better { 3 } else { 1 }, 0, i)),
                 Kind::Photo if tile.heat > 4. => 2,
                 _ if area > TILE * TILE / 2 => 1,
                 _ => 0,
@@ -387,6 +492,228 @@ impl Canvas {
             std::cmp::Reverse((class, tile.turn, i))
         });
         copies
+    }
+
+    /// More than a quarter of the tile changed.
+    fn large(&self, i: usize) -> bool {
+        let whole = self.tile_rect(i);
+        self.tiles[i]
+            .dirty
+            .is_some_and(|d| d.w * d.h * 4 > whole.w * whole.h)
+    }
+
+    /// Changes that belong to a newer picture than the scene wait for its end.
+    fn hold(&mut self, touched: &mut Vec<usize>, large: &mut Vec<usize>, at: Instant) {
+        let mut seeds: Vec<usize> = (0..self.tiles.len())
+            .filter(|&i| self.tiles[i].newer)
+            .collect();
+        if seeds.is_empty() && large.len() < MANY {
+            return;
+        }
+        seeds.append(large);
+        let held = self.near(&seeds, touched);
+        for &i in &held {
+            self.tiles[i].dirty = None;
+            self.tiles[i].touched = true;
+            self.held.get_or_insert(at);
+        }
+        touched.retain(|i| !held.contains(i));
+    }
+
+    /// Start a scene or add to one that still follows. Returns what is new.
+    fn cast(&mut self, touched: &[usize], large: &[usize], at: Instant) -> Vec<usize> {
+        let added = match self.scene {
+            _ if !self.stages => return Vec::new(),
+            Some(Scene { frozen: true, .. }) => return Vec::new(),
+            Some(Scene { since: Some(_), .. }) => {
+                let mut seeds = large.to_vec();
+                seeds.extend(touched.iter().filter(|&&i| self.tiles[i].staged));
+                self.near(&seeds, touched)
+            }
+            _ if large.len() < MANY => {
+                self.held = None;
+                return Vec::new();
+            }
+            _ => {
+                self.end_scene();
+                // Beside a video, what is typed does not wait for it.
+                let hot = large.iter().filter(|&&i| self.tiles[i].heat > 3.).count();
+                let moving = hot * 2 > large.len();
+                self.scene = Some(Scene {
+                    started: at,
+                    since: Some(self.held.take().unwrap_or(at)),
+                    frozen: moving,
+                    quality: Quality::Exact,
+                });
+                let dirty: Vec<usize> = (0..self.tiles.len())
+                    .filter(|&i| self.tiles[i].dirty.is_some())
+                    .collect();
+                if moving {
+                    self.near(large, &dirty)
+                } else {
+                    dirty
+                }
+            }
+        };
+        let tiles = &mut self.tiles;
+        let new = |i: &usize| !std::mem::replace(&mut tiles[*i].staged, true);
+        added.into_iter().filter(new).collect()
+    }
+
+    /// Those of `among` that are in `seeds` or connected to them.
+    fn near(&self, seeds: &[usize], among: &[usize]) -> Vec<usize> {
+        let mut hit = vec![false; self.tiles.len()];
+        for &i in seeds {
+            hit[i] = true;
+        }
+        let rows = self.tiles.len() / self.cols;
+        let mut rest: Vec<usize> = among.iter().copied().filter(|&i| !hit[i]).collect();
+        loop {
+            let count = rest.len();
+            rest.retain(|&i| {
+                let (row, col) = (i / self.cols, i % self.cols);
+                let close = (row.saturating_sub(1)..(row + 2).min(rows)).any(|r| {
+                    (col.saturating_sub(1)..(col + 2).min(self.cols))
+                        .any(|c| hit[r * self.cols + c])
+                });
+                hit[i] = close;
+                !close
+            });
+            if rest.len() == count {
+                break;
+            }
+        }
+        among.iter().copied().filter(|&i| hit[i]).collect()
+    }
+
+    /// Tiles in ascending order as few rectangles.
+    fn areas(&self, tiles: &[usize]) -> Vec<Rect> {
+        let mut rows: Vec<Rect> = Vec::new();
+        for &i in tiles {
+            let r = self.tile_rect(i);
+            match rows.last_mut() {
+                Some(last) if last.y == r.y && last.x + last.w == r.x => last.w += r.w,
+                _ => rows.push(r),
+            }
+        }
+        let mut out: Vec<Rect> = Vec::new();
+        for r in rows {
+            let above = |o: &&mut Rect| o.y + o.h == r.y && (o.x, o.w) == (r.x, r.w);
+            match out.iter_mut().find(above) {
+                Some(o) => o.h += r.h,
+                None => out.push(r),
+            }
+        }
+        out
+    }
+
+    /// Bytes to send what is dirty in tile `i` exactly, without the cache.
+    fn cost(&self, i: usize) -> f64 {
+        let tile = &self.tiles[i];
+        match (tile.dirty, tile.kind) {
+            (None, _) => 0.,
+            (_, Kind::Flat(_)) => 8.,
+            (_, Kind::Text { runs }) => 30. + runs as f64 * RUN_BYTES,
+            (Some(d), Kind::Photo) => (d.w * d.h) as f64 * PHOTO_BYTES,
+        }
+    }
+
+    /// How good the scene can be on this line.
+    fn plan(&mut self, at: Instant, speed: Option<f64>) {
+        let Some(mut scene) = self.scene.filter(|s| s.since.is_some()) else {
+            return;
+        };
+        let speed = speed.unwrap_or(UNMEASURED);
+        let staged = |i: &usize| self.tiles[*i].staged;
+        let mut left: Vec<usize> = (0..self.tiles.len()).filter(staged).collect();
+        let exact = |left: &[usize]| left.iter().map(|&i| self.cost(i)).sum::<f64>();
+        if exact(&left) > speed * EXACT_TIME {
+            let kept = |i: usize| self.kept.by_key.contains_key(&self.key(self.tile_rect(i)));
+            left.retain(|&i| self.cost(i) > COARSE_BYTES && !(self.large(i) && kept(i)));
+        }
+        // Never better than what is drawn already, or the end takes longest.
+        let quality = if exact(&left) <= speed * EXACT_TIME {
+            Quality::Exact
+        } else if left.len() as f64 * ROUGH_BYTES <= speed * ROUGH_TIME {
+            Quality::Rough
+        } else {
+            Quality::Coarse
+        };
+        scene.quality = scene.quality.min(quality);
+        scene.frozen |= at.saturating_duration_since(scene.started) >= FOLLOW;
+        if scene.frozen {
+            self.later.resize(self.now.len(), 0);
+            for i in (0..self.tiles.len()).filter(staged) {
+                // Its later pixels are newer than these already.
+                if !self.tiles[i].newer {
+                    let r = self.tile_rect(i);
+                    for y in r.y..r.y + r.h {
+                        let row = y * self.width + r.x..y * self.width + r.x + r.w;
+                        self.later[row.clone()].copy_from_slice(&self.now[row]);
+                    }
+                }
+            }
+        }
+        self.scene = Some(scene);
+    }
+
+    /// This tile is drawn on the visible surface again.
+    fn unstage(&mut self, i: usize) {
+        let better = self.scene.is_some_and(|s| s.since.is_none());
+        let r = self.tile_rect(i);
+        let tile = &mut self.tiles[i];
+        if !std::mem::take(&mut tile.staged) {
+            return;
+        }
+        if better {
+            tile.quality = tile.before;
+            tile.dirty = None;
+        }
+        if std::mem::take(&mut tile.newer) {
+            tile.touched = true;
+            for y in r.y..r.y + r.h {
+                let row = y * self.width + r.x..y * self.width + r.x + r.w;
+                self.now[row.clone()].copy_from_slice(&self.later[row]);
+            }
+        }
+    }
+
+    fn end_scene(&mut self) {
+        for i in 0..self.tiles.len() {
+            self.unstage(i);
+        }
+        self.scene = None;
+    }
+
+    /// The scene, if it is complete.
+    pub fn finish(&mut self) -> Option<Op> {
+        let scene = self.scene?;
+        if self.tiles.iter().any(|t| t.staged && t.dirty.is_some()) {
+            return None;
+        }
+        let staged: Vec<usize> = (0..self.tiles.len())
+            .filter(|&i| self.tiles[i].staged)
+            .collect();
+        for &i in &staged {
+            self.tiles[i].before = self.tiles[i].quality;
+        }
+        self.end_scene();
+        (!staged.is_empty()).then(|| Op::Show {
+            rects: self.areas(&staged),
+            since: scene.since,
+        })
+    }
+
+    /// Whether this place is drawn on the hidden surface now.
+    pub fn hidden(&self, x: usize, y: usize) -> bool {
+        self.tiles[y / TILE * self.cols + x / TILE].staged
+    }
+
+    fn over(&self, r: Rect) -> impl Iterator<Item = usize> + use<> {
+        let cols = self.cols;
+        (r.y / TILE..=(r.y + r.h - 1) / TILE).flat_map(move |row| {
+            (r.x / TILE..=(r.x + r.w - 1) / TILE).map(move |col| row * cols + col)
+        })
     }
 
     /// Vertical moves of large parts, found by comparing rows of 64 pixels.
@@ -512,20 +839,15 @@ impl Canvas {
         let Op::Copy { from, x, y } = *copy else {
             return Vec::new();
         };
-        let cols = self.cols;
-        let over = move |r: Rect| {
-            (r.y / TILE..=(r.y + r.h - 1) / TILE).flat_map(move |row| {
-                (r.x / TILE..=(r.x + r.w - 1) / TILE).map(move |col| row * cols + col)
-            })
-        };
         let worst = |canvas: &Self, r: Rect| {
-            over(r)
+            canvas
+                .over(r)
                 .map(|i| canvas.tiles[i].quality)
                 .min()
                 .unwrap_or(Quality::Unknown)
         };
         let target = Rect { x, y, ..from };
-        let hit: Vec<usize> = over(target).collect();
+        let hit: Vec<usize> = self.over(target).collect();
         let qualities: Vec<Quality> = hit
             .iter()
             .map(|&i| {
@@ -566,7 +888,14 @@ impl Canvas {
 
     /// Something changed that the client does not have yet.
     pub fn waiting(&self) -> bool {
-        self.queue.iter().any(|&i| self.tiles[i].dirty.is_some())
+        self.queue
+            .iter()
+            .any(|&i| self.tiles[i].dirty.is_some() && !self.improving(i))
+    }
+
+    /// Only a better picture of what the client shows already.
+    fn improving(&self, i: usize) -> bool {
+        self.tiles[i].staged && self.scene.is_some_and(|s| s.since.is_none())
     }
 
     /// The client will show these pixels.
@@ -589,8 +918,22 @@ impl Canvas {
     /// The most useful piece of work. `speed` is in bytes per second; `spare`
     /// allows work that only improves what is already there.
     pub fn next(&mut self, at: Instant, speed: Option<f64>, spare: bool) -> Next {
+        if let Some(scene) = &mut self.scene
+            && scene.since.is_some()
+            && scene.quality > Quality::Coarse
+            && at.saturating_duration_since(scene.started) > LATE
+        {
+            scene.quality = Quality::Coarse;
+        }
+        if let Some(show) = self.finish() {
+            return Next::Op(show);
+        }
         while let Some(i) = self.queue.pop() {
             if let Some(dirty) = self.tiles[i].dirty {
+                if !spare && self.improving(i) {
+                    self.queue.push(i);
+                    break;
+                }
                 self.turn += 1;
                 self.tiles[i].turn = self.turn;
                 return Next::Op(self.send(i, dirty, speed));
@@ -599,7 +942,7 @@ impl Canvas {
         if !spare {
             return Next::Nothing;
         }
-        self.improve(at)
+        self.improve(at, speed)
     }
 
     fn paste(&mut self, i: usize, whole: Rect) -> Option<Op> {
@@ -624,7 +967,23 @@ impl Canvas {
         {
             return op;
         }
+        if let Some(quality) = self.approximate(i) {
+            if dirty != whole {
+                self.tiles[i].kind = self.look(whole);
+            }
+            self.commit(whole);
+            self.tiles[i].dirty = None;
+            self.tiles[i].quality = quality;
+            return Op::Photo {
+                rect: whole,
+                quality,
+            };
+        }
         match kind {
+            Kind::Photo if self.tiles[i].staged => {
+                self.exact(i, dirty);
+                Op::Exact(dirty)
+            }
             Kind::Photo => {
                 let photos = 1 + self
                     .queue
@@ -642,11 +1001,24 @@ impl Canvas {
                 self.tiles[i].quality = Quality::Rough;
                 Op::Photo {
                     rect: whole,
-                    fine: false,
+                    quality: Quality::Rough,
                 }
             }
             _ => self.text(i, dirty),
         }
+    }
+
+    /// The quality of a tile of the scene that is not sent exactly.
+    fn approximate(&self, i: usize) -> Option<Quality> {
+        let tile = &self.tiles[i];
+        let scene = self.scene.filter(|_| tile.staged)?;
+        let bytes = match scene.quality {
+            Quality::Exact => return None,
+            Quality::Coarse => COARSE_BYTES,
+            Quality::Fine if tile.kind != Kind::Photo => return None,
+            _ => ROUGH_BYTES,
+        };
+        (self.cost(i) > bytes).then_some(scene.quality)
     }
 
     fn fill(&mut self, i: usize, dirty: Rect, color: u32) -> Op {
@@ -654,7 +1026,9 @@ impl Canvas {
         self.exact(i, dirty);
         for k in (0..self.queue.len()).rev() {
             let q = self.queue[k];
-            if self.tiles[q].kind != Kind::Flat(color) {
+            if self.tiles[q].kind != Kind::Flat(color)
+                || self.tiles[q].staged != self.tiles[i].staged
+            {
                 continue;
             }
             let Some(r) = self.tiles[q].dirty else {
@@ -689,6 +1063,9 @@ impl Canvas {
             else {
                 break;
             };
+            if self.tiles[q].staged != self.tiles[i].staged || self.approximate(q).is_some() {
+                break;
+            }
             let (y, end) = (all.y.min(r.y), (all.y + all.h).max(r.y + r.h));
             let joined = Rect {
                 x: all.x,
@@ -717,14 +1094,76 @@ impl Canvas {
         Op::Text(all)
     }
 
-    fn improve(&mut self, at: Instant) -> Next {
+    /// Start on the next band of text, or of pictures when all text is sharp.
+    /// Otherwise the time until there is one.
+    fn sharpen(&mut self, at: Instant, speed: Option<f64>) -> Result<(), Option<Duration>> {
+        let budget = speed.unwrap_or(UNMEASURED) * EXACT_TIME;
+        let mut soonest: Option<Duration> = None;
+        for photos in [false, true] {
+            let (mut bytes, mut band) = (0., Vec::new());
+            for i in 0..self.tiles.len() {
+                let tile = self.tiles[i];
+                let goal = if photos {
+                    Quality::Fine
+                } else {
+                    Quality::Exact
+                };
+                if (tile.kind == Kind::Photo) != photos
+                    || tile.quality >= goal
+                    || tile.quality == Quality::Unknown
+                    || tile.dirty.is_some()
+                    || tile.touched
+                {
+                    continue;
+                }
+                let quiet = at.saturating_duration_since(tile.changed);
+                let need = if photos { REFINE[0] } else { SHARPEN };
+                if quiet < need {
+                    let wait = need - quiet;
+                    soonest = Some(soonest.map_or(wait, |s| s.min(wait)));
+                    continue;
+                }
+                let whole = self.tile_rect(i);
+                self.tiles[i].kind = self.look(whole);
+                self.tiles[i].dirty = Some(whole);
+                bytes += if photos { 700. } else { self.cost(i) };
+                self.tiles[i].before = tile.quality;
+                self.tiles[i].staged = true;
+                band.push(i);
+                if bytes > budget {
+                    break;
+                }
+            }
+            if !band.is_empty() {
+                band.reverse();
+                self.queue = band;
+                self.scene = Some(Scene {
+                    started: at,
+                    since: None,
+                    frozen: false,
+                    quality: Quality::Fine,
+                });
+                return Ok(());
+            }
+        }
+        Err(soonest)
+    }
+
+    fn improve(&mut self, at: Instant, speed: Option<f64>) -> Next {
         let count = self.tiles.len();
         let mut soonest: Option<Duration> = None;
-        for goal in [Quality::Fine, Quality::Exact] {
+        if self.stages {
+            match self.sharpen(at, speed) {
+                Ok(()) => return self.next(at, speed, true),
+                Err(wait) => soonest = wait,
+            }
+        }
+        let first = if self.stages { 1 } else { 0 };
+        for &goal in &[Quality::Fine, Quality::Exact][first..] {
             for k in 0..count {
                 let i = (self.sweep + k) % count;
                 let tile = self.tiles[i];
-                if tile.quality >= goal || tile.quality == Quality::Unknown {
+                if tile.quality >= goal || tile.quality == Quality::Unknown || tile.touched {
                     continue;
                 }
                 let quiet = at.saturating_duration_since(tile.changed);
@@ -745,7 +1184,7 @@ impl Canvas {
                     self.tiles[i].quality = Quality::Fine;
                     return Next::Op(Op::Photo {
                         rect: whole,
-                        fine: true,
+                        quality: Quality::Fine,
                     });
                 }
                 self.exact(i, whole);
@@ -761,7 +1200,7 @@ impl Canvas {
         }
         for i in 0..count {
             let tile = self.tiles[i];
-            if tile.kept || tile.quality != Quality::Exact {
+            if tile.kept || tile.quality != Quality::Exact || tile.touched {
                 continue;
             }
             let quiet = at.saturating_duration_since(tile.changed);
@@ -798,6 +1237,7 @@ mod tests {
     /// Does what a client does with the commands.
     struct Client {
         screen: Vec<u32>,
+        hidden: Vec<u32>,
         width: usize,
         cache: HashMap<u16, (u64, usize, Vec<u32>)>,
         log: Vec<&'static str>,
@@ -807,6 +1247,7 @@ mod tests {
         fn new(width: usize, height: usize) -> Self {
             Self {
                 screen: vec![0; width * height],
+                hidden: vec![0; width * height],
                 width,
                 cache: HashMap::new(),
                 log: Vec::new(),
@@ -823,6 +1264,33 @@ mod tests {
             }
         }
         fn apply(&mut self, canvas: &Canvas, op: Op) {
+            if let Op::Stage(rects) | Op::Show { rects, .. } = &op {
+                let show = matches!(op, Op::Show { .. });
+                for &r in rects {
+                    if show {
+                        std::mem::swap(&mut self.screen, &mut self.hidden);
+                    }
+                    let pixels = self.grab(r);
+                    std::mem::swap(&mut self.screen, &mut self.hidden);
+                    self.put(r, &pixels);
+                    if !show {
+                        std::mem::swap(&mut self.screen, &mut self.hidden);
+                    }
+                }
+                self.log.push(if show { "show" } else { "stage" });
+                return;
+            }
+            let place = match &op {
+                Op::Fill { rects, .. } => (rects[0].x, rects[0].y),
+                Op::Copy { x, y, .. } | Op::Paste { x, y, .. } => (*x, *y),
+                Op::Text(r) | Op::Exact(r) => (r.x, r.y),
+                Op::Keep { rect, .. } | Op::Photo { rect, .. } => (rect.x, rect.y),
+                Op::Stage(_) | Op::Show { .. } => unreachable!(),
+            };
+            let hidden = canvas.hidden(place.0, place.1);
+            if hidden {
+                std::mem::swap(&mut self.screen, &mut self.hidden);
+            }
             let used = match op {
                 Op::Fill { color, rects } => {
                     for r in rects {
@@ -853,17 +1321,24 @@ mod tests {
                     self.put(r, &canvas.pixels(r));
                     "exact"
                 }
-                Op::Photo { rect, fine } => {
+                Op::Photo { rect, quality } => {
                     // Close, but never right.
-                    let off = if fine { 1 } else { 0x0011_0305 };
+                    let fine = quality == Quality::Fine;
+                    let off = if fine { 1 } else { ROUGH };
                     let pixels: Vec<u32> = canvas.pixels(rect).iter().map(|p| p ^ off).collect();
                     self.put(rect, &pixels);
                     if fine { "fine" } else { "rough" }
                 }
+                Op::Stage(_) | Op::Show { .. } => unreachable!(),
             };
+            if hidden {
+                std::mem::swap(&mut self.screen, &mut self.hidden);
+            }
             self.log.push(used);
         }
     }
+
+    const ROUGH: u32 = 0x0011_0305;
 
     struct Rig {
         canvas: Canvas,
@@ -885,7 +1360,7 @@ mod tests {
             self.at += Duration::from_millis(16);
             let whole = Rect { x: 0, y: 0, w, h };
             self.canvas.update(whole, desktop, self.at);
-            for op in self.canvas.settle(self.at) {
+            for op in self.canvas.settle(self.at, Some(speed)) {
                 self.client.apply(&self.canvas, op);
             }
             self.work(speed, false);
@@ -901,11 +1376,20 @@ mod tests {
         }
         /// Let time pass until there is nothing left to improve.
         fn idle(&mut self, speed: f64) -> Vec<&'static str> {
-            while let Next::Later(time) = self.work(speed, true) {
-                assert!(time > Duration::ZERO);
-                self.at += time;
+            loop {
+                // As in life: what waited for the end of a scene is next.
+                for op in self.canvas.settle(self.at, Some(speed)) {
+                    self.client.apply(&self.canvas, op);
+                }
+                let next = self.work(speed, true);
+                if let Next::Later(time) = next {
+                    assert!(time > Duration::ZERO);
+                    self.at += time;
+                } else if !self.canvas.tiles.iter().any(|t| t.touched) {
+                    break;
+                }
             }
-            assert_eq!(self.client.screen, self.canvas.now, "The client differs");
+            assert!(self.client.screen == self.canvas.now, "The client differs");
             std::mem::take(&mut self.client.log)
         }
     }
@@ -1035,11 +1519,127 @@ mod tests {
         }
     }
 
+    /// The visible surface with one exact and one rough form for each pixel.
+    fn is(screen: &[u32], desktop: &[u32]) -> bool {
+        let same = |(a, b): (&u32, &u32)| a == b || *a == b ^ 1 || *a == b ^ ROUGH;
+        screen.iter().zip(desktop).all(same)
+    }
+
+    #[test]
+    fn a_large_change_is_shown_at_once() {
+        for speed in [SLOW, 400_000., 1e9] {
+            let mut rig = Rig::new(W, H, 100);
+            rig.canvas.stages = true;
+            let whole = Rect {
+                x: 0,
+                y: 0,
+                w: W,
+                h: H,
+            };
+            let blank = vec![0; W * H];
+            let mut old = blank.clone();
+            for new in [
+                page(0),
+                page(40),
+                photo(5),
+                page(900),
+                vec![0xff33_6699; W * H],
+            ] {
+                rig.at += Duration::from_millis(500);
+                rig.canvas.update(whole, &new, rig.at);
+                for op in rig.canvas.settle(rig.at, Some(speed)) {
+                    rig.client.apply(&rig.canvas, op);
+                }
+                let mut steps = 0;
+                while let Next::Op(op) = rig.canvas.next(rig.at, Some(speed), false) {
+                    assert!(old == rig.client.screen, "Shown before it is complete");
+                    rig.client.apply(&rig.canvas, op);
+                    steps += 1;
+                }
+                assert!(steps > 1 && is(&rig.client.screen, &new), "{steps}");
+                // Better pictures come in whole bands and never look worse.
+                while let Next::Op(op) = rig.canvas.next(rig.at, Some(speed), true) {
+                    rig.client.apply(&rig.canvas, op);
+                    assert!(is(&rig.client.screen, &new));
+                }
+                rig.idle(speed);
+                old = new;
+            }
+        }
+    }
+
+    #[test]
+    fn typing_goes_on_while_a_scene_loads() {
+        let mut rig = Rig::new(W, H, 100);
+        rig.canvas.stages = true;
+        let mut desktop = page(0);
+        rig.show(&desktop, SLOW);
+        rig.idle(SLOW);
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            w: W,
+            h: H,
+        };
+        // The upper part changes, and again before that is complete.
+        for seed in [5, 6] {
+            desktop[..W * 256].copy_from_slice(&photo(seed)[..W * 256]);
+            rig.at += Duration::from_millis(120);
+            rig.canvas.update(whole, &desktop, rig.at);
+            for op in rig.canvas.settle(rig.at, Some(SLOW)) {
+                rig.client.apply(&rig.canvas, op);
+            }
+            let Next::Op(op) = rig.canvas.next(rig.at, Some(SLOW), false) else {
+                panic!("Nothing to do");
+            };
+            rig.client.apply(&rig.canvas, op);
+        }
+        // A letter far below is the next thing sent.
+        let place = 480 * W + 300;
+        desktop[place] = 0xffff_0000;
+        rig.at += Duration::from_millis(16);
+        rig.canvas.update(whole, &desktop, rig.at);
+        assert!(rig.canvas.settle(rig.at, Some(SLOW)).is_empty());
+        let Next::Op(op) = rig.canvas.next(rig.at, Some(SLOW), false) else {
+            panic!("Nothing to do");
+        };
+        rig.client.apply(&rig.canvas, op);
+        assert_eq!(rig.client.screen[place], 0xffff_0000);
+        assert!(is(&rig.client.screen[..W * 256], &page(0)[..W * 256]));
+        // More changes above cannot delay the first complete picture.
+        for seed in 7.. {
+            desktop[..W * 256].copy_from_slice(&photo(seed)[..W * 256]);
+            rig.at += Duration::from_millis(16);
+            rig.canvas.update(whole, &desktop, rig.at);
+            for op in rig.canvas.settle(rig.at, Some(SLOW)) {
+                rig.client.apply(&rig.canvas, op);
+            }
+            for _ in 0..4 {
+                if let Next::Op(op) = rig.canvas.next(rig.at, Some(SLOW), false) {
+                    rig.client.apply(&rig.canvas, op);
+                }
+            }
+            if rig.client.log.contains(&"show") {
+                break;
+            }
+            assert!(seed < 30, "The picture never comes");
+        }
+        assert!(is(&rig.client.screen[..W * 256], &photo(6)[..W * 256]));
+        rig.idle(SLOW);
+    }
+
     /// Whatever happens, in the end the client shows the desktop.
     #[test]
     fn any_mix_settles_exactly() {
+        for stages in [false, true] {
+            mix(stages);
+        }
+    }
+
+    fn mix(stages: bool) {
         let mut random = noise(99);
         let mut rig = Rig::new(W, H, 40);
+        rig.canvas.stages = stages;
         let mut desktop = page(0);
         for step in 0..120 {
             let n = |max: usize, r: u32| r as usize % max;
@@ -1060,6 +1660,26 @@ mod tests {
             for row in y..y + h {
                 desktop[row * W + x..row * W + x + w]
                     .copy_from_slice(&picture[row * W + x..row * W + x + w]);
+            }
+            if step % 4 == 1 {
+                // Not everything gets out before the next change.
+                rig.at += Duration::from_millis(16);
+                let whole = Rect {
+                    x: 0,
+                    y: 0,
+                    w: W,
+                    h: H,
+                };
+                rig.canvas.update(whole, &desktop, rig.at);
+                for op in rig.canvas.settle(rig.at, Some(SLOW)) {
+                    rig.client.apply(&rig.canvas, op);
+                }
+                for _ in 0..n(60, random()) {
+                    if let Next::Op(op) = rig.canvas.next(rig.at, Some(SLOW), step % 8 == 1) {
+                        rig.client.apply(&rig.canvas, op);
+                    }
+                }
+                continue;
             }
             rig.show(&desktop, if step % 3 == 0 { 1e9 } else { SLOW });
             if step % 10 == 9 {
