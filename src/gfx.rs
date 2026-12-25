@@ -716,6 +716,8 @@ impl Work {
             batch.photos.push((picture, rect, fine));
             return Ok(());
         }
+        // In the order decided: a rough tile must not land on its exact pixels.
+        self.photos(batch)?;
         let time = self.started.elapsed().as_millis() as u32;
         let point = |x: usize, y: usize| Point {
             x: x as u16,

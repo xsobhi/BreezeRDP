@@ -41,6 +41,11 @@ use zeroize::Zeroizing;
 const UNITS: [&str; 2] = ["breezerdp-desktop.service", "breezerdp-host.service"];
 /// First X display number tried, above what other servers hand out.
 const FIRST_DISPLAY: u32 = 150;
+/// Until the first client says what it wants.
+const FIRST_SIZE: DesktopSize = DesktopSize {
+    width: 1920,
+    height: 1080,
+};
 /// Wrong passwords in a row before sign-in is closed for a while.
 const TRIES: u32 = 5;
 const SHUT: Duration = Duration::from_secs(60);
@@ -380,13 +385,18 @@ fn desktop(command: Vec<OsString>) -> Result<()> {
     let _ = fs::remove_file(&place);
     let (number, mut server) = x_server(&cookies)?;
     let shown = format!(":{number}");
+    // SAFETY: no other thread runs yet.
+    unsafe {
+        std::env::set_var("DISPLAY", &shown);
+        std::env::set_var("XAUTHORITY", &cookies);
+    }
+    // The X server starts at its largest size, to be able to grow to it.
+    x11::resize(FIRST_SIZE, 100)?;
     // A login shell gives the desktop the same settings as any sign-in. Its
     // own bus keeps it apart from other sessions of this user.
     let mut desktop = Command::new("dbus-run-session")
         .args(["--", "/bin/sh", "-l", "-c", "exec \"$@\"", "sh"])
         .args(command)
-        .env("DISPLAY", &shown)
-        .env("XAUTHORITY", &cookies)
         .env("XDG_SESSION_TYPE", "x11")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")
@@ -464,10 +474,11 @@ fn x_server(cookies: &Path) -> Result<(u32, std::process::Child)> {
         }
         let mut child = server.spawn().context("Cannot start Xvfb")?;
         drop(write);
-        // It writes the number when it accepts clients, or ends.
+        // It writes the number and a line end when it accepts clients, and
+        // gives up if nobody reads all of that.
         let mut answer = String::new();
-        std::io::Read::read_to_string(&mut std::io::Read::take(ready, 1), &mut answer)?;
-        if !answer.is_empty() {
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(ready), &mut answer)?;
+        if answer.ends_with('\n') {
             return Ok((number, child));
         }
         let _ = child.wait();
