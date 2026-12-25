@@ -1,13 +1,18 @@
 mod auth;
 mod capture;
 mod client;
+mod clipboard;
 mod delta;
 mod desktop;
 mod diagnostics;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod fullscreen;
 mod host;
 // The viewer on Windows gets scancodes from the system instead of `scan`.
 #[cfg_attr(windows, allow(dead_code))]
 mod input;
+mod late;
 mod layout;
 #[cfg(any(windows, test))]
 mod native;
@@ -59,6 +64,9 @@ enum Command {
         /// Retry a dropped connection to the same computer up to three times
         #[arg(long)]
         reconnect: bool,
+        /// Keep the clipboards of the two computers apart
+        #[arg(long)]
+        no_clipboard: bool,
         #[arg(long, hide = true)]
         password_stdin: bool,
         /// Default 3389, or 3390 together with --pin (a shared BreezeRDP desktop)
@@ -153,6 +161,7 @@ fn main() -> Result<()> {
             host,
             fixed_size,
             reconnect,
+            no_clipboard,
             password_stdin,
             port,
             user,
@@ -195,6 +204,7 @@ fn main() -> Result<()> {
                 pin,
                 profile,
                 password,
+                clipboard: !no_clipboard,
             };
             rt.block_on(Box::pin(viewer::open(options, fixed_size, reconnect)))
         }

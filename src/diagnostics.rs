@@ -42,6 +42,7 @@ async fn run() -> Result<()> {
         password: password.clone(),
         user: "breeze".into(),
         domain: None,
+        clipboard: false,
     };
     let started = Instant::now();
     let host = async {
