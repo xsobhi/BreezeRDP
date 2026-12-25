@@ -1,5 +1,6 @@
-//! Explicit handoff for a Windows-to-Windows connection. No password is
-//! passed to the process or stored in an .rdp file.
+//! Windows only: input for the viewer straight from the window messages, and
+//! an explicit handoff to Microsoft's client. No password is passed to that
+//! process or stored in an .rdp file.
 use anyhow::{Result, ensure};
 use std::net::IpAddr;
 
@@ -71,6 +72,196 @@ impl WindowsClient {
             .context("Opening Microsoft Remote Desktop Connection")?;
         Ok(())
     }
+}
+
+// RDP scancode for a key message, or None for keys that stay on this computer.
+fn key_code(lparam: isize) -> Option<u16> {
+    let scan = (lparam >> 16) as u16 & 0xff;
+    let extended = lparam >> 24 & 1 == 1;
+    match (scan, extended) {
+        (0, _) => None,
+        // Windows swaps these two: Pause comes as 45, Num Lock as E0 45.
+        (0x45, false) => None,
+        (0x45, true) => Some(0x45),
+        (0x36, _) => Some(0x36),
+        // The Windows key opens the local Start menu in any case.
+        (0x5b | 0x5c, true) => None,
+        (scan, true) => Some(0xe000 | scan),
+        (scan, false) => Some(scan),
+    }
+}
+
+fn is_modifier(code: u16) -> bool {
+    matches!(code & 0xff, 0x1d | 0x2a | 0x36 | 0x38) && code != 0xe02a
+}
+
+#[cfg(windows)]
+pub use window::{events, hook, locks, work_area};
+
+// The window library drops Alt, AltGr and other keys, keeps only the last
+// wheel step and misses a tap that starts and ends between two redraws.
+#[cfg(windows)]
+mod window {
+    use super::{is_modifier, key_code};
+    use crate::viewer::Event;
+    use ironrdp_input::MouseButton;
+    use std::cell::{Cell, RefCell};
+
+    type Proc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowLongPtrW(window: isize, index: i32, value: isize) -> isize;
+        fn CallWindowProcW(
+            previous: isize,
+            window: isize,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn SetCapture(window: isize) -> isize;
+        fn ReleaseCapture() -> i32;
+        fn GetKeyState(key: i32) -> i16;
+        fn SystemParametersInfoW(action: u32, param: u32, data: *mut [i32; 4], flags: u32) -> i32;
+        fn MapVirtualKeyW(code: u32, kind: u32) -> u32;
+    }
+
+    thread_local! {
+        static PREVIOUS: Cell<isize> = const { Cell::new(0) };
+        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn hook(window: &minifb::Window) {
+        const GWLP_WNDPROC: i32 = -4;
+        let handle = window.get_window_handle() as isize;
+        let ours = procedure as Proc as usize as isize;
+        // SAFETY: the window belongs to this thread and lives until the end of
+        // the viewer. Every message is passed on to the previous procedure.
+        PREVIOUS.set(unsafe { SetWindowLongPtrW(handle, GWLP_WNDPROC, ours) });
+    }
+
+    pub fn events() -> Vec<Event> {
+        EVENTS.take()
+    }
+
+    fn button(message: u32, wparam: usize) -> Option<(MouseButton, bool)> {
+        // Each button has a down, up and double-click message in this order.
+        // The second press of a double click is a press like any other.
+        let side = if wparam >> 16 & 0xffff == 1 {
+            MouseButton::X1
+        } else {
+            MouseButton::X2
+        };
+        let (button, first) = match message {
+            0x201..=0x203 => (MouseButton::Left, 0x201),
+            0x204..=0x206 => (MouseButton::Right, 0x204),
+            0x207..=0x209 => (MouseButton::Middle, 0x207),
+            0x20b..=0x20d => (side, 0x20b),
+            _ => return None,
+        };
+        Some((button, message != first + 1))
+    }
+
+    unsafe extern "system" fn procedure(
+        window: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        let position = || Event::Move(lparam as i16 as f32, (lparam >> 16) as i16 as f32);
+        EVENTS.with_borrow_mut(|events| match message {
+            // WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP
+            0x100 | 0x101 | 0x104 | 0x105 => {
+                let down = message & 1 == 0;
+                let mut lparam = lparam;
+                if lparam >> 16 & 0xff == 0 {
+                    // Some on-screen keyboards send only the virtual key.
+                    // SAFETY: plain table lookup. MAPVK_VK_TO_VSC_EX is 4.
+                    let code = unsafe { MapVirtualKeyW(wparam as u32, 4) } as isize;
+                    lparam |= (code & 0xff) << 16 | (code >> 8 & 1) << 24;
+                }
+                let repeat = lparam >> 30 & 1 == 1;
+                if let Some(code) = key_code(lparam)
+                    && !(down && repeat && is_modifier(code))
+                {
+                    // Print Screen has no press message of its own.
+                    if code == 0xe037 && !down {
+                        events.push(Event::Key(code, true));
+                    }
+                    events.push(Event::Key(code, down));
+                }
+            }
+            0x200 => {
+                if let Some(last @ Event::Move(..)) = events.last_mut() {
+                    *last = position();
+                } else {
+                    events.push(position());
+                }
+            }
+            0x20a | 0x20e => {
+                let units = i32::from((wparam >> 16) as i16);
+                events.push(Event::Wheel(message == 0x20a, units));
+            }
+            _ => {
+                if let Some((button, down)) = button(message, wparam) {
+                    events.push(position());
+                    events.push(Event::Button(button, down));
+                }
+            }
+        });
+        // Keep a drag alive outside the window, and always see its end.
+        // SAFETY: capture calls on our own window. The previous procedure came
+        // from SetWindowLongPtrW and gets the unchanged message.
+        unsafe {
+            if let Some((_, down)) = button(message, wparam) {
+                if down {
+                    SetCapture(window);
+                } else if wparam & 0x73 == 0 {
+                    ReleaseCapture();
+                }
+            }
+            CallWindowProcW(PREVIOUS.get(), window, message, wparam, lparam)
+        }
+    }
+
+    /// Scroll Lock, Num Lock, Caps Lock.
+    pub fn locks() -> (bool, bool, bool) {
+        // SAFETY: reads this thread's keyboard state.
+        let on = |key| unsafe { GetKeyState(key) } & 1 == 1;
+        (on(0x91), on(0x90), on(0x14))
+    }
+
+    /// Room for a window's contents on the main screen, without the taskbar.
+    pub fn work_area() -> Option<(usize, usize)> {
+        let mut area = [0; 4];
+        // SAFETY: SPI_GETWORKAREA fills one RECT of four 32-bit values.
+        let ok = unsafe { SystemParametersInfoW(0x30, 0, &mut area, 0) } != 0;
+        let [left, top, right, bottom] = area;
+        // Title bar and borders of a normal window.
+        let width = usize::try_from(right - left - 16).ok()?;
+        let height = usize::try_from(bottom - top - 39).ok()?;
+        ok.then_some((width, height))
+    }
+}
+
+#[test]
+fn windows_keys_to_scancodes() {
+    let message = |scan: isize, extended: isize| key_code(scan << 16 | extended << 24 | 1);
+    for (scan, extended, expected) in [
+        (0x1e, 0, Some(0x1e)),   // A
+        (0x38, 0, Some(0x38)),   // Alt
+        (0x38, 1, Some(0xe038)), // AltGr
+        (0x56, 0, Some(0x56)),   // extra key on ISO keyboards
+        (0x48, 1, Some(0xe048)), // arrow up
+        (0x48, 0, Some(0x48)),   // 8 on the number pad
+        (0x45, 1, Some(0x45)),   // Num Lock
+        (0x45, 0, None),         // Pause
+        (0x36, 1, Some(0x36)),   // right Shift
+        (0x5b, 1, None),         // Windows key
+        (0, 0, None),
+    ] {
+        assert_eq!(message(scan, extended), expected, "{scan:x} {extended}");
+    }
+    assert!(is_modifier(0xe01d) && is_modifier(0x2a) && !is_modifier(0x1e));
 }
 
 #[test]

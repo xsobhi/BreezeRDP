@@ -1,8 +1,9 @@
 //! CPU-rendered connection window. The host lives in this process. A viewer
 //! owns its own platform event loop and receives its password via a pipe.
 use crate::{
-    Profile, auth, capture,
+    Profile, auth, capture, client,
     host::{self, Control, Status},
+    trust::{self, Doubt, Question, Store},
 };
 use anyhow::{Context, Result, ensure};
 use egui::{self, Color32 as Color, RichText as Text, Stroke, Ui, vec2};
@@ -11,6 +12,7 @@ use egui_winit as _; // Native copy/paste for the local form.
 use std::{
     io::{BufRead, BufReader, Write},
     net::{IpAddr, SocketAddr},
+    path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
@@ -27,8 +29,14 @@ const GREEN: Color = Color::from_rgb(16, 123, 88);
 const RED: Color = Color::from_rgb(179, 42, 52);
 const PAPER: Color = Color::from_rgb(246, 249, 253);
 
+const COMPUTER_PORT: &str = "3389";
+const SHARED_PORT: &str = "3390";
+
 #[derive(Default)]
 struct Target {
+    /// A desktop shared with BreezeRDP and an invitation, not a computer with
+    /// its own Remote Desktop service.
+    shared: bool,
     host: String,
     port: String,
     user: String,
@@ -47,6 +55,25 @@ fn port(s: &str) -> Result<u16> {
 }
 
 impl Target {
+    // Port and user follow the kind of computer, unless they were edited.
+    fn set_shared(&mut self, shared: bool) {
+        let (old, new) = if shared {
+            ((COMPUTER_PORT, ""), (SHARED_PORT, "breeze"))
+        } else {
+            ((SHARED_PORT, "breeze"), (COMPUTER_PORT, ""))
+        };
+        if self.port.trim().is_empty() || self.port == old.0 {
+            self.port = new.0.into();
+        }
+        if self.user.trim().is_empty() || self.user == old.1 {
+            self.user = new.1.into();
+        }
+        if !shared {
+            self.pin.clear();
+        }
+        self.shared = shared;
+    }
+
     // Parse only the exact, password-free form printed by the host. An
     // invitation is data and never interpreted as executable shell input.
     fn import(&mut self) -> Result<()> {
@@ -70,6 +97,7 @@ impl Target {
         ensure!(host::local_address(ip), "Expected a private host address.");
         let number = port(number)?;
         let pin = auth::parse_pin(pin).map_err(anyhow::Error::msg)?;
+        self.shared = true;
         self.port = number.to_string();
         self.pin = auth::format_pin(&pin);
         self.user = "breeze".into();
@@ -106,15 +134,57 @@ impl Target {
         if !self.pin.trim().is_empty() {
             let pin = auth::parse_pin(self.pin.trim()).map_err(anyhow::Error::msg)?;
             args.push(format!("--pin={}", auth::format_pin(&pin)));
-            if self.reconnect {
-                args.push("--reconnect".into());
-            }
+        }
+        if self.reconnect {
+            args.push("--reconnect".into());
         }
         if self.fixed {
             args.push("--fixed-size".into());
         }
         Ok(args)
     }
+}
+
+/// One saved computer per line, fields separated by tabs. Never a password.
+#[derive(Clone, Debug, PartialEq)]
+struct Computer {
+    name: String,
+    host: String,
+    port: u16,
+    user: String,
+    profile: Profile,
+}
+
+impl Computer {
+    fn parse(line: &str) -> Option<Self> {
+        let [name, host, port, user, profile] = line.split('\t').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        Some(Self {
+            name: name.into(),
+            host: host.into(),
+            port: port.parse().ok()?,
+            user: user.into(),
+            profile: Profile::ALL.into_iter().find(|p| p.label() == profile)?,
+        })
+    }
+
+    fn line(&self) -> String {
+        let field = |s: &str| s.replace(char::is_control, " ").trim().to_string();
+        format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            field(&self.name),
+            field(&self.host),
+            self.port,
+            field(&self.user),
+            self.profile.label()
+        )
+    }
+}
+
+fn load_computers(path: &Path) -> Result<Vec<Computer>> {
+    let text = trust::read(path)?;
+    Ok(text.lines().filter_map(Computer::parse).collect())
 }
 
 struct Sharing {
@@ -259,6 +329,10 @@ struct Desktop {
     microsoft: Microsoft,
     profile: Profile,
     secret: Zeroizing<String>,
+    computers: Vec<Computer>,
+    name: String,
+    check: Option<Receiver<Result<Option<Question>>>>,
+    question: Option<Question>,
     sharing: Option<Sharing>,
     viewer: Option<Viewer>,
     info: String,
@@ -269,12 +343,15 @@ impl Default for Desktop {
     fn default() -> Self {
         Self {
             target: Target {
-                port: "3390".into(),
-                user: "breeze".into(),
+                port: COMPUTER_PORT.into(),
                 ..Default::default()
             },
+            computers: Vec::new(),
+            name: String::new(),
+            check: None,
+            question: None,
             address: "127.0.0.1".into(),
-            bind_port: "3390".into(),
+            bind_port: SHARED_PORT.into(),
             budget: String::new(),
             control: false,
             page: Page::Connect,
@@ -296,6 +373,8 @@ impl Default for Desktop {
 }
 
 impl Profile {
+    const ALL: [Self; 3] = [Self::Slow, Self::Balanced, Self::Native];
+
     fn label(self) -> &'static str {
         match self {
             Self::Slow => "Slow",
@@ -308,11 +387,86 @@ impl Profile {
 impl Desktop {
     fn connect(&mut self) -> Result<()> {
         self.target.import()?;
-        let args = self.target.arguments(self.profile)?;
+        self.target.arguments(self.profile)?;
         ensure!(
             !self.secret.is_empty(),
             "Enter the password for this connection."
         );
+        if !self.target.pin.trim().is_empty() {
+            return self.open_viewer();
+        }
+        // Look at the certificate first. The password stays in this window
+        // until the computer is trusted. The viewer checks everything again.
+        let host = self.target.host.trim().to_string();
+        let port = port(&self.target.port)?;
+        let (tx, check) = mpsc::channel();
+        thread::spawn(move || {
+            let look = || -> Result<Option<Question>> {
+                let store = Store::open()?;
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let seen = rt.block_on(client::probe(&host, port))?;
+                Ok(store.question(&trust::address(&host, port), &seen))
+            };
+            let _ = tx.send(look());
+        });
+        self.check = Some(check);
+        self.info = "Checking the computer…".into();
+        Ok(())
+    }
+
+    fn trust(&mut self, question: &Question) -> Result<()> {
+        Store::open()?.accept(question)?;
+        self.open_viewer()
+    }
+
+    fn save_computer(&mut self) -> Result<()> {
+        self.target.arguments(self.profile)?;
+        let host = self.target.host.trim();
+        let name = Some(self.name.trim()).filter(|n| !n.is_empty());
+        let saved = Computer {
+            name: name.unwrap_or(host).into(),
+            host: host.into(),
+            port: port(&self.target.port)?,
+            user: self.target.user.trim().into(),
+            profile: self.profile,
+        };
+        self.name = saved.name.clone();
+        self.store_computers(
+            |list| match list.iter_mut().find(|c| c.name == saved.name) {
+                Some(old) => *old = saved,
+                None => list.push(saved),
+            },
+        )
+    }
+
+    // Read again before writing: another window may have saved something.
+    fn store_computers(&mut self, change: impl FnOnce(&mut Vec<Computer>)) -> Result<()> {
+        let path = trust::config_file("computers.txt")?;
+        let mut list = load_computers(&path)?;
+        change(&mut list);
+        let text: String = list.iter().map(Computer::line).collect();
+        trust::write(&path, &text)?;
+        self.computers = list;
+        Ok(())
+    }
+
+    fn choose(&mut self, computer: Computer) {
+        self.target.shared = false;
+        self.target.pin.clear();
+        self.target.host = computer.host;
+        self.target.port = computer.port.to_string();
+        self.target.user = computer.user;
+        self.profile = computer.profile;
+        self.name = computer.name;
+        self.secret.zeroize();
+        self.error.clear();
+        self.info.clear();
+    }
+
+    fn open_viewer(&mut self) -> Result<()> {
+        let args = self.target.arguments(self.profile)?;
         let mut cmd = Command::new(std::env::current_exe()?);
         #[cfg(windows)]
         {
@@ -423,6 +577,26 @@ impl Desktop {
     }
 
     fn poll(&mut self) {
+        if let Some(check) = &self.check
+            && let Some(result) = match check.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(e) => Some(Err(e.into())),
+            }
+        {
+            self.check = None;
+            self.info.clear();
+            let next = result.and_then(|question| {
+                self.question = question;
+                if self.question.is_none() {
+                    self.open_viewer()?;
+                }
+                Ok(())
+            });
+            if let Err(e) = next {
+                self.error = e.to_string();
+            }
+        }
         if let Some(active) = &mut self.sharing {
             let mut closed = false;
             loop {
@@ -474,7 +648,7 @@ impl Desktop {
             }
             if let Ok(Some(status)) = exit {
                 if !status.success() && self.error.is_empty() {
-                    self.error = "Connection failed. Check the host, user and certificate.".into();
+                    self.error = "The viewer ended unexpectedly.".into();
                 }
                 self.info = if status.success() {
                     "Viewer closed.".into()
@@ -596,6 +770,9 @@ impl Desktop {
         }
         let sharing = self.page == Page::Share;
         let mut submit = false;
+        if !sharing {
+            self.kinds(ui);
+        }
         ui.horizontal_top(|ui| {
             let left = ui.available_width() - 104.;
             ui.allocate_ui_with_layout(
@@ -615,7 +792,11 @@ impl Desktop {
                             ui,
                             "Computer",
                             &mut self.target.host,
-                            "Name, IP address or invitation",
+                            if self.target.shared {
+                                "Paste the invitation here"
+                            } else {
+                                "Name or IP address"
+                            },
                             false,
                         );
                         if edit.changed()
@@ -637,7 +818,11 @@ impl Desktop {
                     } else {
                         &mut self.target.port
                     },
-                    "3390",
+                    if sharing || self.target.shared {
+                        SHARED_PORT
+                    } else {
+                        COMPUTER_PORT
+                    },
                     false,
                 );
             });
@@ -657,7 +842,7 @@ impl Desktop {
                     &mut col[0],
                     "User",
                     &mut self.target.user,
-                    r"DOMAIN\user",
+                    r"user or DOMAIN\user",
                     false,
                 );
             }
@@ -698,23 +883,22 @@ impl Desktop {
                     "Share your invitation only with a trusted viewer. Your primary display will be visible until you stop sharing."
                 },
             );
-        } else {
+        } else if self.target.shared {
             field(
                 ui,
                 "Certificate pin (SHA-256)",
                 &mut self.target.pin,
-                "Leave empty to use system trust",
+                "Comes with the invitation",
                 false,
             );
             note(ui, "Verify the pin with the host before connecting.");
+        } else {
+            self.saving(ui);
         }
         ui.add_space(5.);
         ui.label(Text::new("Connection profile").strong().color(INK));
         ui.columns(3, |cols| {
-            for (ui, p) in cols
-                .iter_mut()
-                .zip([Profile::Slow, Profile::Balanced, Profile::Native])
-            {
+            for (ui, p) in cols.iter_mut().zip(Profile::ALL) {
                 if button(ui, p.label(), p == self.profile, 33.) {
                     self.profile = p;
                 }
@@ -733,16 +917,9 @@ impl Desktop {
             );
         } else {
             ui.checkbox(&mut self.target.fixed, "Keep the remote resolution fixed");
-            let has_pin = !self.target.pin.trim().is_empty();
-            if !has_pin {
-                self.target.reconnect = false;
-            }
-            ui.add_enabled(
-                has_pin,
-                egui::Checkbox::new(
-                    &mut self.target.reconnect,
-                    "Reconnect after a network interruption (requires a pin)",
-                ),
+            ui.checkbox(
+                &mut self.target.reconnect,
+                "Reconnect after a network interruption",
             );
         }
         if primary(ui, if sharing { "Start sharing" } else { "Connect" }, BLUE) || submit {
@@ -758,8 +935,122 @@ impl Desktop {
         }
     }
 
+    fn kinds(&mut self, ui: &mut Ui) {
+        ui.columns(2, |cols| {
+            for (ui, (shared, label)) in cols
+                .iter_mut()
+                .zip([(false, "Computer"), (true, "Shared BreezeRDP desktop")])
+            {
+                if button(ui, label, self.target.shared == shared, 33.) {
+                    self.target.set_shared(shared);
+                }
+            }
+        });
+        ui.add_space(3.);
+    }
+
+    fn saving(&mut self, ui: &mut Ui) {
+        let mut chosen = None;
+        let mut result = Ok(());
+        ui.label(Text::new("Saved computers").strong().color(INK));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = 34.;
+            let known = self.computers.iter().any(|c| c.name == self.name.trim());
+            ui.add_enabled_ui(!self.computers.is_empty(), |ui| {
+                egui::ComboBox::from_id_salt("saved")
+                    .width(150.)
+                    .truncate()
+                    .selected_text(if known { self.name.trim() } else { "Choose" })
+                    .show_ui(ui, |ui| {
+                        for computer in &self.computers {
+                            let here = computer.name == self.name.trim();
+                            if ui.selectable_label(here, &computer.name).clicked() {
+                                chosen = Some(computer.clone());
+                            }
+                        }
+                    });
+            });
+            let edit = egui::TextEdit::singleline(&mut self.name)
+                .id_salt("name")
+                .hint_text("Name to save this one")
+                .char_limit(60)
+                .margin(egui::Margin::symmetric(10, 8));
+            ui.add_sized([ui.available_width() - 142., 34.], edit);
+            if ui
+                .add_sized([56., 34.], egui::Button::new("Save"))
+                .clicked()
+            {
+                result = self.save_computer().map(|()| {
+                    self.info = "Saved without the password.".into();
+                    self.error.clear();
+                });
+            }
+            let remove = egui::Button::new("Remove");
+            if ui
+                .add_enabled_ui(known, |ui| ui.add_sized([66., 34.], remove))
+                .inner
+                .clicked()
+            {
+                let name = std::mem::take(&mut self.name);
+                result = self.store_computers(|list| list.retain(|c| c.name != name.trim()));
+            }
+        });
+        if let Some(computer) = chosen {
+            self.choose(computer);
+        }
+        if let Err(e) = result {
+            self.error = format!("{e:#}");
+        }
+    }
+
+    fn ask(&mut self, ui: &mut Ui, question: Question) {
+        let color = if question.is_warning() { RED } else { INK };
+        let seen = &question.seen.certificate;
+        ui.label(Text::new(question.title()).size(20.).strong().color(color));
+        ui.label(Text::new(&question.address).size(16.).strong());
+        ui.add_space(4.);
+        for line in question.explain() {
+            ui.label(line);
+        }
+        ui.add_space(6.);
+        for (label, value) in [
+            ("Name", seen.name.clone()),
+            ("Issued by", seen.issuer.clone()),
+            ("Valid", format!("{} to {}", seen.from, seen.until)),
+        ] {
+            ui.label(Text::new(format!("{label}: {value}")).size(13.));
+        }
+        ui.add_space(4.);
+        ui.label(Text::new("Fingerprint (SHA-256)").strong());
+        ui.label(Text::new(trust::readable(&seen.pin)).monospace().size(13.));
+        if let Doubt::Changed(old) = &question.doubt {
+            ui.label(Text::new("Fingerprint you trusted before").strong());
+            ui.label(Text::new(trust::readable(old)).monospace().size(13.));
+        }
+        let trusted = primary(
+            ui,
+            "Trust this computer",
+            if question.is_warning() { RED } else { BLUE },
+        );
+        ui.add_space(4.);
+        if button(ui, "Cancel", false, 36.) {
+            self.secret.zeroize();
+            self.info = "Not connected. The password was not sent.".into();
+        } else if trusted {
+            if let Err(e) = self.trust(&question) {
+                self.error = format!("{e:#}");
+            }
+        } else {
+            self.question = Some(question);
+        }
+    }
+
     fn card(&mut self, ui: &mut Ui) {
         ui.set_min_width(ui.available_width());
+        if let Some(question) = self.question.take() {
+            self.ask(ui, question);
+            return;
+        }
         if let Some(active) = &mut self.sharing {
             let ready = !active.invitation.is_empty();
             let status = if active.stopping {
@@ -807,7 +1098,7 @@ impl Desktop {
                 active.stopping = true;
                 active.control.stop();
             }
-        } else if self.viewer.is_some() {
+        } else if self.viewer.is_some() || self.check.is_some() {
             ui.label(Text::new(&self.target.host).size(20.).strong().color(INK));
             ui.label(&self.info);
             if primary(
@@ -820,6 +1111,7 @@ impl Desktop {
                 RED,
             ) {
                 self.viewer = None;
+                self.check = None;
                 self.info = "Viewer closed.".into();
             }
         } else {
@@ -829,7 +1121,10 @@ impl Desktop {
 
     fn draw(&mut self, ui: &mut Ui) {
         self.poll();
-        let busy = self.viewer.is_some() || self.sharing.is_some();
+        let busy = self.viewer.is_some()
+            || self.sharing.is_some()
+            || self.check.is_some()
+            || self.question.is_some();
         if busy {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
@@ -850,7 +1145,10 @@ impl Desktop {
                         ui.add_space(5.);
                         if !self.error.is_empty() {
                             ui.label(Text::new(&self.error).color(RED));
-                        } else if !self.info.is_empty() && self.viewer.is_none() {
+                        } else if !self.info.is_empty()
+                            && self.viewer.is_none()
+                            && self.check.is_none()
+                        {
                             ui.label(Text::new(&self.info).color(GREEN));
                         }
                     });
@@ -912,7 +1210,12 @@ pub fn run() -> Result<()> {
         .title(Some("BreezeRDP - Remote Desktop".into()));
     egui_software_backend::run_app_with_software_backend(settings, |ctx| {
         style(&ctx);
-        Desktop::default()
+        let mut app = Desktop::default();
+        match trust::config_file("computers.txt").and_then(|path| load_computers(&path)) {
+            Ok(list) => app.computers = list,
+            Err(e) => app.error = format!("{e:#}"),
+        }
+        app
     })
     .map_err(|e| anyhow::anyhow!("{e:?}"))
 }
@@ -958,13 +1261,88 @@ mod tests {
     }
 
     #[test]
+    fn port_and_user_follow_the_kind() {
+        let mut target = Desktop::default().target;
+        assert_eq!((&*target.port, &*target.user), ("3389", ""));
+        target.set_shared(true);
+        assert_eq!((&*target.port, &*target.user), ("3390", "breeze"));
+        target.set_shared(false);
+        assert_eq!((&*target.port, &*target.user), ("3389", ""));
+        // What a person typed stays.
+        target.port = "4000".into();
+        target.user = "alex".into();
+        target.set_shared(true);
+        assert_eq!((&*target.port, &*target.user), ("4000", "alex"));
+        let pin = "cd".repeat(32);
+        target.shared = false;
+        target.host = format!("breezerdp connect 127.0.0.1 --port 3390 --pin {pin}");
+        target.import().unwrap();
+        assert!(target.shared && target.port == "3390" && target.user == "breeze");
+    }
+
+    #[test]
+    fn saved_computers_survive_odd_names() {
+        let saved = Computer {
+            name: "Desk\tat\nwork".into(),
+            host: "desk.example".into(),
+            port: 3389,
+            user: r"WORK\alex".into(),
+            profile: Profile::Slow,
+        };
+        let line = saved.line();
+        assert_eq!(line.lines().count(), 1);
+        let back = Computer::parse(line.trim_end_matches('\n')).unwrap();
+        assert_eq!(back.name, "Desk at work");
+        assert_eq!((back.port, back.profile), (3389, Profile::Slow));
+        assert_eq!((back.host, back.user), (saved.host, saved.user));
+        assert!(Computer::parse("desk\thost\tport\tuser\tSlow").is_none());
+    }
+
+    #[test]
     fn render_forms_without_gpu() {
-        for &(page, _) in Page::ALL {
+        let question = |doubt| Question {
+            address: "desk.example:3389".into(),
+            seen: trust::Seen {
+                certificate: auth::Certificate {
+                    pin: [0xa7; 32],
+                    name: "CN=desk.example".into(),
+                    issuer: "CN=desk.example".into(),
+                    from: "2026-01-01".into(),
+                    until: "2036-01-01".into(),
+                },
+                system: false,
+                nla: false,
+            },
+            downgrade: doubt != Doubt::First,
+            damaged: false,
+            doubt,
+        };
+        let page = |page| Desktop {
+            page,
+            ..Default::default()
+        };
+        let mut views: Vec<(&str, Desktop)> = Page::ALL
+            .iter()
+            .map(|&(p, _)| (p.preview(), page(p)))
+            .collect();
+        let mut shared = page(Page::Connect);
+        shared.target.set_shared(true);
+        views.push(("shared.png", shared));
+        for (name, doubt) in [
+            ("first.png", Doubt::First),
+            ("changed.png", Doubt::Changed([0x3c; 32])),
+        ] {
+            let mut app = page(Page::Connect);
+            app.question = Some(question(doubt));
+            views.push((name, app));
+        }
+        for (name, mut app) in views {
             let ctx = egui::Context::default();
             style(&ctx);
-            let mut app = Desktop {
-                page,
-                ..Default::default()
+            let action = if app.question.as_ref().is_some_and(Question::is_warning) {
+                RED
+            } else {
+                BLUE
             };
             let mut pixels = vec![[0u8; 4]; 600 * 634];
             let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
@@ -986,9 +1364,12 @@ mod tests {
                 );
             }
             // The whole primary action should be on screen at the default size.
-            assert!(pixels.iter().filter(|p| **p == BLUE.to_array()).count() > 17000);
+            assert!(
+                pixels.iter().filter(|p| **p == action.to_array()).count() > 17000,
+                "{name}"
+            );
             if let Some(dir) = std::env::var_os("BREEZE_TEST_PREVIEWS") {
-                let path = std::path::PathBuf::from(dir).join(page.preview());
+                let path = std::path::PathBuf::from(dir).join(name);
                 xcap::image::save_buffer(
                     path,
                     pixels.as_flattened(),

@@ -5,12 +5,15 @@ mod delta;
 mod desktop;
 mod diagnostics;
 mod host;
+// The viewer on Windows gets scancodes from the system instead of `scan`.
+#[cfg_attr(windows, allow(dead_code))]
 mod input;
 mod layout;
 #[cfg(any(windows, test))]
 mod native;
 #[cfg(test)]
 mod tests;
+mod trust;
 mod viewer;
 
 use anyhow::{Result, ensure};
@@ -46,22 +49,24 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         profile: Profile,
     },
-    /// Open a desktop viewer. Uses OS trust unless you specify a certificate pin
+    /// Open a desktop viewer. Asks once about a certificate the system does not trust
     Connect {
         /// DNS name or IP address
         host: String,
         /// Keep the negotiated pixel size when resizing the viewer window
         #[arg(long)]
         fixed_size: bool,
-        /// Retry a dropped connection to the same pinned host up to three times
-        #[arg(long, requires = "pin")]
+        /// Retry a dropped connection to the same computer up to three times
+        #[arg(long)]
         reconnect: bool,
         #[arg(long, hide = true)]
         password_stdin: bool,
-        #[arg(long, default_value_t = 3390)]
-        port: u16,
-        #[arg(short, long, default_value = "breeze")]
-        user: String,
+        /// Default 3389, or 3390 together with --pin (a shared BreezeRDP desktop)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Account on that computer. With --pin the default is breeze
+        #[arg(short, long, required_unless_present = "pin")]
+        user: Option<String>,
         #[arg(long)]
         domain: Option<String>,
         /// Exact SHA-256 certificate fingerprint shown by the host
@@ -155,6 +160,8 @@ fn main() -> Result<()> {
             pin,
             profile,
         } => {
+            let port = port.unwrap_or(if pin.is_some() { 3390 } else { 3389 });
+            let user = user.unwrap_or_else(|| "breeze".into());
             let password = if password_stdin {
                 use std::io::{IsTerminal, Read};
                 ensure!(
@@ -166,6 +173,17 @@ fn main() -> Result<()> {
                 ensure!(value.len() <= 4096, "Password too long");
                 value
             } else {
+                if pin.is_none() {
+                    let seen = rt.block_on(client::probe(&host, port))?;
+                    let mut store = trust::Store::open()?;
+                    if let Some(question) = store.question(&trust::address(&host, port), &seen) {
+                        ensure!(
+                            trust::ask_in_terminal(&question)?,
+                            "Not trusted. Nothing was sent."
+                        );
+                        store.accept(&question)?;
+                    }
+                }
                 rpassword::prompt_password("RDP password: ")?
             };
             ensure!(!password.is_empty(), "Empty password");

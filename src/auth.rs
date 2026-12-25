@@ -1,11 +1,14 @@
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio_rustls::{
     TlsAcceptor, TlsConnector,
     rustls::{
         self, ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme,
-        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        client::{
+            WebPkiServerVerifier,
+            danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        },
         crypto::{self, WebPkiSupportedAlgorithms},
         pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     },
@@ -69,6 +72,8 @@ pub fn format_pin(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+pub const MISMATCH: &str = "Server certificate fingerprint mismatch";
+
 // The out-of-band leaf fingerprint replaces CA/name validation only in pin
 // mode. rustls still validates the peer's handshake signature in both versions.
 #[derive(Debug)]
@@ -83,9 +88,7 @@ impl ServerCertVerifier for Pinned {
         _: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         if Sha256::digest(leaf).as_slice() != self.0 {
-            return Err(rustls::Error::General(
-                "Server certificate fingerprint mismatch".into(),
-            ));
+            return Err(rustls::Error::General(MISMATCH.into()));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -110,21 +113,130 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
+fn system_roots() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    roots
+}
+
+fn client_config(verifier: Arc<dyn ServerCertVerifier>) -> Result<TlsConnector> {
+    let cfg = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+/// The connection that carries the password. Fails inside the TLS handshake
+/// unless the certificate is the pinned one or the system trusts it.
 pub fn connector(pin: Option<[u8; 32]>) -> Result<TlsConnector> {
-    let provider = provider();
-    let algorithms = provider.signature_verification_algorithms;
-    let cfg =
-        ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
-    let cfg = if let Some(pin) = pin {
-        cfg.dangerous()
-            .with_custom_certificate_verifier(Arc::new(Pinned(pin, algorithms)))
-    } else {
-        let mut roots = RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        ensure!(!roots.is_empty(), "No trusted root certificates available");
-        cfg.with_root_certificates(roots)
-    };
-    Ok(TlsConnector::from(Arc::new(cfg.with_no_client_auth())))
+    if let Some(pin) = pin {
+        let algorithms = provider().signature_verification_algorithms;
+        return client_config(Arc::new(Pinned(pin, algorithms)));
+    }
+    let roots = system_roots();
+    ensure!(!roots.is_empty(), "No trusted root certificates available");
+    client_config(WebPkiServerVerifier::builder_with_provider(roots.into(), provider()).build()?)
+}
+
+/// Accepts any certificate and remembers whether the system would have. Only
+/// for the look at a computer before a person decides: never send a secret here.
+#[derive(Debug)]
+pub struct Observer {
+    system: Option<Arc<WebPkiServerVerifier>>,
+    trusted: Mutex<bool>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl Observer {
+    pub fn connector() -> Result<(TlsConnector, Arc<Self>)> {
+        let roots = system_roots();
+        let system = if roots.is_empty() {
+            None
+        } else {
+            Some(WebPkiServerVerifier::builder_with_provider(roots.into(), provider()).build()?)
+        };
+        let observer = Arc::new(Self {
+            system,
+            trusted: Mutex::new(false),
+            algorithms: provider().signature_verification_algorithms,
+        });
+        Ok((client_config(observer.clone())?, observer))
+    }
+
+    pub fn system_trust(&self) -> bool {
+        *self.trusted.lock().unwrap()
+    }
+}
+
+impl ServerCertVerifier for Observer {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        *self.trusted.lock().unwrap() = self
+            .system
+            .as_ref()
+            .is_some_and(|v| v.verify_server_cert(leaf, chain, name, ocsp, now).is_ok());
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        sig: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        crypto::verify_tls12_signature(msg, cert, sig, &self.algorithms)
+    }
+    fn verify_tls13_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        sig: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        crypto::verify_tls13_signature(msg, cert, sig, &self.algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// What a person needs to recognise a certificate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Certificate {
+    pub pin: [u8; 32],
+    pub name: String,
+    pub issuer: String,
+    pub from: String,
+    pub until: String,
+}
+
+impl Certificate {
+    pub fn read(der: &CertificateDer<'_>) -> Result<Self> {
+        let parsed = x509_cert::Certificate::from_der(der)?;
+        let cert = parsed.tbs_certificate();
+        // The server chooses these texts. Keep them to one short plain line.
+        let clean = |s: String| -> String {
+            let s: String = s.chars().filter(|c| !c.is_control()).take(120).collect();
+            if s.is_empty() { "(none)".into() } else { s }
+        };
+        let day = |t: &x509_cert::time::Time| {
+            let t = t.to_date_time();
+            format!("{:04}-{:02}-{:02}", t.year(), t.month(), t.day())
+        };
+        Ok(Self {
+            pin: Sha256::digest(der).into(),
+            name: clean(cert.subject().to_string()),
+            issuer: clean(cert.issuer().to_string()),
+            from: day(&cert.validity().not_before),
+            until: day(&cert.validity().not_after),
+        })
+    }
 }
 
 #[test]

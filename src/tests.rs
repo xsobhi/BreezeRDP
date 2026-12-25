@@ -49,6 +49,7 @@ fn test_frame<const WIDTH: u16, const HEIGHT: u16>() -> Vec<u8> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Case {
     Connect,
+    Remembered,
     SlowLink,
     Interactive(Option<u32>),
     Resize,
@@ -190,7 +191,23 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
             );
             return Ok(());
         }
-        let result = Box::pin(client::connect(options)).await;
+        let result = if case == Case::Remembered {
+            // No pin by hand: the certificate was accepted on an earlier visit.
+            use crate::trust::{Store, address};
+            let path = std::env::temp_dir().join(format!("{:x}.txt", rand::random::<u128>()));
+            let at = address(&options.host, port);
+            std::fs::write(&path, format!("{at} {} tls\n", auth::format_pin(&pin)))?;
+            let mut options = options;
+            options.pin = None;
+            let connecting = client::connect_with(options, Store::load(path.clone()));
+            let result = Box::pin(connecting).await;
+            let known = Store::load(path.clone())?.get(&at);
+            std::fs::remove_file(path)?;
+            ensure!(known.is_some_and(|k| k.nla), "NLA was not remembered");
+            result
+        } else {
+            Box::pin(client::connect(options)).await
+        };
         if matches!(case, Case::WrongPin | Case::WrongPassword) {
             let error = result.err().context("Should have rejected logon")?;
             let reason = format!("{error:#}");
@@ -198,7 +215,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
             if case == Case::WrongPin {
                 ensure!(reason.contains("fingerprint mismatch"));
             } else {
-                ensure!(reason.contains("RDP logon"));
+                ensure!(reason.starts_with("Wrong user name or password."));
             }
             ensure!(
                 timeout(Duration::from_millis(100), started.notified())
@@ -405,6 +422,10 @@ fn dynamic_resize() {
 #[test]
 fn rdp_roundtrip() {
     run(Case::Connect);
+}
+#[test]
+fn nla_with_a_remembered_certificate() {
+    run(Case::Remembered);
 }
 #[test]
 fn host_stop_sends_disconnect() {

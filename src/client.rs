@@ -1,9 +1,16 @@
-use crate::{Profile, auth};
+use crate::{
+    Profile, auth,
+    trust::{self, Seen, Store},
+};
 use anyhow::{Context, Result, bail, ensure};
-use ironrdp_connector::{self as conn, ClientConnector, Credentials};
+use ironrdp_connector::{
+    self as conn, ClientConnector, ClientConnectorState, ConnectorError, ConnectorErrorKind,
+    Credentials,
+};
 use ironrdp_input::{Database, Operation};
 use ironrdp_pdu::{
     gcc::{ConnectionType, KeyboardType, RdpVersion},
+    nego::SecurityProtocol,
     rdp::{
         capability_sets::{MajorPlatformType, RailSupportLevel, client_codecs_capabilities},
         client_info::{CompressionType, PerformanceFlags, TimezoneInfo},
@@ -29,19 +36,32 @@ pub struct Options {
     pub password: String,
 }
 
+fn first_size(profile: Profile) -> conn::DesktopSize {
+    #[cfg(windows)]
+    if let Some((width, height)) =
+        crate::native::work_area().and_then(|area| crate::viewer::requested_size(area, profile))
+    {
+        return conn::DesktopSize {
+            width: width as u16,
+            height: height as u16,
+        };
+    }
+    let width = profile.width().min(1920) as u16;
+    conn::DesktopSize {
+        width,
+        height: width * 9 / 16,
+    }
+}
+
 #[allow(deprecated)]
 fn config(opts: Options) -> Result<conn::Config> {
-    let width = opts.profile.width().min(1920) as u16;
     let flags = PerformanceFlags::DISABLE_FULLWINDOWDRAG
         | PerformanceFlags::DISABLE_MENUANIMATIONS
         | PerformanceFlags::DISABLE_WALLPAPER
         | PerformanceFlags::DISABLE_CURSOR_SHADOW;
     let codecs = client_codecs_capabilities(&[]).map_err(anyhow::Error::msg)?;
     Ok(conn::Config {
-        desktop_size: conn::DesktopSize {
-            width,
-            height: width * 9 / 16,
-        },
+        desktop_size: first_size(opts.profile),
         monitor_layout: None,
         desktop_scale_factor: 0,
         desktop_physical_size: None,
@@ -49,7 +69,9 @@ fn config(opts: Options) -> Result<conn::Config> {
         device_scale_factor: None,
         monitor_extended_layout: None,
         relative_mouse_input: false,
-        enable_tls: false,
+        // Offer both, the server picks. `handshake` refuses to go on with TLS
+        // alone where NLA was used before. Plain RDP security is never offered.
+        enable_tls: true,
         enable_credssp: true,
         enable_standard_rdp_security: false,
         credentials: Credentials::UsernamePassword {
@@ -86,7 +108,8 @@ fn config(opts: Options) -> Result<conn::Config> {
         },
         hardware_id: None,
         request_data: None,
-        autologon: false,
+        // Servers without NLA open the session directly instead of asking again.
+        autologon: true,
         enable_audio_playback: false,
         enable_audio_capture: false,
         redirect_multiple_audio_devices: false,
@@ -122,7 +145,9 @@ fn framebuffer(size: conn::DesktopSize) -> Result<DecodedImage> {
 pub struct SocketOpen;
 impl std::fmt::Display for SocketOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Could not reach the computer. Check the address and port.")
+        f.write_str(
+            "Could not reach the computer. Check the address and port. If it is on a private network, is your VPN connected?",
+        )
     }
 }
 
@@ -137,53 +162,256 @@ pub struct Session {
 }
 
 pub async fn connect(options: Options) -> Result<Session> {
-    timeout(Duration::from_secs(30), Box::pin(handshake(options)))
-        .await
-        .context("RDP handshake timed out")?
+    connect_with(options, Store::open()).await
 }
 
-async fn handshake(options: Options) -> Result<Session> {
-    let name = options.host.clone();
-    let tls = auth::connector(options.pin)?;
-    let tcp = TcpStream::connect((name.as_str(), options.port))
+pub async fn connect_with(options: Options, store: Result<Store>) -> Result<Session> {
+    timeout(Duration::from_secs(30), Box::pin(handshake(options, store)))
         .await
+        .context("The computer did not finish the sign-in in time.")?
+}
+
+// One place turns protocol errors into words for the person signing in.
+fn negotiation_error(error: ConnectorError) -> anyhow::Error {
+    let words = match error.kind() {
+        ConnectorErrorKind::Negotiation(_) | ConnectorErrorKind::Reason(_) => {
+            "The computer asks for a kind of sign-in that BreezeRDP does not have. It must allow NLA or TLS."
+        }
+        _ => "The computer answered, but not like a Remote Desktop server. Is the port right?",
+    };
+    anyhow::Error::new(error).context(words)
+}
+
+fn logon_error(error: ConnectorError, nla: bool) -> anyhow::Error {
+    let words = match error.kind() {
+        // NTSTATUS values from the server, MS-ERREF 2.3.1.
+        ConnectorErrorKind::Credssp(e) => match e.nstatus.as_ref().map(|s| s.0) {
+            Some(0xC000_006D | 0xC000_006A | 0xC000_0064 | 0x8009_030C) => {
+                "Wrong user name or password."
+            }
+            Some(0xC000_006E | 0xC000_015B | 0xC000_006F | 0xC000_0070) => {
+                "The computer does not allow this account to sign in remotely."
+            }
+            Some(0xC000_0071 | 0xC000_0224) => {
+                "The password has expired. Change it on the computer first."
+            }
+            Some(0xC000_0072 | 0xC000_0193) => "This account is disabled or has expired.",
+            Some(0xC000_0234) => {
+                "This account is locked after too many wrong passwords. Try again later."
+            }
+            _ => "The computer refused the sign-in. Check the user name and password.",
+        },
+        ConnectorErrorKind::AccessDenied => {
+            "The computer does not allow this account to sign in remotely."
+        }
+        _ if nla => "The computer ended the sign-in. Check the user name and password.",
+        _ => "The computer ended the connection while the desktop was starting.",
+    };
+    anyhow::Error::new(error).context(words)
+}
+
+/// TCP and the open part of the negotiation. Returns before TLS, and before
+/// anything but the user name was sent.
+async fn negotiate(
+    options: Options,
+    channels: ironrdp_dvc::DrdynvcClient,
+) -> Result<(TcpStream, ClientConnector, rdp::ShouldUpgrade, bool)> {
+    let open = TcpStream::connect((options.host.clone(), options.port));
+    let tcp = timeout(Duration::from_secs(12), open)
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|opened| opened.map_err(anyhow::Error::from))
         .context(SocketOpen)?;
     tcp.set_nodelay(true)?;
-    let display = ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new()));
-    let channels = ironrdp_dvc::DrdynvcClient::new().with_dynamic_channel(display);
     let mut machine =
         ClientConnector::new(config(options)?, tcp.local_addr()?).with_static_channel(channels);
     let mut socket = TokioFramed::new(tcp);
     let start = rdp::connect_begin(&mut socket, &mut machine)
         .await
-        .context("RDP negotiation")?;
+        .map_err(negotiation_error)?;
+    let ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol } = &machine.state else {
+        bail!("Unexpected negotiation state");
+    };
+    let nla = selected_protocol.intersects(SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX);
+    ensure!(
+        nla || *selected_protocol == SecurityProtocol::SSL,
+        "The computer did not agree to an encrypted connection."
+    );
     let (tcp, tail) = socket.into_inner();
     ensure!(tail.is_empty(), "Unexpected bytes at TLS upgrade");
+    Ok((tcp, machine, start, nla))
+}
+
+fn leaf(
+    tls: &TlsStream<TcpStream>,
+) -> Result<&tokio_rustls::rustls::pki_types::CertificateDer<'static>> {
+    let certs = tls.get_ref().1.peer_certificates();
+    certs
+        .and_then(|c| c.first())
+        .context("Missing server certificate")
+}
+
+const NO_TLS: &str = "The encrypted connection could not be set up.";
+
+/// Look at the certificate and the sign-in method, then hang up. Sends
+/// neither user name nor password.
+pub async fn probe(host: &str, port: u16) -> Result<Seen> {
+    let look = async {
+        let options = Options {
+            host: host.into(),
+            port,
+            user: String::new(),
+            domain: None,
+            pin: None,
+            profile: Profile::Slow,
+            password: String::new(),
+        };
+        let (tcp, _, _, nla) = negotiate(options, ironrdp_dvc::DrdynvcClient::new()).await?;
+        let (tls, observer) = auth::Observer::connector()?;
+        let mut tls = tls
+            .connect(ServerName::try_from(host.to_owned())?, tcp)
+            .await
+            .context(NO_TLS)?;
+        let certificate = auth::Certificate::read(leaf(&tls)?)?;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls).await;
+        Ok(Seen {
+            certificate,
+            system: observer.system_trust(),
+            nla,
+        })
+    };
+    timeout(Duration::from_secs(30), Box::pin(look))
+        .await
+        .context("The computer did not answer in time.")?
+}
+
+/// `connect_finalize` without CredSSP, and with a look at the license request.
+async fn finalize_tls(
+    mut machine: ClientConnector,
+    socket: &mut TokioFramed<TlsStream<TcpStream>>,
+) -> conn::ConnectorResult<conn::ConnectionOutcome> {
+    use conn::{MultitransportResult, Sequence, custom_err};
+    use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
+    let mut buf = ironrdp_core::WriteBuf::new();
+    loop {
+        if machine.should_perform_multitransport() {
+            let no = MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT);
+            rdp::complete_multitransport(&mut machine, socket, no).await?;
+            continue;
+        }
+        let licensing = matches!(
+            machine.state,
+            ClientConnectorState::LicensingExchange { .. }
+        );
+        match machine.next_pdu_hint() {
+            Some(hint) if licensing => {
+                let pdu = socket.read_by_hint(hint).await;
+                let mut pdu = pdu.map_err(|e| custom_err!("read license", e))?.to_vec();
+                lengthen_license_key(&mut pdu);
+                buf.clear();
+                let written = machine.step(&pdu, socket.last_read_at(), &mut buf)?;
+                if written.size().is_some() {
+                    let sent = socket.write_all(buf.filled()).await;
+                    sent.map_err(|e| custom_err!("write license", e))?;
+                }
+            }
+            _ => rdp::single_sequence_step(socket, &mut machine, &mut buf).await?,
+        }
+        if let Some(outcome) = machine.state.take_outcome() {
+            return Ok(outcome);
+        }
+    }
+}
+
+// xrdp plays the license exchange with a fixed 511-bit key and ignores the
+// answer. IronRDP wants 512 bits, so set the top bit. This key only covers the
+// license data, inside TLS. A server that does use it would refuse the answer.
+fn lengthen_license_key(pdu: &mut [u8]) {
+    use ironrdp_pdu::rdp::server_license::{LicensePdu, cert::CertificateType};
+    let request = ironrdp_pdu::mcs::decode_send_data_indication(pdu)
+        .and_then(|data| data.decode_user_data::<LicensePdu>());
+    let Ok(LicensePdu::ServerLicenseRequest(request)) = request else {
+        return;
+    };
+    let Some(CertificateType::Proprietary(cert)) =
+        request.server_certificate.map(|c| c.certificate)
+    else {
+        return;
+    };
+    // Little-endian, followed by eight zero bytes.
+    let modulus = cert.public_key.modulus;
+    if modulus.len() == 72
+        && let Some(at) = pdu.windows(72).position(|w| w == modulus)
+    {
+        pdu[at + 63] |= 0x80;
+    }
+}
+
+async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
+    let name = options.host.clone();
+    let address = trust::address(&name, options.port);
+    let explicit = options.pin;
+    // A pin given by hand works without the list. Otherwise the list decides,
+    // so a list that cannot be read stops the connection here.
+    let mut store = match explicit {
+        Some(_) => store.ok(),
+        None => Some(store?),
+    };
+    let known = store.as_ref().and_then(|s| s.get(&address));
+    let tls = auth::connector(explicit.or(known.and_then(|k| k.pin)))?;
+    let display = ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new()));
+    let channels = ironrdp_dvc::DrdynvcClient::new().with_dynamic_channel(display);
+    let (tcp, mut machine, start, nla) = negotiate(options, channels).await?;
+    ensure!(
+        nla || !known.is_some_and(|k| k.nla),
+        "This computer used NLA before and does not offer it now. The password was not sent. Connect again and decide in the question that appears."
+    );
     let tls = tls
         .connect(ServerName::try_from(name.clone())?, tcp)
         .await
-        .context("TLS verification")?;
-    let cert = tls
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(|cs| cs.first())
-        .context("Missing server certificate")?;
-    let key = auth::public_key(cert)?;
+        .map_err(|e| {
+            use tokio_rustls::rustls::Error;
+            let words = match e.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
+                Some(Error::General(m)) if m == auth::MISMATCH && explicit.is_some() => {
+                    "The certificate does not match the pin. The password was not sent."
+                }
+                Some(Error::General(m)) if m == auth::MISMATCH => {
+                    "The certificate of this computer has changed. The password was not sent. Connect again to compare the fingerprints."
+                }
+                Some(Error::InvalidCertificate(_)) => {
+                    "The certificate of this computer is not trusted yet. The password was not sent."
+                }
+                _ => NO_TLS,
+            };
+            anyhow::Error::new(e).context(words)
+        })?;
+    let key = auth::public_key(leaf(&tls)?)?;
     let mut socket = TokioFramed::new(tls);
+    // The certificate is verified. Only from here on may the password go out.
     let upgraded = rdp::mark_as_upgraded(start, &mut machine);
-    let result = rdp::connect_finalize(
-        upgraded,
-        machine,
-        &mut socket,
-        &mut ReqwestNetworkClient::new(),
-        name.into(),
-        key,
-        None,
-    )
-    .await
-    .and_then(conn::ConnectionOutcome::into_connected)
-    .context("RDP logon")?;
+    let outcome = if nla {
+        rdp::connect_finalize(
+            upgraded,
+            machine,
+            &mut socket,
+            &mut ReqwestNetworkClient::new(),
+            name.into(),
+            key,
+            None,
+        )
+        .await
+    } else {
+        Box::pin(finalize_tls(machine, &mut socket)).await
+    };
+    let result = outcome
+        .and_then(conn::ConnectionOutcome::into_connected)
+        .map_err(|e| logon_error(e, nla))?;
+    if nla
+        && explicit.is_none()
+        && let Some(Err(e)) = store.as_mut().map(|s| s.saw_nla(&address))
+    {
+        eprintln!("Could not remember that this computer uses NLA: {e:#}");
+    }
     let image = framebuffer(result.desktop_size)?;
     let mut stage = ActiveStageBuilder {
         static_channels: result.static_channels,
@@ -264,7 +492,8 @@ impl Session {
 
     // Only the framed read may be cancelled by the viewer's event loop.
     pub async fn read(&mut self) -> Result<Vec<ActiveStageOutput>> {
-        let (kind, payload) = self.socket.read_pdu().await?;
+        let next = self.socket.read_pdu().await;
+        let (kind, payload) = next.context("The connection to the computer was lost.")?;
         Ok(self
             .stage
             .process(&mut self.image, kind, &payload, self.socket.last_read_at())?)
@@ -313,6 +542,17 @@ impl Session {
         Ok(())
     }
 
+    /// Tell the server which lock keys are on, after the window got the focus.
+    #[cfg(windows)]
+    pub async fn locks(&mut self, scroll: bool, num: bool, caps: bool) -> Result<()> {
+        let event = ironrdp_input::synchronize_event(scroll, num, caps, false);
+        let outputs = self
+            .stage
+            .process_fastpath_input(&mut self.image, &[event])?;
+        self.outputs(outputs).await?;
+        Ok(())
+    }
+
     pub async fn resize(&mut self, width: u32, height: u32) -> Result<bool> {
         let Some(packet) = self.stage.encode_resize(width, height, None, None) else {
             return Ok(false);
@@ -326,5 +566,159 @@ impl Session {
         let outputs = self.stage.graceful_shutdown()?;
         self.outputs(outputs).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    const NLA: u8 = 8;
+    const TLS: u8 = 1;
+    const PLAIN: u8 = 0;
+
+    fn store() -> Store {
+        let name = format!("breezerdp-client-{:x}.txt", rand::random::<u64>());
+        Store::load(std::env::temp_dir().join(name)).unwrap()
+    }
+
+    fn remove(store: &Store) {
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    // A server that picks `protocol`, then records what arrives through TLS.
+    async fn serve(listener: &TcpListener, id: &auth::Identity, protocol: u8) -> (Vec<u8>, usize) {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut request = vec![0; 4];
+        tcp.read_exact(&mut request).await.unwrap();
+        let length = usize::from(u16::from_be_bytes([request[2], request[3]]));
+        request.resize(length, 0);
+        tcp.read_exact(&mut request[4..]).await.unwrap();
+        let confirm = [
+            3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, protocol, 0, 0, 0,
+        ];
+        tcp.write_all(&confirm).await.unwrap();
+        let Ok(mut tls) = id.tls.accept(tcp).await else {
+            return (request, 0);
+        };
+        // One read is enough: any byte here comes after the certificate check.
+        let mut buf = [0; 4096];
+        (request, tls.read(&mut buf).await.unwrap_or(0))
+    }
+
+    // The error of a sign-in and the number of bytes sent through TLS.
+    async fn sign_in(
+        listener: &TcpListener,
+        id: &auth::Identity,
+        protocol: u8,
+        store: &Store,
+    ) -> (String, usize) {
+        let options = Options {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            user: "alex".into(),
+            domain: None,
+            pin: None,
+            profile: Profile::Slow,
+            password: "secret".into(),
+        };
+        let list = Store::load(store.path().into());
+        let (result, (_, sent)) = tokio::join!(
+            Box::pin(connect_with(options, list)),
+            serve(listener, id, protocol)
+        );
+        (result.err().expect("no real server here").to_string(), sent)
+    }
+
+    #[test]
+    fn xrdp_license_key_gets_512_bits() {
+        // The license request every xrdp 0.9 sends, a constant in its source.
+        let hex = "0300015102f08068000403eb70814280003e0101023e017b3c31a6aee874f6b4a50390e7c2c7 \
+            39ba531c30546e9005d005ce4418918381000004002c0000004d006900630072006f0073006f \
+            0066007400200043006f00720070006f0072006100740069006f006e00000008000000320033 \
+            00360000000d000400010000000300b80001000000010000000100000006005c005253413148 \
+            000000000200003f0000000100010001c7c9f78e5a38e429c300952ddd4c3e50450b0d9e2a5d \
+            186364c42cf78f29d53fc5352234ffad3ae6e39506ae5582e3c8c7b4a847c85071742953896d \
+            9ced70000000000000000008004800a8f431b9ab4be6b4f43989d6b1daf61eecb1f0543b5e3e \
+            6a71b4f775c8162f2400dee982995f330ba9a694afcb11c3f2db0942682956580156db590369 \
+            db7d370000000000000000010000000e000e006d6963726f736f66742e636f6d00";
+        let byte = |i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
+        let before: Vec<u8> = (0..hex.len()).step_by(2).map(byte).collect();
+        let mut pdu = before.clone();
+        lengthen_license_key(&mut pdu);
+        let changed: Vec<_> = (0..pdu.len()).filter(|&i| pdu[i] != before[i]).collect();
+        assert_eq!(changed.len(), 1);
+        assert_eq!((before[changed[0]], pdu[changed[0]]), (0x70, 0xf0));
+        // Anything else stays as it came.
+        let mut other = before[..40].to_vec();
+        lengthen_license_key(&mut other);
+        assert_eq!(other, before[..40]);
+    }
+
+    #[tokio::test]
+    async fn no_password_before_trust() {
+        let id = auth::identity().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let at = trust::address("127.0.0.1", port);
+        let mut store = store();
+
+        // The look offers TLS and NLA, reports the choice and sends nothing.
+        for (protocol, nla) in [(TLS, false), (NLA, true)] {
+            let (seen, (request, sent)) =
+                tokio::join!(probe("127.0.0.1", port), serve(&listener, &id, protocol));
+            let seen = seen.unwrap();
+            assert_eq!((seen.nla, seen.system), (nla, false));
+            assert_eq!(seen.certificate.pin, id.pin);
+            assert_eq!(request[request.len() - 4..], [11, 0, 0, 0]);
+            assert!(!request.windows(8).any(|w| w == b"mstshash"));
+            assert_eq!(sent, 0);
+        }
+        // Unknown certificate: refused, for both kinds of sign-in.
+        for protocol in [TLS, NLA] {
+            let (error, sent) = sign_in(&listener, &id, protocol, &store).await;
+            assert!(error.contains("not trusted yet"), "{error}");
+            assert_eq!(sent, 0);
+        }
+        // Trusted with NLA, now TLS only: refused although the key is right.
+        let accept = |store: &mut Store, nla| {
+            let certificate = auth::Certificate {
+                pin: id.pin,
+                name: String::new(),
+                issuer: String::new(),
+                from: String::new(),
+                until: String::new(),
+            };
+            let seen = Seen {
+                certificate,
+                system: false,
+                nla,
+            };
+            let question = store.question(&at, &seen).unwrap();
+            store.accept(&question).unwrap();
+        };
+        accept(&mut store, true);
+        let (error, sent) = sign_in(&listener, &id, TLS, &store).await;
+        assert!(error.contains("used NLA before"), "{error}");
+        assert_eq!(sent, 0);
+        // The person allowed that: now data flows.
+        accept(&mut store, false);
+        let (_, sent) = sign_in(&listener, &id, TLS, &store).await;
+        assert!(sent > 0);
+        // Another certificate, and a server without encryption.
+        let other = auth::identity().unwrap();
+        for protocol in [TLS, NLA] {
+            let (error, sent) = sign_in(&listener, &other, protocol, &store).await;
+            assert!(error.contains("has changed"), "{error}");
+            assert_eq!(sent, 0);
+        }
+        let (error, sent) = sign_in(&listener, &id, PLAIN, &store).await;
+        assert!(error.contains("does not have"), "{error}");
+        assert_eq!(sent, 0);
+        remove(&store);
     }
 }

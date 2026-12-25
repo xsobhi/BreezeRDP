@@ -11,12 +11,12 @@ Download the [latest release](https://github.com/xsobhi/BreezeRDP/releases/lates
 1. Choose **Share this desktop** on the host. Enter its private LAN or VPN address. Leave the port at 3390. For a weak connection, choose **Slow**. Leave mouse and keyboard control off for the first test.
 2. Enter a new sharing password of at least 12 characters. Choose **Start sharing**. The app checks capture and shows an invitation after it starts listening.
 3. Choose **Copy invitation**. Send it through a trusted channel and give the viewer the password separately.
-4. On the other computer, paste the invitation into **Computer**. Check the certificate pin with the host. Enter the password, select **Slow** if needed, and choose **Connect**.
+4. On the other computer, choose **Shared BreezeRDP desktop** and paste the invitation into **Computer**. Check the certificate pin with the host. Enter the password, select **Slow** if needed, and choose **Connect**.
 5. The host can see the connected address, round-trip time and outgoing traffic. Choose **Stop sharing** to end the session and invalidate the invitation. Closing the launcher stops its host or viewer.
 
 The default address `127.0.0.1` works locally. If you already have SSH access to the host, you can leave that address in both apps. Run `ssh -N -L 127.0.0.1:3390:127.0.0.1:3390 user@host` on the laptop, substituting your SSH account and host. Keep the tunnel open while connected.
 
-**Reconnect after a network interruption** is optional and requires a certificate pin. The viewer keeps the password in memory for that session and can reconnect to the same pinned host up to three times. It stops on certificate or logon errors. A restarted host needs a new invitation. The equivalent command-line option is `connect --reconnect` together with `--pin`.
+**Reconnect after a network interruption** is optional. The viewer keeps the password in memory for that session and can reconnect to the same computer up to three times. Every new connection verifies the certificate again and stops on certificate or logon errors. A restarted BreezeRDP host needs a new invitation. The equivalent command-line option is `connect --reconnect`.
 
 ## Command line
 
@@ -94,13 +94,23 @@ The host compares 64×64 tiles against the pixels already submitted to the encod
 
 ## Connecting to an existing RDP server
 
+This works with a computer that runs its own Remote Desktop service, such as Windows or xrdp. In the window, choose **Computer**, enter the name or IP address, your account there (`user` or `DOMAIN\user`) and the password, then choose **Connect**. The port is 3389 unless the computer uses another one. On the command line:
+
 ```sh
-breezerdp connect workstation.example.net --port 3389 --user alice --domain EXAMPLE
+breezerdp connect workstation.example.net --user alice --domain EXAMPLE
 ```
 
-The viewer requires CredSSP and verifies the certificate against the machine's trusted roots by default. For a self-signed server, obtain the full SHA-256 leaf certificate fingerprint independently from the administrator and pass it as `--pin` followed by 64 hex digits. Pin mode trusts that exact certificate in place of CA, hostname and expiry checks. Automatic redirects are disabled.
+**Trust on first use.** If your system trusts the server's certificate, the connection goes on. Otherwise, which is normal for your own computers, BreezeRDP shows its name, issuer, dates and SHA-256 fingerprint and waits for **Trust this computer** (or `yes` in the terminal). The password is not sent before that. The answer is remembered for this address and port. If the certificate changes later, you get a warning with both fingerprints.
 
-The viewer and host have been tested together. A local Windows test verified the BreezeRDP viewer's negotiation and certificate pin against the installed Microsoft service before logon. Full interactive sessions with that service and third-party clients still need interoperability testing.
+**Sign-in method.** The viewer offers NLA (CredSSP) and TLS, and the server picks. With NLA the server checks the password before it opens a desktop. A server with TLS only receives the password through the verified connection. If a computer used NLA before and stops offering it, BreezeRDP asks again. The old RDP encryption is never used.
+
+**Pins.** `--pin` followed by the 64 hex digits of the server's SHA-256 fingerprint accepts exactly that certificate and asks nothing. With `--pin`, the default port is 3390 and the default user is `breeze`, as in an invitation.
+
+**Saved computers** keep a name, address, port, user and profile, never the password. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
+
+Automatic redirects to another server are disabled.
+
+The viewer and host have been tested together, and the viewer signed in to a private xrdp 0.9.24 (TLS) with drawing and input checked. With Microsoft's service, only negotiation and the certificate step were tested. Full interactive sessions with that service and third-party clients still need interoperability testing.
 
 ## Getting a build
 

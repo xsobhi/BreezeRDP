@@ -1,13 +1,10 @@
 use crate::Profile;
-use crate::{
-    client::{self, Options, Session},
-    input::scan,
-};
+use crate::client::{self, Options, Session};
 use anyhow::Result;
 use ironrdp_input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_session::ActiveStageOutput;
-use minifb::{KeyRepeat, MouseButton as Button, MouseMode, ScaleMode, Window, WindowOptions};
+use minifb::{ScaleMode, Window, WindowOptions};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -38,7 +35,7 @@ fn pointer(
     })
 }
 
-fn requested_size((ww, wh): (usize, usize), profile: Profile) -> Option<(u32, u32)> {
+pub fn requested_size((ww, wh): (usize, usize), profile: Profile) -> Option<(u32, u32)> {
     if ww < 200 || wh < 200 {
         return None;
     }
@@ -49,47 +46,133 @@ fn requested_size((ww, wh): (usize, usize), profile: Profile) -> Option<(u32, u3
     (w >= 200 && h >= 200).then_some((w, h))
 }
 
-fn actions(window: &Window, w: usize, h: usize) -> Vec<Operation> {
-    let mut list = Vec::new();
-    let pos = window
-        .get_unscaled_mouse_pos(MouseMode::Discard)
-        .and_then(|p| pointer(p, window.get_size(), (w, h)));
-    let inside = pos.is_some();
-    if let Some(pos) = pos {
-        list.push(Operation::MouseMove(pos));
-    }
-    for key in window
-        .get_keys_pressed(KeyRepeat::No)
-        .into_iter()
-        .filter_map(scan)
-    {
-        list.push(Operation::KeyPressed(Scancode::from_u16(key)));
-    }
-    for (local, remote) in [
-        (Button::Left, MouseButton::Left),
-        (Button::Right, MouseButton::Right),
-        (Button::Middle, MouseButton::Middle),
-    ] {
-        list.push(if inside && window.get_mouse_down(local) {
-            Operation::MouseButtonPressed(remote)
-        } else {
-            Operation::MouseButtonReleased(remote)
-        });
-    }
-    if inside && let Some((dx, dy)) = window.get_scroll_wheel() {
-        for (is_vertical, delta) in [(true, dy), (false, dx)] {
-            if delta != 0.0 {
-                list.push(Operation::WheelRotations(WheelRotations {
-                    is_vertical,
-                    rotation_units: (delta * 120.).round().clamp(-255., 255.) as i16,
-                }));
-            }
+/// Local input in the order it happened. Positions are window pixels.
+#[derive(Clone, Copy, Debug)]
+pub enum Event {
+    Key(u16, bool),
+    Move(f32, f32),
+    Button(MouseButton, bool),
+    /// Vertical or horizontal, 120 units to a wheel step.
+    Wheel(bool, i32),
+}
+
+// Keys come through a callback: a key pressed and released between two
+// redraws, and the order of a shortcut, would be lost by asking for a state.
+#[cfg(not(windows))]
+type Keys = std::rc::Rc<std::cell::RefCell<Vec<Event>>>;
+#[cfg(not(windows))]
+struct Listener(Keys);
+#[cfg(not(windows))]
+impl minifb::InputCallback for Listener {
+    fn add_char(&mut self, _: u32) {}
+    fn set_key_state(&mut self, key: minifb::Key, down: bool) {
+        if let Some(code) = crate::input::scan(key) {
+            self.0.borrow_mut().push(Event::Key(code, down));
         }
     }
-    for key in window.get_keys_released().into_iter().filter_map(scan) {
-        list.push(Operation::KeyReleased(Scancode::from_u16(key)));
+}
+
+struct Input {
+    #[cfg(not(windows))]
+    keys: Keys,
+    /// The pointer is over the picture, not over the black bars.
+    inside: bool,
+    /// Parts of a wheel step from touchpads, horizontal and vertical.
+    wheel: [i32; 2],
+}
+
+impl Input {
+    fn new(window: &mut Window) -> Self {
+        #[cfg(windows)]
+        crate::native::hook(window);
+        #[cfg(not(windows))]
+        let keys = {
+            let keys = Keys::default();
+            window.set_input_callback(Box::new(Listener(keys.clone())));
+            keys
+        };
+        Self {
+            #[cfg(not(windows))]
+            keys,
+            inside: false,
+            wheel: [0; 2],
+        }
     }
-    list
+
+    #[cfg(windows)]
+    fn events(&mut self, _: &Window) -> Vec<Event> {
+        crate::native::events()
+    }
+
+    #[cfg(not(windows))]
+    fn events(&mut self, window: &Window) -> Vec<Event> {
+        use minifb::{MouseButton as Button, MouseMode};
+        let mut list = Vec::new();
+        if let Some((x, y)) = window.get_unscaled_mouse_pos(MouseMode::Pass) {
+            list.push(Event::Move(x, y));
+        }
+        list.append(&mut self.keys.borrow_mut());
+        for (local, remote) in [
+            (Button::Left, MouseButton::Left),
+            (Button::Right, MouseButton::Right),
+            (Button::Middle, MouseButton::Middle),
+        ] {
+            list.push(Event::Button(remote, window.get_mouse_down(local)));
+        }
+        let (dx, dy) = window.get_scroll_wheel().unwrap_or_default();
+        // On X11 the library counts one wheel step twice, press and release.
+        let step = if cfg!(target_os = "macos") { 120. } else { 60. };
+        list.push(Event::Wheel(false, (dx * step).round() as i32));
+        list.push(Event::Wheel(true, (dy * step).round() as i32));
+        list
+    }
+
+    fn translate(
+        &mut self,
+        events: Vec<Event>,
+        window: (usize, usize),
+        desktop: (usize, usize),
+    ) -> Vec<Operation> {
+        let mut list = Vec::new();
+        for event in events {
+            match event {
+                Event::Key(code, true) => {
+                    list.push(Operation::KeyPressed(Scancode::from_u16(code)));
+                }
+                Event::Key(code, false) => {
+                    list.push(Operation::KeyReleased(Scancode::from_u16(code)));
+                }
+                Event::Move(x, y) => {
+                    let position = pointer((x, y), window, desktop);
+                    self.inside = position.is_some();
+                    list.extend(position.map(Operation::MouseMove));
+                }
+                Event::Button(button, true) if self.inside => {
+                    list.push(Operation::MouseButtonPressed(button));
+                }
+                Event::Button(_, true) => {}
+                Event::Button(button, false) => {
+                    list.push(Operation::MouseButtonReleased(button));
+                }
+                Event::Wheel(is_vertical, units) if self.inside => {
+                    let pending = &mut self.wheel[usize::from(is_vertical)];
+                    *pending += units;
+                    let steps = *pending / 120;
+                    *pending %= 120;
+                    // Whole steps only: some servers scroll a full step for
+                    // every event, however small.
+                    for _ in 0..steps.abs().min(10) {
+                        list.push(Operation::WheelRotations(WheelRotations {
+                            is_vertical,
+                            rotation_units: 120 * steps.signum() as i16,
+                        }));
+                    }
+                }
+                Event::Wheel(..) => {}
+            }
+        }
+        list
+    }
 }
 
 // Coalesce damage until the next display tick. Keep only a bounding box so
@@ -177,7 +260,7 @@ fn interrupted(error: &anyhow::Error) -> bool {
 
 pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Result<()> {
     let profile = options.profile;
-    let retry = if reconnect && options.pin.is_some() {
+    let retry = if reconnect {
         let secret = Zeroizing::new(std::mem::take(&mut options.password));
         let template = options.clone();
         options.password = secret.to_string();
@@ -197,10 +280,19 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
         },
     )?;
     window.set_target_fps(0);
+    let mut input = Input::new(&mut window);
     let mut attempts = 0u32;
     loop {
-        let failure = match show(&mut window, &mut session, profile, fixed_size, attempts > 0).await
-        {
+        let resumed = attempts > 0;
+        let shown = show(
+            &mut window,
+            &mut input,
+            &mut session,
+            profile,
+            fixed_size,
+            resumed,
+        );
+        let failure = match shown.await {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
@@ -248,6 +340,7 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
 
 async fn show(
     window: &mut Window,
+    input: &mut Input,
     session: &mut Session,
     profile: Profile,
     fixed_size: bool,
@@ -306,8 +399,14 @@ async fn show(
                         }
                     } else { pending=None; }
                 }
+                let events=input.events(window);
                 if window.is_active() {
-                    session.send(Some(actions(window,w,h))).await?;
+                    #[cfg(windows)]
+                    if !focused {
+                        let (scroll,num,caps)=crate::native::locks();
+                        session.locks(scroll,num,caps).await?;
+                    }
+                    session.send(Some(input.translate(events,window.get_size(),(w,h)))).await?;
                     focused=true;
                 } else if focused {
                     session.send(None).await?;
@@ -400,4 +499,46 @@ fn letterbox_mapping() {
         Some((800, 600))
     );
     assert_eq!(requested_size((200, 2000), Profile::Slow), None);
+}
+
+#[test]
+fn input_keeps_order_and_whole_wheel_steps() {
+    let mut input = Input {
+        #[cfg(not(windows))]
+        keys: Keys::default(),
+        inside: false,
+        wheel: [0; 2],
+    };
+    let mut run = |events: &[Event]| input.translate(events.to_vec(), (200, 100), (100, 100));
+    // A press on the black bar is not a press on the desktop.
+    let press = Event::Button(MouseButton::Left, true);
+    let release = Event::Button(MouseButton::Left, false);
+    assert!(run(&[Event::Move(10., 10.), press, Event::Wheel(true, 120)]).is_empty());
+    // Tap and shortcut inside one redraw: nothing lost, order kept.
+    let list = run(&[
+        Event::Move(100., 50.),
+        Event::Key(0x1d, true),
+        Event::Key(0x2e, true),
+        press,
+        release,
+        Event::Key(0x2e, false),
+        Event::Key(0x1d, false),
+    ]);
+    assert!(matches!(
+        list.as_slice(),
+        [
+            Operation::MouseMove(MousePosition { x: 50, y: 50 }),
+            Operation::KeyPressed(_),
+            Operation::KeyPressed(_),
+            Operation::MouseButtonPressed(_),
+            Operation::MouseButtonReleased(_),
+            Operation::KeyReleased(_),
+            Operation::KeyReleased(_),
+        ]
+    ));
+    // Touchpad crumbs add up to one step, a fast wheel gives several.
+    let steps = |list: Vec<Operation>| list.len();
+    assert_eq!(steps(run(&[Event::Wheel(true, -50); 2])), 0);
+    assert_eq!(steps(run(&[Event::Wheel(true, -50)])), 1);
+    assert_eq!(steps(run(&[Event::Wheel(true, 390)])), 3);
 }
