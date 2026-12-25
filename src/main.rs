@@ -2,9 +2,14 @@ mod auth;
 mod capture;
 mod client;
 mod clipboard;
+mod damage;
 mod delta;
 mod desktop;
 mod diagnostics;
+// The viewer on Windows needs only the names. The rest is for other systems.
+#[allow(dead_code)]
+mod files;
+mod flow;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod fullscreen;
@@ -21,8 +26,15 @@ mod late;
 mod layout;
 #[cfg(any(windows, test))]
 mod native;
+mod scene;
+mod sound;
+#[cfg(windows)]
+mod surface;
 #[cfg(test)]
 mod tests;
+mod transfer;
+#[cfg(test)]
+mod transfer_tests;
 mod trust;
 mod udp;
 mod viewer;
@@ -73,6 +85,9 @@ enum Command {
         /// Keep the clipboards of the two computers apart
         #[arg(long)]
         no_clipboard: bool,
+        /// Leave the sound of the other computer off
+        #[arg(long)]
+        no_sound: bool,
         #[arg(long, hide = true)]
         password_stdin: bool,
         /// Default 3389, or 3390 together with --pin (a shared BreezeRDP desktop)
@@ -172,6 +187,7 @@ fn main() -> Result<()> {
             fixed_size,
             reconnect,
             no_clipboard,
+            no_sound,
             password_stdin,
             port,
             user,
@@ -216,6 +232,7 @@ fn main() -> Result<()> {
                 password,
                 udp: true,
                 clipboard: !no_clipboard,
+                sound: !no_sound,
             };
             rt.block_on(Box::pin(viewer::open(options, fixed_size, reconnect)))
         }

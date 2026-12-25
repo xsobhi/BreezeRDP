@@ -2,6 +2,7 @@ use crate::{
     Profile, auth,
     clipboard::Clipboard,
     late::Late,
+    sound,
     trust::{self, Seen, Store},
     udp,
 };
@@ -52,6 +53,7 @@ pub struct Options {
     /// Offer the computer to send the desktop over UDP.
     pub udp: bool,
     pub clipboard: bool,
+    pub sound: bool,
 }
 
 fn first_size(profile: Profile) -> conn::DesktopSize {
@@ -205,7 +207,7 @@ fn config(opts: Options) -> Result<conn::Config> {
         enable_audio_playback: false,
         enable_audio_capture: false,
         redirect_multiple_audio_devices: false,
-        audio_playback_mode: None,
+        audio_playback_mode: (opts.sound && sound::HERE).then_some(conn::AudioPlaybackMode::Client),
         performance_flags,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
@@ -325,10 +327,14 @@ async fn negotiate(
         .and_then(|opened| opened.map_err(anyhow::Error::from))
         .context(SocketOpen)?;
     tcp.set_nodelay(true)?;
+    let sound = options.sound;
     let mut machine = ClientConnector::new(config(options)?, tcp.local_addr()?)
         .with_static_channel(channels.await?);
     if let Some(clipboard) = clipboard {
         machine.attach_static_channel(clipboard);
+    }
+    if sound {
+        sound::attach(&mut machine);
     }
     let mut socket = TokioFramed::new(tcp);
     let start = rdp::connect_begin(&mut socket, &mut machine)
@@ -372,6 +378,7 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
             password: String::new(),
             udp: false,
             clipboard: false,
+            sound: false,
         };
         let none = async { Ok(ironrdp_dvc::DrdynvcClient::new()) };
         let (tcp, _, _, nla) = negotiate(options, none, None).await?;
@@ -555,7 +562,15 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
     };
     // Starting the decoder takes a moment, about as long as reaching the server.
     let decoder = tokio::task::spawn_blocking(tested_h264);
-    let channels = async { Ok(channels(decoder.await?)) };
+    let sound = options.sound;
+    let channels = async {
+        let channels = channels(decoder.await?);
+        Ok(if sound {
+            sound::dynamic(channels)
+        } else {
+            channels
+        })
+    };
     let (tcp, mut machine, start, nla) = negotiate(options, channels, remote).await?;
     ensure!(
         nla || !known.is_some_and(|k| k.nla),
@@ -889,14 +904,31 @@ impl Session {
         self.stage.reliable_udp_dvc_tunnel_in_use()
     }
 
+    /// Whether the viewer's window has the focus.
+    pub fn focus(&mut self, focused: bool) {
+        if let Some(clipboard) = &mut self.clipboard {
+            clipboard.focus(focused);
+        }
+    }
+
+    pub fn stop_files(&mut self) {
+        if let Some(clipboard) = &mut self.clipboard {
+            clipboard.stop_files(&mut self.stage);
+        }
+    }
+
     /// Pass on what the clipboards want from each other. Returns something to
     /// tell the person, if any.
-    pub async fn clipboard(&mut self) -> Result<Option<&'static str>> {
+    pub async fn clipboard(&mut self) -> Result<Option<String>> {
         let Some(clipboard) = &mut self.clipboard else {
             return Ok(None);
         };
         let notice = clipboard.collect(&mut self.stage)?;
-        if let Some(part) = clipboard.queue().part() {
+        // As long as the line takes it at once, 170 Mbit/s at most.
+        for _ in 0..16 {
+            let Some(part) = clipboard.queue().part() else {
+                break;
+            };
             let (length, start) = (part.len(), std::time::Instant::now());
             self.socket.write_all(part).await?;
             clipboard.queue().wrote(length, start.elapsed());
@@ -979,6 +1011,7 @@ mod tests {
             password: "secret".into(),
             udp: true,
             clipboard: false,
+            sound: false,
         };
         let list = Store::load(store.path().into());
         let (result, (_, sent)) = tokio::join!(

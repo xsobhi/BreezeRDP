@@ -46,6 +46,8 @@ struct Target {
     reconnect: bool,
     /// The clipboard is not shared.
     apart: bool,
+    /// Its sound stays off.
+    mute: bool,
 }
 
 fn port(s: &str) -> Result<u16> {
@@ -147,6 +149,9 @@ impl Target {
         if self.apart {
             args.push("--no-clipboard".into());
         }
+        if self.mute {
+            args.push("--no-sound".into());
+        }
         Ok(args)
     }
 }
@@ -160,13 +165,15 @@ struct Computer {
     user: String,
     profile: Profile,
     apart: bool,
+    mute: bool,
 }
 
 const APART: &str = "no clipboard";
+const MUTE: &str = "no sound";
 
 impl Computer {
     fn parse(line: &str) -> Option<Self> {
-        // The last field is missing in lines from before version 0.4.1.
+        // The fields after these are missing in lines from older versions.
         let fields = line.split('\t').collect::<Vec<_>>();
         let [name, host, port, user, profile, ref rest @ ..] = fields[..] else {
             return None;
@@ -178,19 +185,21 @@ impl Computer {
             user: user.into(),
             profile: Profile::ALL.into_iter().find(|p| p.label() == profile)?,
             apart: rest.contains(&APART),
+            mute: rest.contains(&MUTE),
         })
     }
 
     fn line(&self) -> String {
         let field = |s: &str| s.replace(char::is_control, " ").trim().to_string();
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             field(&self.name),
             field(&self.host),
             self.port,
             field(&self.user),
             self.profile.label(),
-            if self.apart { APART } else { "clipboard" }
+            if self.apart { APART } else { "clipboard" },
+            if self.mute { MUTE } else { "sound" }
         )
     }
 }
@@ -448,6 +457,7 @@ impl Desktop {
             user: self.target.user.trim().into(),
             profile: self.profile,
             apart: self.target.apart,
+            mute: self.target.mute,
         };
         self.name = saved.name.clone();
         self.store_computers(
@@ -476,6 +486,7 @@ impl Desktop {
         self.target.port = computer.port.to_string();
         self.target.user = computer.user;
         self.target.apart = computer.apart;
+        self.target.mute = computer.mute;
         self.profile = computer.profile;
         self.name = computer.name;
         self.secret.zeroize();
@@ -936,11 +947,14 @@ impl Desktop {
         } else {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.target.fixed, "Keep the remote resolution fixed");
-                // A desktop shared with BreezeRDP has no clipboard to offer.
+                // A desktop shared with BreezeRDP has no clipboard and no sound to offer.
                 if !self.target.shared {
                     let mut share = !self.target.apart;
                     ui.checkbox(&mut share, "Share clipboard");
                     self.target.apart = !share;
+                    let mut play = !self.target.mute;
+                    ui.checkbox(&mut play, "Play sound");
+                    self.target.mute = !play;
                 }
             });
             ui.checkbox(
@@ -1285,6 +1299,9 @@ mod tests {
         target.apart = true;
         let args = target.arguments(Profile::Slow).unwrap();
         assert_eq!(args.last().unwrap(), "--no-clipboard");
+        target.mute = true;
+        let args = target.arguments(Profile::Slow).unwrap();
+        assert_eq!(args.last().unwrap(), "--no-sound");
         target.host.push_str(" --control");
         assert!(target.import().is_err());
         assert!(target.arguments(Profile::Native).is_err());
@@ -1323,6 +1340,7 @@ mod tests {
             user: r"WORK\alex".into(),
             profile: Profile::Slow,
             apart: true,
+            mute: true,
         };
         let line = saved.line();
         assert_eq!(line.lines().count(), 1);
@@ -1330,11 +1348,11 @@ mod tests {
         assert_eq!(back.name, "Desk at work");
         assert_eq!((back.port, back.profile), (3389, Profile::Slow));
         assert_eq!((back.host, back.user), (saved.host, saved.user));
-        assert!(back.apart);
+        assert!(back.apart && back.mute);
         // As version 0.4.0 wrote it: the clipboard is shared.
         let old = Computer::parse("desk\thost\t3389\tuser\tSlow").unwrap();
-        assert!(!old.apart);
-        assert!(!Computer::parse(old.line().trim_end()).unwrap().apart);
+        assert!(!old.apart && !old.mute);
+        assert_eq!(Computer::parse(old.line().trim_end()).unwrap(), old);
         assert!(Computer::parse("desk\thost\tport\tuser\tSlow").is_none());
     }
 

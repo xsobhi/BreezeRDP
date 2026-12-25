@@ -112,11 +112,19 @@ breezerdp connect workstation.example.net --user alice --domain EXAMPLE
 
 **Pins.** `--pin` followed by the 64 hex digits of the server's SHA-256 fingerprint accepts exactly that certificate and asks nothing. With `--pin`, the default port is 3390 and the default user is `breeze`, as in an invitation.
 
-**Clipboard.** On Windows and Linux, text and pictures can be copied in both directions. As in Microsoft's client, copying only announces what there is, and the content is sent when the other computer pastes. If both hold something when you connect, the copy on your own computer wins. One item can have up to 16 MB towards the server. Untick **Share clipboard**, or use `--no-clipboard`, to keep the two apart. Files are not shared, nor are pictures that a Linux program offers only as PNG when the server is xrdp 0.9. That xrdp also cannot take emoji: they arrive there as `�`, and the viewer says so.
+**Drawing.** The connection runs beside the window. The Windows viewer draws only the parts of the desktop that changed, sends a key or click as soon as Windows reports it, and keeps showing the desktop while you drag an edge of its window. The remote desktop takes the new size when you let go.
+
+**Clipboard.** On Windows and Linux, text and pictures can be copied in both directions. As in Microsoft's client, copying only announces what there is, and the content is sent when the other computer pastes. If both hold something when you connect, the copy on your own computer wins. One item can have up to 16 MB towards the server. Untick **Share clipboard**, or use `--no-clipboard`, to keep the two apart. Pictures that a Linux program offers only as PNG are not shared when the server is xrdp 0.9. That xrdp also cannot take emoji: they arrive there as `�`, and the viewer says so.
+
+**Files (Windows viewer).** Copy files or folders in Explorer and paste them on the other computer, or the other way round, if that computer shares files through its clipboard. A desktop shared by BreezeRDP does not yet. Files are read while they are pasted and in parts, so large ones need neither memory nor a temporary copy, and the desktop stays usable. For files that arrive, the program you paste into shows the progress; Explorer can cancel there and asks before it replaces anything. For files that leave, the title bar shows the progress. **Stop copying files** in the menu behind the window's icon stops both directions until something new is copied. Names from the other computer cannot contain folders to escape to, characters or device names that Windows reserves, or marks that disguise the ending.
+
+What you copy, text and pictures included, is announced only while the viewer has the focus. What you copied in other programs follows when you return, and only the last of it. The other computer cannot read it before that.
 
 **Full screen (Windows).** Double-click the title bar, use the maximize button, or press F11 or Ctrl+Alt+Break. The desktop then covers the monitor the window is on. With the `native` profile it has that monitor's exact size, the others scale it up. A bar at the top edge shows the computer's name with buttons to pin, minimize, restore and close. It slides away after a few seconds and comes back when the pointer rests at the top edge. Drag it sideways if it is in the way. In full screen the Windows key, Alt+Tab, Alt+Esc and Ctrl+Esc go to the remote computer, and so does F11. Ctrl+Alt+Break always leaves. Ctrl+Alt+End sends Ctrl+Alt+Del.
 
-**Saved computers** keep a name, address, port, user, profile and the clipboard choice, never the password. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
+**Sound.** The Windows viewer plays what the other computer plays: Opus, AAC, ADPCM and PCM, whichever the server lists first. About 200 ms are kept ready so that a busy line does not chop the sound, and whatever piles up beyond that during an interruption is left out, so the delay does not grow. Untick **Play sound**, or use `--no-sound`, to leave it off and save the bandwidth. The viewers for Linux and macOS have no sound, and a shared BreezeRDP desktop sends none. The microphone is not passed on.
+
+**Saved computers** keep a name, address, port, user, profile and the choices for clipboard and sound, never the password. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
 
 Automatic redirects to another server are disabled.
 
@@ -165,7 +173,7 @@ Windows capture requires a connected desktop. If `check` reports a solid-color f
 
 One primary display and one viewer are supported. Restart the host after changing display topology. Common physical keys use the host keyboard layout. International input, shortcuts reserved by the OS, multi-monitor coordinates and high-DPI scaling need more testing.
 
-Audio, file clipboard, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard, UDP or H.264. The picture cache is not kept between sessions. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
+Files on the clipboard work in the Windows viewer only. Microphone, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard, sound, UDP or H.264. The picture cache is not kept between sessions. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
 
 ## Project components
 

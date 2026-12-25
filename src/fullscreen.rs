@@ -37,7 +37,7 @@ const SLIDE: f32 = 0.15;
 /// The connection bar. Positions are window pixels.
 pub struct Bar {
     name: String,
-    notice: Option<(&'static str, Instant)>,
+    notice: Option<(String, Instant)>,
     scale: f32,
     /// Middle of the bar as a part of the window's width.
     middle: f32,
@@ -121,7 +121,7 @@ impl Bar {
         self.theirs.clear();
     }
 
-    pub fn tell(&mut self, notice: &'static str, now: Instant) {
+    pub fn tell(&mut self, notice: String, now: Instant) {
         self.notice = Some((notice, now + NOTICE));
         self.stay = Some(now + NOTICE);
     }
@@ -227,7 +227,7 @@ impl Bar {
             self.edge = None;
             self.hover = None;
         }
-        if self.notice.is_some_and(|(_, until)| now >= until) {
+        if self.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.notice = None;
         }
         if self.edge.is_some_and(|since| now - since >= REST) {
@@ -270,6 +270,7 @@ impl Bar {
             size: (area.width, area.height),
             text: self
                 .notice
+                .as_ref()
                 .map_or(&*self.name, |(notice, _)| notice)
                 .to_string(),
             hover: self.hover,
@@ -498,8 +499,9 @@ pub use window::{Screen, place, prepare};
 
 #[cfg(windows)]
 mod window {
-    use super::{Bar, Command, Grab, Shortcuts};
+    use super::{Area, Bar, Command, Grab, Shortcuts};
     use crate::{
+        damage::Part,
         native::{self, WINDOW},
         viewer::Event,
     };
@@ -640,7 +642,7 @@ mod window {
             }
         }
 
-        pub fn tell(&mut self, notice: &'static str) {
+        pub fn tell(&mut self, notice: String) {
             self.bar.tell(notice, Instant::now());
         }
 
@@ -708,11 +710,17 @@ mod window {
             self.before.is_some() && self.bar.lift(pixels, window)
         }
 
-        pub fn paint(&mut self, pixels: &mut [u32], window: (usize, usize)) {
+        /// Returns where the bar is now, if it is in sight.
+        pub fn paint(&mut self, pixels: &mut [u32], window: (usize, usize)) -> Option<Part> {
             // A minimized window has no room for it.
-            if self.before.is_some() && window.0 >= 200 {
-                self.bar.paint(pixels, window);
+            if self.before.is_none() || window.0 < 200 {
+                return None;
             }
+            self.bar.paint(pixels, window);
+            let Area {
+                left, width, rows, ..
+            } = self.bar.area(window.0);
+            (rows > 0).then_some([left, 0, left + width, rows.min(window.1)])
         }
 
         pub fn enter(&mut self, window: &Window) {
@@ -1009,7 +1017,7 @@ mod tests {
         // Something to say brings it back too.
         hand.does(Event::Move(960., 300.));
         hand.wait(1000);
-        hand.bar.tell("Too large", hand.now);
+        hand.bar.tell("Too large".into(), hand.now);
         hand.wait(300);
         assert_eq!(hand.rows(), 30);
         hand.wait(9000);
