@@ -14,6 +14,8 @@ mod client;
 mod clipboard;
 mod files;
 mod late;
+#[cfg(any(target_os = "android", test))]
+mod mediacodec;
 mod phone;
 mod profile;
 mod session;

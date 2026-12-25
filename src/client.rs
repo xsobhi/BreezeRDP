@@ -91,8 +91,9 @@ fn experience(profile: Profile) -> (ConnectionType, PerformanceFlags) {
     }
 }
 
-/// H.264 is offered only with the decoder that Windows brings along. Without
-/// one the server uses its other codecs, which IronRDP decodes itself.
+/// H.264 is offered only with the decoder that Windows or the phone brings
+/// along. Without one the server uses its other codecs, which IronRDP decodes
+/// itself.
 pub fn h264() -> Option<Box<dyn H264Decoder>> {
     #[cfg(windows)]
     {
@@ -102,6 +103,10 @@ pub fn h264() -> Option<Box<dyn H264Decoder>> {
             Ok(decoder) => return Some(Box::new(decoder)),
             Err(e) => eprintln!("No H.264: {e}"),
         }
+    }
+    #[cfg(all(target_os = "android", not(test)))]
+    if let Some(decoder) = crate::mediacodec::Decoder::new() {
+        return Some(Box::new(decoder));
     }
     None
 }

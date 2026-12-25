@@ -19,6 +19,8 @@ mod adpcm;
 mod input;
 mod late;
 mod layout;
+#[cfg(test)]
+mod mediacodec;
 #[cfg(any(windows, test))]
 mod native;
 #[allow(dead_code)]
