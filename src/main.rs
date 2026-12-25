@@ -1,9 +1,13 @@
 mod auth;
 mod capture;
 mod client;
+#[cfg(target_os = "linux")]
+mod clip;
 mod delta;
 mod desktop;
 mod diagnostics;
+#[cfg(target_os = "linux")]
+mod displays;
 mod gfx;
 mod host;
 mod input;
@@ -11,6 +15,10 @@ mod layout;
 #[cfg(any(windows, test))]
 mod native;
 mod pacing;
+#[cfg(target_os = "linux")]
+mod page;
+#[cfg(target_os = "linux")]
+mod seat;
 #[cfg(target_os = "linux")]
 mod session;
 #[cfg(test)]

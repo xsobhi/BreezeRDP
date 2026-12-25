@@ -138,8 +138,8 @@ impl Pacer {
         };
         let delay = self.delay().as_secs_f64();
         // The margin keeps the line busy and finds out when it got faster.
-        // Work for idle moments leaves it out.
-        let margin = if urgent { (delay / 4.).max(0.02) } else { 0. };
+        // Work for idle moments takes no more than that needs.
+        let margin = if urgent { (delay / 4.).max(0.02) } else { 0.02 };
         let gain = if self.growing && urgent { 2. } else { 1. };
         speed * (delay * gain + margin) + if urgent { 2000. } else { 1000. }
     }
@@ -189,6 +189,7 @@ mod tests {
         speed: f64,
         delay: f64,
         seconds: f64,
+        urgent: bool,
     ) -> (f64, f64) {
         let mut line: VecDeque<(u32, f64)> = VecDeque::new();
         let (mut free, mut frame, mut total, mut longest) = (0f64, 0u32, 0f64, 0f64);
@@ -199,7 +200,7 @@ mod tests {
                 pacer.confirmed(line.pop_front().unwrap().0, now);
             }
             loop {
-                let bytes = pacer.room(true, now);
+                let bytes = pacer.room(urgent, now);
                 if bytes == 0 {
                     break;
                 }
@@ -219,11 +220,13 @@ mod tests {
     #[test]
     fn fills_the_line_without_a_queue() {
         for (speed, delay) in [(64_000., 0.1), (250_000., 0.15), (2_500_000., 0.03)] {
-            let now = Instant::now();
-            let mut pacer = Pacer::new(now);
-            let (bytes, wait) = drive(&mut pacer, now, speed, delay, 8.);
-            assert!(bytes > speed * 8. * 0.8, "{speed}: only {bytes} bytes");
-            assert!(wait < 0.12, "{speed}: a key press waits {wait} s");
+            for urgent in [true, false] {
+                let now = Instant::now();
+                let mut pacer = Pacer::new(now);
+                let (bytes, wait) = drive(&mut pacer, now, speed, delay, 8., urgent);
+                assert!(bytes > speed * 8. * 0.8, "{speed}: only {bytes} bytes");
+                assert!(wait < 0.12, "{speed}: a key press waits {wait} s");
+            }
         }
     }
 
@@ -231,18 +234,18 @@ mod tests {
     fn follows_a_line_that_gets_slower_and_faster() {
         let now = Instant::now();
         let mut pacer = Pacer::new(now);
-        drive(&mut pacer, now, 1_000_000., 0.05, 4.);
+        drive(&mut pacer, now, 1_000_000., 0.05, 4., true);
         pacer.confirmed(u32::MAX / 4, now + Duration::from_secs(5));
         let mut pacer2 = pacer;
         assert_eq!(pacer2.inflight, 0);
         let later = now + Duration::from_secs(6);
         // Frame numbers start again in the helper, so take only the speed over.
-        let (_, wait) = drive(&mut pacer2, later, 100_000., 0.05, 10.);
+        let (_, wait) = drive(&mut pacer2, later, 100_000., 0.05, 10., true);
         assert!(wait < 0.2, "{wait}");
         pacer2.flights.clear();
         pacer2.inflight = 0;
         let again = later + Duration::from_secs(20);
-        let (bytes, _) = drive(&mut pacer2, again, 1_000_000., 0.05, 6.);
+        let (bytes, _) = drive(&mut pacer2, again, 1_000_000., 0.05, 6., true);
         assert!(bytes > 6_000_000. * 0.6, "{bytes}");
     }
 
@@ -250,7 +253,7 @@ mod tests {
     fn typing_does_not_make_the_line_look_slow() {
         let now = Instant::now();
         let mut pacer = Pacer::new(now);
-        drive(&mut pacer, now, 500_000., 0.1, 4.);
+        drive(&mut pacer, now, 500_000., 0.1, 4., true);
         pacer.confirmed(u32::MAX / 4, now + Duration::from_secs(5));
         let before = pacer.speed().unwrap();
         for i in 1..50u32 {

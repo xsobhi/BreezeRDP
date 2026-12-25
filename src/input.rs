@@ -184,9 +184,26 @@ pub struct Controller {
     /// Pause arrives as two keys, the second of which looks like Num Lock.
     pause: bool,
     wheel: [i32; 2],
+    /// The display and, if it is not ours, how it takes keys.
+    #[cfg(target_os = "linux")]
+    at: Option<(String, Option<crate::x11::Keys>)>,
 }
 
 impl Controller {
+    /// For one X display of a seat.
+    #[cfg(target_os = "linux")]
+    pub fn at(name: &str, remote: Layout, foreign: bool) -> Result<Self> {
+        let device = Enigo::new(&Settings {
+            linux_delay: 0,
+            x11_display: Some(name.into()),
+            ..Settings::default()
+        })?;
+        let keys = foreign.then(|| crate::x11::keys(name)).transpose()?;
+        let mut new = Self::new(false, remote)?;
+        new.device = Some(device);
+        new.at = Some((name.into(), keys));
+        Ok(new)
+    }
     pub fn new(allowed: bool, remote: Layout) -> Result<Self> {
         let mut device = None;
         let mut local = (0, 0);
@@ -212,6 +229,8 @@ impl Controller {
             keys: Vec::new(),
             pause: false,
             wheel: [0; 2],
+            #[cfg(target_os = "linux")]
+            at: None,
         })
     }
     fn key(&mut self, scan: u16, direction: Direction) {
@@ -220,6 +239,22 @@ impl Controller {
         }
         self.pause = scan == PAUSE;
         if let (Some(d), Some(k)) = (&mut self.device, native(scan)) {
+            #[cfg(target_os = "linux")]
+            let k = if let Some((_, Some(keys))) = &self.at {
+                let k = keys.moved.iter().find(|m| m.0 == k).map_or(k, |m| m.1);
+                // The client repeats a held key. The display does so itself,
+                // or leaves it to us.
+                if direction == Press && self.keys.contains(&k) {
+                    if !keys.repeats {
+                        let _ = d.raw(k, Release);
+                        let _ = d.raw(k, Press);
+                    }
+                    return;
+                }
+                k
+            } else {
+                k
+            };
             self.keys.retain(|key| *key != k);
             if direction == Press {
                 self.keys.push(k);
@@ -244,10 +279,10 @@ impl Controller {
     #[cfg(target_os = "linux")]
     fn lock(&mut self, flags: ironrdp_pdu::input::fast_path::SynchronizeFlags) {
         use ironrdp_pdu::input::fast_path::SynchronizeFlags as Flags;
-        if !self.remote.own() {
+        let Some((name, _)) = &self.at else {
             return;
-        }
-        let Ok((caps, num)) = crate::x11::locks() else {
+        };
+        let Ok((caps, num)) = crate::x11::locks(name) else {
             return;
         };
         for (on, flag, scan) in [(caps, Flags::CAPS_LOCK, 58), (num, Flags::NUM_LOCK, 69)] {
@@ -260,8 +295,8 @@ impl Controller {
     fn position(&mut self, x: u16, y: u16) {
         if let Some(d) = &mut self.device {
             let remote = self.remote.current();
-            // The screen of a session always has the size the client sees.
-            let local = if self.remote.own() {
+            // The screen of a seat always has the size the client sees.
+            let local = if self.remote.seat() {
                 (remote.width.into(), remote.height.into())
             } else {
                 self.local
@@ -358,6 +393,11 @@ impl RdpServerInputHandler for Controller {
             MouseEvent::VerticalScroll { value } => self.scroll(-i32::from(value), Axis::Vertical),
             MouseEvent::HorizontalScroll { value } => {
                 self.scroll(i32::from(value), Axis::Horizontal)
+            }
+            // FreeRDP's own input channel, in 1/65536 of the usual units.
+            MouseEvent::Scroll { x, y } => {
+                self.scroll(x / 65536, Axis::Horizontal);
+                self.scroll(-(y / 65536), Axis::Vertical);
             }
             _ => {}
         }

@@ -1,6 +1,6 @@
 //! What changed on an X11 screen, its pixels, its pointer shape and its size.
 //! XDamage reports nothing while the desktop is idle, so nothing runs then.
-use crate::{delta::Rect, gfx::Wake};
+use crate::{delta::Rect, displays::Picture, gfx::Wake};
 use anyhow::{Context, Result, ensure};
 use ironrdp_server::{DesktopSize, DisplayUpdate, RGBAPointer};
 use std::sync::{
@@ -153,8 +153,10 @@ fn detach(conn: &RustConnection, memory: &Shared) {
 }
 
 impl Screen {
-    pub fn open(wake: Arc<Wake>) -> Result<Self> {
-        let (conn, number) = RustConnection::connect(None).context("Cannot open the X display")?;
+    /// `display` like ":1", or the one of this process.
+    pub fn open(display: Option<&str>, wake: Arc<Wake>) -> Result<Self> {
+        let (conn, number) =
+            RustConnection::connect(display).context("Cannot open the X display")?;
         let screen = &conn.setup().roots[number];
         let (root, depth) = (screen.root, screen.root_depth);
         let size = (screen.width_in_pixels, screen.height_in_pixels);
@@ -336,8 +338,8 @@ impl Drop for Screen {
 }
 
 /// Give the virtual X screen another size and return the size it has now.
-pub fn resize(size: DesktopSize, scale: u32) -> Result<DesktopSize> {
-    let (conn, number) = RustConnection::connect(None)?;
+pub fn resize(display: &str, size: DesktopSize, scale: u32) -> Result<DesktopSize> {
+    let (conn, number) = RustConnection::connect(Some(display))?;
     let root = conn.setup().roots[number].root;
     let range = conn.randr_get_screen_size_range(root)?.reply()?;
     let (w, h) = (
@@ -423,10 +425,156 @@ pub fn resize(size: DesktopSize, scale: u32) -> Result<DesktopSize> {
 }
 
 /// Whether Caps Lock and Num Lock are on.
-pub fn locks() -> Result<(bool, bool)> {
-    let (conn, number) = RustConnection::connect(None)?;
+pub fn locks(display: &str) -> Result<(bool, bool)> {
+    let (conn, number) = RustConnection::connect(Some(display))?;
     let root = conn.setup().roots[number].root;
     let mask = conn.query_pointer(root)?.reply()?.mask;
     let on = |modifier| mask.contains(modifier);
     Ok((on(xproto::KeyButMask::LOCK), on(xproto::KeyButMask::MOD2)))
+}
+
+/// Keys that have another number in the maps of older X servers.
+const MOVED: [(u8, &[&[u8; 4]]); 19] = [
+    (104, &[b"KPEN"]),
+    (105, &[b"RCTL"]),
+    (106, &[b"KPDV"]),
+    (107, &[b"PRSC"]),
+    (108, &[b"RALT", b"ALGR"]),
+    (110, &[b"HOME"]),
+    (111, &[b"UP\0\0"]),
+    (112, &[b"PGUP"]),
+    (113, &[b"LEFT"]),
+    (114, &[b"RGHT"]),
+    (115, &[b"END\0"]),
+    (116, &[b"DOWN"]),
+    (117, &[b"PGDN"]),
+    (118, &[b"INS\0"]),
+    (119, &[b"DELE"]),
+    (127, &[b"PAUS"]),
+    (133, &[b"LWIN"]),
+    (134, &[b"RWIN"]),
+    (135, &[b"COMP", b"MENU"]),
+];
+
+/// How a display that is not ours takes keys.
+pub struct Keys {
+    /// Our key number and that of the display, where they differ.
+    pub moved: Vec<(u16, u16)>,
+    /// It repeats held keys itself.
+    pub repeats: bool,
+}
+
+pub fn keys(display: &str) -> Result<Keys> {
+    use x11rb::protocol::xkb::{self, ConnectionExt as _};
+    let (conn, _) = RustConnection::connect(Some(display))?;
+    let repeats =
+        conn.get_keyboard_control()?.reply()?.global_auto_repeat == xproto::AutoRepeatMode::ON;
+    conn.xkb_use_extension(1, 0)?.reply()?;
+    let names = conn
+        .xkb_get_names(xkb::ID::USE_CORE_KBD.into(), xkb::NameDetail::KEY_NAMES)?
+        .reply()?;
+    let first = u16::from(names.first_key);
+    let known = names.value_list.key_names.unwrap_or_default();
+    let place = |wanted: &[&[u8; 4]]| {
+        let at = known.iter().position(|k| wanted.contains(&&k.name))?;
+        Some(first + at as u16)
+    };
+    let moved = MOVED
+        .iter()
+        .filter_map(|(ours, names)| Some((u16::from(*ours), place(names)?)))
+        .filter(|(ours, theirs)| ours != theirs)
+        .collect();
+    Ok(Keys { moved, repeats })
+}
+
+/// Whether a window manager runs, and the title of the active window.
+pub fn describe(conn: &RustConnection, number: usize) -> Result<(bool, String)> {
+    let root = conn.setup().roots[number].root;
+    let atom =
+        |name: &str| -> Result<u32> { Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom) };
+    let window = |of: u32, name: &str| -> Result<Option<u32>> {
+        let answer = conn
+            .get_property(false, of, atom(name)?, xproto::AtomEnum::WINDOW, 0, 1)?
+            .reply()?;
+        Ok(answer
+            .value32()
+            .and_then(|mut v| v.next())
+            .filter(|w| *w != 0))
+    };
+    // The property stays behind when a window manager crashes.
+    let check = "_NET_SUPPORTING_WM_CHECK";
+    let managed = match window(root, check)? {
+        Some(proof) => window(proof, check).is_ok_and(|w| w == Some(proof)),
+        None => false,
+    };
+    let title = |active: u32| -> Result<String> {
+        for (name, kind) in [
+            (atom("_NET_WM_NAME")?, atom("UTF8_STRING")?),
+            (
+                xproto::AtomEnum::WM_NAME.into(),
+                xproto::AtomEnum::ANY.into(),
+            ),
+        ] {
+            let text = conn
+                .get_property(false, active, name, kind, 0, 100)?
+                .reply()?
+                .value;
+            if !text.is_empty() {
+                return Ok(String::from_utf8_lossy(&text).into_owned());
+            }
+        }
+        Ok(String::new())
+    };
+    let active = window(root, "_NET_ACTIVE_WINDOW")?;
+    Ok((
+        managed,
+        active.and_then(|w| title(w).ok()).unwrap_or_default(),
+    ))
+}
+
+/// The size of a screen and a small picture of it.
+pub fn thumbnail(conn: &RustConnection, number: usize) -> Result<((usize, usize), Picture)> {
+    let root = conn.setup().roots[number].root;
+    let g = conn.get_geometry(root)?.reply()?;
+    let (w, h) = (usize::from(g.width), usize::from(g.height));
+    let step = w.div_ceil(480).max(h.div_ceil(300));
+    let mut picture = Picture {
+        width: w / step,
+        height: h / step,
+        pixels: Vec::new(),
+    };
+    if g.depth < 24 {
+        return Ok(((w, h), Picture::default()));
+    }
+    conn.shm_query_version()?.reply()?;
+    let memory = attach(conn, w * h)?;
+    let (all, format) = (!0, xproto::ImageFormat::Z_PIXMAP.into());
+    let read = conn
+        .shm_get_image(root, 0, 0, g.width, g.height, all, format, memory.seg, 0)
+        .map(|cookie| cookie.reply());
+    if let Ok(Ok(_)) = read {
+        // SAFETY: the segment holds w * h pixels and the server is done.
+        let pixels = unsafe { std::slice::from_raw_parts(memory.ptr, w * h) };
+        picture.pixels.reserve(picture.width * picture.height);
+        for y in 0..picture.height {
+            for x in 0..picture.width {
+                let mut sum = [0u32; 3];
+                for row in 0..step {
+                    let from = (y * step + row) * w + x * step;
+                    for pixel in &pixels[from..from + step] {
+                        let [_, r, g, b] = pixel.to_be_bytes();
+                        for (sum, part) in sum.iter_mut().zip([r, g, b]) {
+                            *sum += u32::from(part);
+                        }
+                    }
+                }
+                let [r, g, b] = sum.map(|s| s / (step * step) as u32);
+                picture.pixels.push(r << 16 | g << 8 | b);
+            }
+        }
+    } else {
+        picture = Picture::default();
+    }
+    detach(conn, &memory);
+    Ok(((w, h), picture))
 }

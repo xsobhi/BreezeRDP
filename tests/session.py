@@ -2,10 +2,15 @@
 """End-to-end check of `breezerdp session` with FreeRDP 3 as the client.
 
 Uses a throwaway home, its own X displays and a loopback port. Needs Xvfb,
-xfreerdp3, ImageMagick and xdotool. Usage: session.py BREEZERDP [-- desktop]
+xfreerdp3, ImageMagick, xdotool and GTK 3 for Python. Usage: session.py BREEZERDP [-- desktop]
 """
 import os, re, shutil, signal, subprocess, sys, tempfile, time
 
+# The host lists every display of this user and looks at them. Real ones have
+# no place in a test: run it as `unshare -m` with an empty /tmp, for example.
+SOCKETS = "/tmp/.X11-unix"
+if any(os.stat(f"{SOCKETS}/{n}").st_uid == os.getuid() for n in (os.listdir(SOCKETS) if os.path.isdir(SOCKETS) else [])):
+    sys.exit("Displays of yours are open. Run this where they cannot be seen.")
 BIN = os.path.abspath(sys.argv[1])
 DESKTOP = sys.argv[3:]
 PORT = os.environ.get("TEST_PORT", "15010")
@@ -76,7 +81,7 @@ def same(size, off=0):
 def client(password, *more, size=(1280, 800), log="client"):
     return start(
         "xfreerdp3", f"/v:127.0.0.1:{PORT}", "/u:tester", f"/p:{password}", "/cert:ignore", f"/size:{size[0]}x{size[1]}",
-        "/log-level:WARN", "-decorations", "/window-position:0x0", "-grab-keyboard", *more, log=log, DISPLAY=VIEW,
+        "/log-level:WARN", "+clipboard", "-decorations", "/window-position:0x0", "-grab-keyboard", *more, log=log, DISPLAY=VIEW,
     )
 
 
@@ -142,8 +147,174 @@ def main():
     print("ok  five wrong passwords close the sign-in")
 
 
+def page():
+    """The client shows the list of displays: its colours are nowhere else."""
+    _, b = grab(VIEW)
+    return b[:3] == bytes((20, 27, 38)) and bytes((33, 43, 59)) in b
+
+
+def tool(*args, display=VIEW, auth=None):
+    e = env | {"DISPLAY": display} | ({"XAUTHORITY": auth} if auth else {})
+    return subprocess.run(args, env=e, capture_output=True, text=True).stdout
+
+
+def cookie(display, name):
+    path = f"{ROOT}/{name}"
+    subprocess.run(["xauth", "-f", path, "add", display, ".", os.urandom(16).hex()], env=env, check=True)
+    return path
+
+
+def displays():
+    """Two more displays that the host did not start, and the way to them."""
+    made = subprocess.run(
+        [BIN, "session", "setup", "--generate", "--no-start", "--user", "tester", "--bind", f"127.0.0.1:{PORT}"],
+        env=env, capture_output=True, text=True, check=True,
+    ).stdout
+    password = re.search(r"only now: (\S+)", made)[1]
+    start("Xvfb", VIEW, "-screen", "0", "2560x1600x24", "-nolisten", "tcp", "-noreset", log="view")
+    start(BIN, "session", "desktop", "--", *DESKTOP, log="desktop")
+    until("the desktop starts", lambda: os.path.exists(ROOT + "/run/breezerdp/display"))
+    ours = open(ROOT + "/run/breezerdp/display").read()
+
+    # 171 is like a desktop under xrdp, with its cookie named relative to the
+    # folder it runs in and with the key numbers of older servers.
+    others = {":170": (cookie(":170", "auth170"), (1000, 700)), ":171": (cookie(":171", "auth171"), (1024, 768))}
+    foreign = {":170": start("Xvfb", ":170", "-screen", "0", "1000x700x24", "-auth", others[":170"][0], "-nolisten", "tcp",
+                             "-noreset", log="x170")}
+    os.mkdir(ROOT + "/sockets")
+    xorg = ["/usr/lib/xorg/Xorg", ":171", "-auth", "auth171", "-config", "xrdp/xorg.conf", "-noreset", "-nolisten", "tcp",
+            "-logfile", ROOT + "/xorg.log"]
+    foreign[":171"] = subprocess.Popen(xorg, env=env | {"XRDP_SOCKET_PATH": ROOT + "/sockets"}, cwd=ROOT, start_new_session=True,
+                                       stdout=open(ROOT + "/x171.log", "w"), stderr=subprocess.STDOUT)
+    running.append(foreign[":171"])
+    for name, (auth, _) in others.items():
+        until(f"{name} opens", lambda: tool("xdotool", "getdisplaygeometry", display=name, auth=auth))
+        for i, args in enumerate((["openbox"], ["xev", "-geometry", "600x400+100+100", "-event", "keyboard", "-event", "button"])):
+            start(*args, log=f"prog{name[1:]}{i}", DISPLAY=name, XAUTHORITY=auth)
+    door = start(BIN, "session", "host", "--bind", f"127.0.0.1:{PORT}", log="host")
+    until("the host listens", lambda: "Ready on" in log("host"))
+    before = {n: tool("xset", "q", display=n, auth=a) + tool("setxkbmap", "-query", display=n, auth=a) for n, (a, _) in others.items()}
+
+    def shows(name):
+        auth, size = others[name]
+        (w, h), a = grab(name, auth)
+        (vw, _), b = grab(VIEW)
+        return (w, h) == size and all(a[y * w * 3 : (y + 1) * w * 3] == b[y * vw * 3 : (y * vw + w) * 3] for y in range(h))
+
+    def key(*keys):
+        # Without a window manager keys go to the window under the pointer.
+        tool("xdotool", "mousemove", "20", "20", "key", "--delay", "60", *keys)
+
+    def typed(name):
+        return re.findall(r"keysym \S+, (\w+)\)", log(f"prog{name[1:]}1"))
+
+    for i in range(3):
+        bad = client("not the password", "/gfx", log=f"bad{i}")
+        until("a wrong password is refused", lambda: bad.poll() is not None)
+    assert "At display" not in log("host")
+
+    for way, more in (("graphics pipeline", ["/gfx"]), ("no pipeline", ["-gfx"])):
+        a = client(password, *more, "/dynamic-resolution")
+        until(f"the page opens, {way}", page)
+        time.sleep(2)
+        first = log("host").count("At display") == 0
+        key(*(["Right", "Return"] if first else ["Return"]))
+        until(f"a display opens by key, {way}", lambda: shows(":170") if more == ["/gfx"] else "At display :170" in log("host"))
+        if first:
+            # A fresh openbox now and then swallows its first click, without us too. And FreeRDP sends the
+            # mouse on a channel of its own, which keys can overtake while it is busy.
+            def click():
+                tool("xdotool", "mousemove", "300", "300", "click", "1")
+                time.sleep(1)
+                return "ButtonRelease" in log("prog1701")
+
+            until("a click arrives", click, seconds=5)
+            tool("xdotool", "key", "--delay", "60", "a", "Left", "Delete", "Super_L")
+            until("keys arrive", lambda: typed(":170")[::2] == ["a", "Left", "Delete", "Super_L"])
+        # FreeRDP itself takes Ctrl+Alt+D, so D goes down first.
+        tool("xdotool", *(w for k in ("d", "ctrl", "alt", "shift") for w in ("keydown", k)))
+        tool("xdotool", *(w for k in ("shift", "alt", "ctrl", "d") for w in ("keyup", k)))
+        until(f"the page comes back, {way}", page)
+        stop(a)
+    print("ok  the page opens after signing in, by key, and again with Ctrl+Alt+Shift+D")
+
+    a = client(password, "/gfx", "/dynamic-resolution")
+    until("the page opens", page)
+    time.sleep(2)
+    # :170 was used last and comes first, then ours, then :171.
+    window = tool("xdotool", "search", "--onlyvisible", "--name", "FreeRDP").split()[0]
+    tool("xdotool", "windowsize", window, "1400", "900")
+    time.sleep(3)
+    before_keys = typed(":170")
+    tool("xdotool", "mousemove", "865", "250", "click", "1")
+    until("a display opens by click", lambda: "At display :171" in log("host") and shows(":171"))
+    tool("xdotool", "mousemove", "300", "300", "click", "1", "key", "--delay", "60", "b", "Left", "Delete", "KP_Enter", "Super_L")
+    until("keys arrive under older key numbers", lambda: typed(":171")[::2] == ["b", "Left", "Delete", "KP_Enter", "Super_L"])
+    assert typed(":170") == before_keys, "keys went elsewhere too"
+    tool("xdotool", "windowsize", window, "1200", "850")
+    time.sleep(3)
+    assert shows(":171")
+
+    clip = """import sys, gi
+gi.require_version("Gdk", "3.0"); gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gtk
+c = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+if sys.argv[1] == "paste":
+    sys.stdout.buffer.write((c.wait_for_text() or "").encode())
+else:
+    c.set_text(open(sys.argv[2], encoding="utf-8", newline="").read(), -1)
+    Gtk.main()
+"""
+
+    def copy(text, display, auth=None):
+        with open(ROOT + "/copy.txt", "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        start(sys.executable, "-c", clip, "copy", ROOT + "/copy.txt", log="copy", DISPLAY=display, XAUTHORITY=auth or "")
+        time.sleep(4)
+
+    def pasted(display, auth=None):
+        e = env | {"DISPLAY": display, "XAUTHORITY": auth or ""}
+        return subprocess.run(["timeout", "20", sys.executable, "-c", clip, "paste"], env=e, capture_output=True).stdout.decode()
+
+    auth = others[":171"][0]
+    long = "".join(f"{i} \u0633\u0644\u0627\u0645 line\n" for i in range(60000))
+    for text in ("one line", "two\nlines \u0645\u0631\u062d\u0628\u0627 \U0001f600", long, "after the long one"):
+        copy(text, VIEW)
+        got = pasted(":171", auth)
+        assert got == text, f"client to desktop: {len(text)} became {len(got)} {got[:40]!r}"
+        copy(text[::-1], ":171", auth)
+        got = pasted(VIEW).replace("\r\n", "\n")
+        assert got == text[::-1], f"desktop to client: {len(text)} became {len(got)} {got[:40]!r}"
+    assert shows(":171") and not pasted(":170", others[":170"][0])
+    print("ok  copied text goes both ways, and to no other display")
+    for n, (auth, _) in others.items():
+        now = tool("xset", "q", display=n, auth=auth) + tool("setxkbmap", "-query", display=n, auth=auth)
+        assert re.sub("LED mask.*", "", now) == re.sub("LED mask.*", "", before[n]), f"{n} was changed"
+    print("ok  a foreign display keeps its size and settings, keys go there alone")
+
+    stop(a, signal.SIGKILL)
+    a = client(password, "/gfx")
+    until("back at the same display after a break", lambda: log("host").count("At display :171") == 2 and shows(":171"))
+    print("ok  a client that lost its line returns to its display")
+
+    stop(foreign[":171"], signal.SIGKILL)
+    until("the page opens when a display dies", page)
+    assert a.poll() is None and door.poll() is None
+    for name in foreign:
+        stop(foreign[name], signal.SIGKILL)
+    time.sleep(6)
+    assert page()
+    print("ok  a display that closes leads back to the page")
+    stop(a)
+
+    a = client(password, "/gfx", size=(1200, 800))
+    until("the only desktop opens at once", lambda: same((1200, 800)), 40)
+    assert f"At display {ours}" in log("host")
+    print("ok  no page when there is one desktop")
+
+
 try:
-    main()
+    (displays if os.environ.get("ONLY") == "displays" else main)()
     print("All session checks passed.")
 finally:
     for p in reversed(running):

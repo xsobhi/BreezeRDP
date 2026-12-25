@@ -5,9 +5,10 @@
 use crate::{
     Profile, auth,
     capture::{Display, Source},
+    displays,
     host::local_address,
-    input::Controller,
     layout::Layout,
+    seat::{Input, Seat},
     x11,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,8 +16,7 @@ use clap::Subcommand;
 use ironrdp_connector::sspi::credssp::NStatusCode;
 use ironrdp_server::{
     ConnectionHandler, ConnectionInfo, ConnectionPolicy, ConnectionSource, Credentials,
-    DesktopSize, IncomingConnection, KeyboardEvent, MouseEvent, PostConnectionAction, RdpServer,
-    RdpServerInputHandler, ServerError, TransportTls,
+    DesktopSize, IncomingConnection, PostConnectionAction, RdpServer, ServerError, TransportTls,
 };
 use std::{
     ffi::OsString,
@@ -32,7 +32,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::net::{TcpListener, TcpStream};
@@ -116,7 +116,12 @@ pub fn run(action: Action) -> Result<()> {
         } => setup(bind, user, generate, keyboard, no_start, desktop),
         Action::Desktop { command } => desktop(command),
         Action::Host { bind, keyboard } => {
-            enter()?;
+            // Every display is opened with its cookie from this file.
+            // SAFETY: no other thread runs yet.
+            unsafe {
+                std::env::set_var("XAUTHORITY", runtime()?.join("cookies"));
+                std::env::remove_var("WAYLAND_DISPLAY");
+            }
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -165,7 +170,7 @@ fn private_dir(path: PathBuf) -> Result<PathBuf> {
 }
 
 /// Replace a file at once, readable by its owner only.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let new = path.with_extension("new");
     let _ = fs::remove_file(&new);
     let mut file = fs::OpenOptions::new()
@@ -391,7 +396,7 @@ fn desktop(command: Vec<OsString>) -> Result<()> {
         std::env::set_var("XAUTHORITY", &cookies);
     }
     // The X server starts at its largest size, to be able to grow to it.
-    x11::resize(FIRST_SIZE, 100)?;
+    x11::resize(&shown, FIRST_SIZE, 100)?;
     // A login shell gives the desktop the same settings as any sign-in. Its
     // own bus keeps it apart from other sessions of this user.
     let mut desktop = Command::new("dbus-run-session")
@@ -439,17 +444,7 @@ fn x_server(cookies: &Path) -> Result<(u32, std::process::Child)> {
             continue;
         }
         let secret: [u8; 16] = rand::random();
-        // One Xauthority record: any host name, this display.
-        let mut record = vec![0xff, 0xff, 0, 0];
-        for part in [
-            number.to_string().as_bytes(),
-            b"MIT-MAGIC-COOKIE-1",
-            &secret,
-        ] {
-            record.extend((part.len() as u16).to_be_bytes());
-            record.extend(part);
-        }
-        write_private(cookies, &record)?;
+        write_private(cookies, &displays::record(number, &secret))?;
         let (ready, write) = std::io::pipe()?;
         let fd = write.as_raw_fd();
         let mut server = Command::new("Xvfb");
@@ -486,30 +481,6 @@ fn x_server(cookies: &Path) -> Result<(u32, std::process::Child)> {
     bail!("Xvfb did not start on any display")
 }
 
-/// Point this process at the desktop, waiting until there is one.
-fn enter() -> Result<()> {
-    let dir = runtime()?;
-    let place = dir.join("display");
-    let mut told = false;
-    let shown = loop {
-        if let Ok(shown) = fs::read_to_string(&place) {
-            break shown;
-        }
-        if !std::mem::replace(&mut told, true) {
-            println!("Waiting for the desktop");
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    };
-    // SAFETY: no other thread runs yet.
-    unsafe {
-        std::env::set_var("DISPLAY", shown);
-        std::env::set_var("XAUTHORITY", dir.join("Xauthority"));
-        std::env::set_var("XDG_SESSION_TYPE", "x11");
-        std::env::remove_var("WAYLAND_DISPLAY");
-    }
-    Ok(())
-}
-
 fn quietly(program: &str, args: &[&str]) {
     let done = Command::new(program)
         .args(args)
@@ -523,14 +494,11 @@ fn quietly(program: &str, args: &[&str]) {
 
 /// Text and windows in the size the client's screen needs. Programs that are
 /// already open mostly keep their size until they are started again.
-pub fn rescale(layout: &Layout, scale: u32) {
-    let Some(scale) = layout.rescale(scale) else {
-        return;
-    };
+pub fn rescale(display: String, scale: u32) {
     std::thread::spawn(move || {
         let dpi = (96 * scale / 100).to_string();
         let child = Command::new("xrdb")
-            .arg("-merge")
+            .args(["-display", &display, "-merge"])
             .stdin(Stdio::piped())
             .spawn();
         if let Ok(mut child) = child {
@@ -595,14 +563,16 @@ fn xkb(windows: u32) -> Option<(&'static str, &'static str)> {
     Some((latin, ""))
 }
 
-fn keyboard(chosen: Option<&str>, windows: u32, repeats: bool) {
+pub fn keyboard(display: &str, chosen: Option<&str>, windows: u32, repeats: bool) {
     let known = match chosen {
         Some(names) => Some((names, "")),
         None => xkb(windows),
     };
     if let Some((names, variant)) = known {
         // The empty option first clears what an earlier client set.
-        let mut args = vec!["-rules", "evdev", "-model", "pc105", "-layout", names];
+        let mut args = vec![
+            "-display", display, "-rules", "evdev", "-model", "pc105", "-layout", names,
+        ];
         args.extend(["-variant", variant, "-option", ""]);
         if names.contains(',') {
             args.extend(["-option", "grp:alt_shift_toggle"]);
@@ -612,7 +582,7 @@ fn keyboard(chosen: Option<&str>, windows: u32, repeats: bool) {
     // The client repeats held keys. If the X server did as well, a key would
     // go on and on whenever the line stalls before it is let go.
     let delay = if repeats { "10000" } else { "500" };
-    quietly("xset", &["r", "rate", delay, "30"]);
+    quietly("xset", &["-display", display, "r", "rate", delay, "30"]);
 }
 
 /// Counts wrong passwords. All clients count together: through a tunnel they
@@ -643,22 +613,9 @@ impl Tries {
     }
 }
 
-#[derive(Clone)]
-struct Input(Arc<Mutex<Controller>>);
-impl RdpServerInputHandler for Input {
-    fn keyboard(&mut self, event: KeyboardEvent) {
-        self.0.lock().unwrap().keyboard(event);
-    }
-    fn mouse(&mut self, event: MouseEvent) {
-        self.0.lock().unwrap().mouse(event);
-    }
-}
-
 struct Door {
     tries: Tries,
-    layout: Layout,
-    input: Input,
-    keyboard: Option<String>,
+    seat: Arc<Seat>,
 }
 
 impl ConnectionHandler for Door {
@@ -675,20 +632,16 @@ impl ConnectionHandler for Door {
             return;
         }
         self.tries.result(success, now);
+        if success {
+            self.seat.admitted();
+        }
         if !success {
             eprintln!("Sign-in failed: {}", reason.unwrap_or("unknown reason"));
         }
     }
     fn on_connection_info(&mut self, info: &ConnectionInfo) {
         println!("Signed in: {}", info.client_name.escape_debug());
-        self.input.0.lock().unwrap().release();
-        if let Some(scale) = info.desktop_scale_factor {
-            rescale(&self.layout, scale);
-        }
-        let (chosen, windows) = (self.keyboard.clone(), info.keyboard_layout);
-        // Our viewer up to 0.3 leaves repeating to the host.
-        let repeats = info.client_name != "BreezeRDP" || info.client_build != 0;
-        std::thread::spawn(move || keyboard(chosen.as_deref(), windows, repeats));
+        self.seat.connected(info);
     }
     fn on_disconnected(
         &mut self,
@@ -696,7 +649,7 @@ impl ConnectionHandler for Door {
         duration: Duration,
         error: Option<&ServerError>,
     ) -> PostConnectionAction {
-        self.input.0.lock().unwrap().release();
+        self.seat.disconnected(error.is_some());
         let why = error.map(|e| format!(": {e:#}")).unwrap_or_default();
         eprintln!("{peer} left after {} s{why}", duration.as_secs());
         PostConnectionAction::Continue
@@ -764,42 +717,45 @@ async fn host(bind: SocketAddr, keyboard: Option<String>) -> Result<()> {
     };
     ensure!(password.chars().count() >= 12, "The password is too short");
     let identity = identity(&dir)?;
-    let screen = x11::Screen::open(Arc::default())?;
-    let layout = Layout::session(DesktopSize {
-        width: screen.width as u16,
-        height: screen.height as u16,
-    });
-    let input = Input(Arc::new(Mutex::new(Controller::new(true, layout.clone())?)));
+    let layout = Layout::session(FIRST_SIZE);
+    let graphics = crate::gfx::Graphics::default();
+    let clipboard = crate::clip::Clipboard::default();
+    let wake = graphics.wake.clone();
+    let seat = Seat::new(
+        runtime()?,
+        keyboard,
+        layout.clone(),
+        clipboard.clone(),
+        wake,
+    );
     let listener = TcpListener::bind(bind)
         .await
         .with_context(|| format!("Cannot listen on {bind}"))?;
     let display = Display {
-        layout: layout.clone(),
+        layout,
         max_kbps: None,
         profile: Profile::Native,
-        source: Source::Desktop,
+        source: Source::Seat(seat.clone()),
         bytes: Arc::default(),
         metrics: Arc::default(),
         started: Arc::default(),
         refresh: Arc::default(),
-        graphics: Default::default(),
+        graphics: graphics.clone(),
     };
-    let graphics = Box::new(display.graphics.clone());
     let door = Door {
         tries: Tries {
             wrong: 0,
             shut: None,
         },
-        layout,
-        input: input.clone(),
-        keyboard,
+        seat: seat.clone(),
     };
     let mut server = RdpServer::builder()
         .with_addr(bind)
         .with_hybrid(identity.tls.clone(), identity.key.clone())
-        .with_input_handler(input)
+        .with_input_handler(Input(seat))
         .with_display_handler(display)
-        .with_gfx_factory(Some(graphics))
+        .with_gfx_factory(Some(Box::new(graphics)))
+        .with_cliprdr_factory(Some(Box::new(clipboard)))
         .with_connection_handler(Some(Box::new(door)))
         .with_connection_policy(ConnectionPolicy::Preempt)
         .with_honor_client_desktop_size(Some(x11::LARGEST))
@@ -815,18 +771,7 @@ async fn host(bind: SocketAddr, keyboard: Option<String>) -> Result<()> {
         listener.local_addr()?,
         auth::format_pin(&identity.pin)
     );
-    let mut source = Listener(listener);
-    tokio::select! {
-        result = server.serve(&mut source) => Ok(result?),
-        // The desktop service starts a new one and systemd starts us again.
-        _ = gone(screen) => bail!("The desktop ended"),
-    }
-}
-
-async fn gone(mut screen: x11::Screen) {
-    while screen.changes().is_ok() {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
+    Ok(server.serve(&mut Listener(listener)).await?)
 }
 
 #[test]

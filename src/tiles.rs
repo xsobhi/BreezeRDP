@@ -15,8 +15,9 @@ const OPAQUE: u32 = 0xff00_0000;
 const PHOTO_BYTES: f64 = 2.4;
 /// A photo that can be exact within this time is never sent rough.
 const INSTANT: f64 = 0.05;
-/// Quiet time before a rough tile gets better, and before it gets exact.
-const REFINE: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(500)];
+/// Quiet time before a rough tile gets better, and before it gets exact. The
+/// last step can hardly be seen and costs most, so not for a page passed by.
+const REFINE: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(3000)];
 /// Quiet time before the client keeps a copy of a tile.
 const KEEP: Duration = Duration::from_millis(1000);
 /// Tiles below this many runs of colour are cheaper to send than to keep.
@@ -92,6 +93,8 @@ struct Tile {
     heated: Instant,
     touched: bool,
     kept: bool,
+    /// Grows with each time a tile is sent.
+    turn: u64,
 }
 
 /// What the client keeps in its bitmap cache, by content.
@@ -142,6 +145,7 @@ pub struct Canvas {
     queue: Vec<usize>,
     kept: Kept,
     sweep: usize,
+    turn: u64,
     /// The client takes approximate pictures.
     pub rough: bool,
 }
@@ -159,6 +163,7 @@ impl Canvas {
             heated: Instant::now(),
             touched: true,
             kept: false,
+            turn: 0,
         };
         Self {
             width,
@@ -173,6 +178,7 @@ impl Canvas {
                 ..Kept::default()
             },
             sweep: 0,
+            turn: 0,
             rough: true,
         }
     }
@@ -363,7 +369,8 @@ impl Canvas {
                 self.tiles[i].kind = self.look(dirty);
             }
         }
-        // Small changes first: they are what the user is doing. Video last.
+        // Small changes first: they are what the user is doing. Video last,
+        // and what waited longest first, or its lower half would never move.
         self.queue = (0..self.tiles.len())
             .filter(|&i| self.tiles[i].dirty.is_some())
             .collect();
@@ -377,7 +384,7 @@ impl Canvas {
                 _ => 0,
             };
             // Popped from the end.
-            std::cmp::Reverse((class, i))
+            std::cmp::Reverse((class, tile.turn, i))
         });
         copies
     }
@@ -557,6 +564,11 @@ impl Canvas {
         hit
     }
 
+    /// Something changed that the client does not have yet.
+    pub fn waiting(&self) -> bool {
+        self.queue.iter().any(|&i| self.tiles[i].dirty.is_some())
+    }
+
     /// The client will show these pixels.
     fn commit(&mut self, r: Rect) {
         for y in r.y..r.y + r.h {
@@ -579,6 +591,8 @@ impl Canvas {
     pub fn next(&mut self, at: Instant, speed: Option<f64>, spare: bool) -> Next {
         while let Some(i) = self.queue.pop() {
             if let Some(dirty) = self.tiles[i].dirty {
+                self.turn += 1;
+                self.tiles[i].turn = self.turn;
                 return Next::Op(self.send(i, dirty, speed));
             }
         }

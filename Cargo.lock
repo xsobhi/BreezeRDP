@@ -521,6 +521,7 @@ dependencies = [
  "egui-winit",
  "egui_software_backend",
  "enigo",
+ "ironrdp-cliprdr",
  "ironrdp-connector",
  "ironrdp-core",
  "ironrdp-displaycontrol",

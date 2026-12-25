@@ -19,6 +19,7 @@ egui-winit = { version = "0.34", default-features = false, features = ["clipboar
 egui_software_backend = "0.0.3"
 zeroize = "1.9"
 ironrdp-server = { version = "0.15", default-features = false, features = ["rayon", "nscodec", "rustls-ring", "egfx"] }
+ironrdp-cliprdr = "0.10"
 ironrdp-connector = "0.14"
 ironrdp-core = "0.3"
 ironrdp-dvc = "0.11"
@@ -44,7 +45,7 @@ rand = "0.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-x11rb = { version = "0.13", features = ["damage", "randr", "shm", "xfixes", "xtest"] }
+x11rb = { version = "0.13", features = ["damage", "randr", "shm", "xfixes", "xkb", "xtest"] }
 
 [profile.dev]
 debug = 0

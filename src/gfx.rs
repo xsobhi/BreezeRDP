@@ -2,8 +2,6 @@
 //! changed, lets `tiles` pick the cheapest way to show it and `pacing` say how
 //! much the line can take. While the line is busy nothing is read, so what is
 //! sent next is always the newest state.
-#[cfg(target_os = "linux")]
-use crate::capture::{self, Source};
 use crate::{
     capture::{Display, Snapshot},
     delta::Rect,
@@ -239,7 +237,7 @@ impl Drop for Painter {
 /// Where the pixels come from.
 enum Feed {
     #[cfg(target_os = "linux")]
-    Screen(crate::x11::Screen, crate::x11::Pointers),
+    View(crate::seat::View, crate::x11::Pointers),
     Frames(watch::Receiver<Snapshot>),
 }
 
@@ -254,23 +252,20 @@ impl Feed {
         };
         match self {
             #[cfg(target_os = "linux")]
-            Self::Screen(screen, _) => {
-                let Some(changes) = screen.changes()? else {
+            Self::View(view, _) => {
+                let Some(changes) = view.changes()? else {
                     return Ok(false);
                 };
-                let real = Rect {
-                    w: screen.width,
-                    h: screen.height,
-                    ..whole
-                };
+                let (w, h) = view.size();
+                let real = Rect { w, h, ..whole };
                 if real == whole {
                     for r in changes {
-                        if let Some(pixels) = screen.read(r)? {
+                        if let Some(pixels) = view.read(r)? {
                             canvas.update(r, pixels, at);
                         }
                     }
                 } else if !changes.is_empty()
-                    && let Some(pixels) = screen.read(real)?
+                    && let Some(pixels) = view.read(real)?
                 {
                     // A shared desktop shown smaller than it is.
                     let mut small = Vec::with_capacity(whole.w * whole.h);
@@ -518,12 +513,10 @@ fn take(
 impl Work {
     fn feed(&self) -> Result<Feed> {
         #[cfg(target_os = "linux")]
-        if matches!(self.display.source, Source::Desktop)
-            && let Some(screen) = capture::screen(&self.display.layout, &self.link.wake)?
-        {
+        if let Some(view) = self.display.view(&self.link.wake)? {
             let ctx = &self.ctx;
             let pointers = crate::x11::Pointers::new(ctx.pointer_cache_size, ctx.max_pointer_size);
-            return Ok(Feed::Screen(screen, pointers));
+            return Ok(Feed::View(view, pointers));
         }
         let pace = 1000 / u64::from(self.display.profile.fps());
         let mut frames = self.display.frames(Arc::new(pace.into()))?;
@@ -556,6 +549,10 @@ impl Work {
             for (frame, blind, at) in news.confirmed {
                 self.pacer.blind = blind;
                 self.pacer.confirmed(frame, at);
+                // Its offer would have come before this.
+                if self.settled.is_some() {
+                    self.settled = Some(at);
+                }
             }
             if opened != news.opened {
                 opened = news.opened;
@@ -588,16 +585,15 @@ impl Work {
                 canvas.forget();
             }
             #[cfg(target_os = "linux")]
-            if let Feed::Screen(screen, pointers) = &mut feed
-                && let Some(cursor) = screen.cursor()?
+            if let Feed::View(view, pointers) = &mut feed
+                && let Some(pointer) = view.pointer(pointers)
             {
-                let _ = self.out.send(pointers.show(cursor));
+                let _ = self.out.send(pointer);
             }
             // Leave time to the desktop itself, but never so much that it shows.
             let pause = FRAME.max((busy * 2).min(Duration::from_millis(60)));
-            if let Some(next) = looked.map(|at| at + pause)
-                && now < next
-            {
+            let next = looked.map_or(now, |at| at + pause);
+            if now < next && !canvas.waiting() {
                 std::thread::sleep(next - now);
                 continue;
             }
@@ -607,17 +603,21 @@ impl Work {
                 self.link.wake.wait(clock);
                 continue;
             }
-            looked = Some(now);
-            if !feed.read(&mut canvas, now)? {
-                #[cfg(target_os = "linux")]
-                if let Feed::Screen(screen, _) = &feed {
-                    layout.moved(screen.width, screen.height)?;
-                }
-                continue;
-            }
             let mut batch = Batch::default();
-            for copy in canvas.settle(now) {
-                self.encode(&mut batch, &mut canvas, copy)?;
+            // What is waiting goes out between two looks.
+            if now >= next {
+                looked = Some(now);
+                if !feed.read(&mut canvas, now)? {
+                    #[cfg(target_os = "linux")]
+                    if let Feed::View(view, _) = &feed {
+                        layout.moved(view.size())?;
+                    }
+                    continue;
+                }
+                for copy in canvas.settle(now) {
+                    self.encode(&mut batch, &mut canvas, copy)?;
+                }
+                busy = now.elapsed();
             }
             let speed = self.pacer.speed();
             while batch.size < room
@@ -640,7 +640,6 @@ impl Work {
                 }
             }
             let sent = self.flush(&mut batch)?;
-            busy = now.elapsed();
             if !sent {
                 let polled = matches!(feed, Feed::Frames(_)) || self.pacer.blind;
                 let later = match rest {
@@ -660,7 +659,7 @@ impl Work {
     fn reread(&self, feed: &mut Feed) -> Result<()> {
         match feed {
             #[cfg(target_os = "linux")]
-            Feed::Screen(screen, _) => screen.whole = true,
+            Feed::View(view, _) => view.reread(),
             Feed::Frames(_) => *feed = self.feed()?,
         }
         Ok(())
@@ -757,7 +756,9 @@ impl Work {
             }
             Op::Exact(r) => {
                 let data = planar(canvas, r)?;
-                self.queue(batch, false, |s| {
+                // Saves a third and costs time that only a slow line has.
+                let slow = self.pacer.speed().is_none_or(|s| s < 1_000_000.);
+                self.queue(batch, slow, |s| {
                     s.try_send_planar_region(id, data, edges(r), time).ok()
                 })?
             }

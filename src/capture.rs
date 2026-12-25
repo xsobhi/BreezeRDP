@@ -178,6 +178,9 @@ pub type Snapshot = Arc<Vec<u8>>;
 #[derive(Clone)]
 pub enum Source {
     Desktop,
+    /// The display chosen by the client, or the page to choose one.
+    #[cfg(target_os = "linux")]
+    Seat(Arc<crate::seat::Seat>),
     #[cfg(test)]
     Test(watch::Receiver<Snapshot>, (u16, u16)),
 }
@@ -200,6 +203,8 @@ impl Display {
     pub fn frames(&self, delay: Arc<AtomicU64>) -> Result<watch::Receiver<Snapshot>> {
         let size = self.layout.current();
         match &self.source {
+            #[cfg(target_os = "linux")]
+            Source::Seat(_) => anyhow::bail!("A seat is read directly"),
             Source::Desktop => {
                 let (tx, rx) = watch::channel(Arc::default());
                 std::thread::Builder::new()
@@ -224,9 +229,9 @@ impl Display {
         _out: UnboundedSender<DisplayUpdate>,
     ) -> Result<watch::Receiver<Snapshot>> {
         #[cfg(target_os = "linux")]
-        if matches!(self.source, Source::Desktop) {
-            let wake = Arc::default();
-            if let Some(screen) = screen(&self.layout, &wake)? {
+        {
+            let wake = self.graphics.wake.clone();
+            if let Some(view) = self.view(&wake)? {
                 let (tx, rx) = watch::channel(Arc::default());
                 let layout = self.layout.clone();
                 let pointers =
@@ -234,8 +239,7 @@ impl Display {
                 std::thread::Builder::new()
                     .name("capture".into())
                     .spawn(move || {
-                        if let Err(e) =
-                            watch_x11(screen, &wake, &layout, tx, &delay, pointers, _out)
+                        if let Err(e) = watch_x11(view, &wake, &layout, tx, &delay, pointers, _out)
                         {
                             eprintln!("Capture stopped: {e:#}");
                         }
@@ -245,33 +249,33 @@ impl Display {
         }
         self.frames(delay)
     }
-}
 
-/// The X screen, if it can be read directly and is what we share.
-#[cfg(target_os = "linux")]
-pub fn screen(
-    layout: &crate::layout::Layout,
-    wake: &Arc<crate::gfx::Wake>,
-) -> Result<Option<crate::x11::Screen>> {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
-        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"));
-    if wayland && !layout.own() {
-        return Ok(None);
-    }
-    let screen = crate::x11::Screen::open(wake.clone())?;
-    if !layout.own() {
-        // The X screen spans all monitors, only the primary one is shared.
-        let m = primary()?;
-        if (m.width()? as usize, m.height()? as usize) != (screen.width, screen.height) {
+    /// The X screen, if it can be read directly and is what we share.
+    #[cfg(target_os = "linux")]
+    pub fn view(&self, wake: &Arc<crate::gfx::Wake>) -> Result<Option<crate::seat::View>> {
+        use crate::seat::View;
+        match &self.source {
+            Source::Seat(seat) => return Ok(Some(View::seat(seat))),
+            Source::Desktop => {}
+            #[cfg(test)]
+            Source::Test(..) => return Ok(None),
+        }
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"));
+        if wayland {
             return Ok(None);
         }
+        let view = View::screen(wake)?;
+        // The X screen spans all monitors, only the primary one is shared.
+        let m = primary()?;
+        let same = (m.width()? as usize, m.height()? as usize) == view.size();
+        Ok(same.then_some(view))
     }
-    Ok(Some(screen))
 }
 
 #[cfg(target_os = "linux")]
 fn watch_x11(
-    mut screen: crate::x11::Screen,
+    mut view: crate::seat::View,
     wake: &crate::gfx::Wake,
     layout: &crate::layout::Layout,
     tx: watch::Sender<Snapshot>,
@@ -287,18 +291,19 @@ fn watch_x11(
             std::thread::sleep(Duration::from_millis(60));
             continue;
         }
-        if let Some(cursor) = screen.cursor()? {
-            let _ = out.send(pointers.show(cursor));
+        if let Some(pointer) = view.pointer(&mut pointers) {
+            let _ = out.send(pointer);
         }
-        let (sw, sh) = (screen.width, screen.height);
-        match screen.changes()? {
-            None => layout.moved(screen.width, screen.height)?,
+        let changes = view.changes()?;
+        let (sw, sh) = view.size();
+        match changes {
+            None => layout.moved((sw, sh))?,
             Some(changes) if changes.is_empty() => {
                 wake.wait(Some(Duration::from_millis(500)));
                 continue;
             }
             // The client learns the new size first.
-            Some(_) if layout.own() && (sw, sh) != (w, h) => layout.moved(sw, sh)?,
+            Some(_) if layout.seat() && (sw, sh) != (w, h) => layout.moved((sw, sh))?,
             Some(_) => {
                 let all = crate::delta::Rect {
                     x: 0,
@@ -306,7 +311,7 @@ fn watch_x11(
                     w: sw,
                     h: sh,
                 };
-                if let Some(pixels) = screen.read(all)? {
+                if let Some(pixels) = view.read(all)? {
                     let mut frame = Vec::with_capacity(w * h * 4);
                     for y in 0..h {
                         let row = &pixels[y * sh / h * sw..][..sw];
@@ -390,14 +395,16 @@ impl RdpServerDisplay for Display {
             let (w, h) = layout.desktop_size();
             self.layout.request(w, h);
             #[cfg(target_os = "linux")]
-            if let Some(scale) = layout.monitors()[0].desktop_scale_factor() {
-                crate::session::rescale(&self.layout, scale);
+            if let Source::Seat(seat) = &self.source
+                && let Some(scale) = layout.monitors()[0].desktop_scale_factor()
+            {
+                seat.rescale(scale);
             }
             self.graphics.wake.set();
         }
     }
     async fn request_initial_size(&mut self, client: DesktopSize) -> DesktopSize {
-        if self.layout.own() {
+        if self.layout.seat() {
             self.layout
                 .request(client.width.into(), client.height.into());
             self.layout.apply();
@@ -570,7 +577,7 @@ impl RdpServerDisplayUpdates for Updates {
                 return Ok(Some(pointer));
             }
             // A session has no loop of its own that measures the line.
-            if self.display.layout.own() && Instant::now() >= self.probe {
+            if self.display.layout.seat() && Instant::now() >= self.probe {
                 self.probe = Instant::now() + Duration::from_secs(1);
                 let probe = ironrdp_server::ServerEvent::AutoDetectRttRequest;
                 self.display.graphics.send(probe);
