@@ -10,7 +10,7 @@ use tokio_rustls::{
             danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
         },
         crypto::{self, WebPkiSupportedAlgorithms},
-        pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     },
 };
 use x509_cert::der::Decode;
@@ -46,6 +46,16 @@ pub fn use_ring() {
     let _ = Arc::unwrap_or_clone(provider()).install_default();
 }
 
+pub fn server_config(
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ServerConfig> {
+    Ok(ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)?)
+}
+
 pub fn identity() -> Result<Identity> {
     let names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     let pair = rcgen::generate_simple_self_signed(names)?;
@@ -55,10 +65,7 @@ pub fn identity() -> Result<Identity> {
     #[cfg(test)]
     let leaf = cert.to_vec();
     let private = PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
-    let config = ServerConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], private.into())?;
+    let config = server_config(cert, private.into())?;
     Ok(Identity {
         tls: TlsAcceptor::from(Arc::new(config)),
         key,
@@ -130,25 +137,30 @@ fn system_roots() -> RootCertStore {
     roots
 }
 
-fn client_config(verifier: Arc<dyn ServerCertVerifier>) -> Result<TlsConnector> {
-    let cfg = ClientConfig::builder_with_provider(provider())
+fn client_config(verifier: Arc<dyn ServerCertVerifier>) -> Result<ClientConfig> {
+    Ok(ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(cfg)))
+        .with_no_client_auth())
+}
+
+/// Accepts exactly the certificate with this fingerprint.
+pub fn pinned(pin: [u8; 32]) -> Result<ClientConfig> {
+    let algorithms = provider().signature_verification_algorithms;
+    client_config(Arc::new(Pinned(pin, algorithms)))
 }
 
 /// The connection that carries the password. Fails inside the TLS handshake
 /// unless the certificate is the pinned one or the system trusts it.
 pub fn connector(pin: Option<[u8; 32]>) -> Result<TlsConnector> {
     if let Some(pin) = pin {
-        let algorithms = provider().signature_verification_algorithms;
-        return client_config(Arc::new(Pinned(pin, algorithms)));
+        return Ok(TlsConnector::from(Arc::new(pinned(pin)?)));
     }
     let roots = system_roots();
     ensure!(!roots.is_empty(), "No trusted root certificates available");
-    client_config(WebPkiServerVerifier::builder_with_provider(roots.into(), provider()).build()?)
+    let verifier = WebPkiServerVerifier::builder_with_provider(roots.into(), provider()).build()?;
+    Ok(TlsConnector::from(Arc::new(client_config(verifier)?)))
 }
 
 /// Accepts any certificate and remembers whether the system would have. Only
@@ -173,7 +185,8 @@ impl Observer {
             trusted: Mutex::new(false),
             algorithms: provider().signature_verification_algorithms,
         });
-        Ok((client_config(observer.clone())?, observer))
+        let connector = TlsConnector::from(Arc::new(client_config(observer.clone())?));
+        Ok((connector, observer))
     }
 
     pub fn system_trust(&self) -> bool {

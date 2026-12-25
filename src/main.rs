@@ -8,6 +8,9 @@ mod diagnostics;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod fullscreen;
+// Nothing starts it yet: capture, encoder and window follow.
+#[cfg_attr(not(test), allow(dead_code))]
+mod game;
 #[cfg(test)]
 mod gfx_tests;
 mod host;
