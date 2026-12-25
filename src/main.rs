@@ -2,9 +2,11 @@ mod auth;
 mod capture;
 mod client;
 mod clipboard;
+mod damage;
 mod delta;
 mod desktop;
 mod diagnostics;
+mod flow;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod fullscreen;
@@ -18,7 +20,10 @@ mod late;
 mod layout;
 #[cfg(any(windows, test))]
 mod native;
+mod scene;
 mod sound;
+#[cfg(windows)]
+mod surface;
 #[cfg(test)]
 mod tests;
 mod trust;

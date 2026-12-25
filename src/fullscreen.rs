@@ -498,8 +498,9 @@ pub use window::{Screen, place, prepare};
 
 #[cfg(windows)]
 mod window {
-    use super::{Bar, Command, Grab, Shortcuts};
+    use super::{Area, Bar, Command, Grab, Shortcuts};
     use crate::{
+        damage::Part,
         native::{self, WINDOW},
         viewer::Event,
     };
@@ -708,11 +709,17 @@ mod window {
             self.before.is_some() && self.bar.lift(pixels, window)
         }
 
-        pub fn paint(&mut self, pixels: &mut [u32], window: (usize, usize)) {
+        /// Returns where the bar is now, if it is in sight.
+        pub fn paint(&mut self, pixels: &mut [u32], window: (usize, usize)) -> Option<Part> {
             // A minimized window has no room for it.
-            if self.before.is_some() && window.0 >= 200 {
-                self.bar.paint(pixels, window);
+            if self.before.is_none() || window.0 < 200 {
+                return None;
             }
+            self.bar.paint(pixels, window);
+            let Area {
+                left, width, rows, ..
+            } = self.bar.area(window.0);
+            (rows > 0).then_some([left, 0, left + width, rows.min(window.1)])
         }
 
         pub fn enter(&mut self, window: &Window) {

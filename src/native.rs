@@ -114,7 +114,8 @@ fn merge<T>(events: Vec<(i32, T)>, grabs: Vec<(i32, T)>) -> Vec<T> {
 
 #[cfg(windows)]
 pub use window::{
-    DISPLAY_CHANGED, FULL, GRABBED, WANTED, WINDOW, dpi, events, focused, hook, locks, work_area,
+    DISPLAY_CHANGED, FULL, GRABBED, WANTED, WINDOW, dpi, events, focused, handle, hook, locks,
+    work_area,
 };
 
 // The window library drops Alt, AltGr and other keys, keeps only the last
@@ -187,6 +188,10 @@ mod window {
         WINDOW.store(handle, Relaxed);
     }
 
+    pub fn handle() -> isize {
+        WINDOW.load(Relaxed)
+    }
+
     pub fn focused() -> bool {
         // Ctrl+Alt+Del and permission prompts take the keyboard away without a
         // message to the window.
@@ -222,6 +227,9 @@ mod window {
         wparam: usize,
         lparam: isize,
     ) -> isize {
+        if let Some(done) = crate::surface::message(window, message, wparam) {
+            return done;
+        }
         let mut wparam = wparam;
         match message {
             // Maximize, from the button, a double click on the title bar or
