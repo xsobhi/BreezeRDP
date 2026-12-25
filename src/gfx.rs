@@ -2,8 +2,10 @@
 //! changed, lets `tiles` pick the cheapest way to show it and `pacing` say how
 //! much the line can take. While the line is busy nothing is read, so what is
 //! sent next is always the newest state.
+#[cfg(target_os = "linux")]
+use crate::capture::{self, Source};
 use crate::{
-    capture::{self, Display, Snapshot, Source},
+    capture::{Display, Snapshot},
     delta::Rect,
     pacing::Pacer,
     tiles::{Canvas, Next, Op, TILE},

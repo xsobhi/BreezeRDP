@@ -1,6 +1,7 @@
 //! One rendition per session. A client resizing its viewer never changes the
 //! physical monitor, and cannot ask the host to exceed the selected profile.
 //! The virtual screen of `breezerdp session` does take the size asked for.
+#[cfg(target_os = "linux")]
 use anyhow::{Result, ensure};
 use ironrdp_server::DesktopSize;
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,7 @@ struct Sizes {
     current: DesktopSize,
     pending: Option<DesktopSize>,
     /// Percent.
+    #[cfg(target_os = "linux")]
     scale: u32,
 }
 
@@ -28,6 +30,7 @@ impl Layout {
             sizes: Arc::new(Mutex::new(Sizes {
                 current: limit,
                 pending: None,
+                #[cfg(target_os = "linux")]
                 scale: 100,
             })),
         }
@@ -57,6 +60,7 @@ impl Layout {
     }
 
     /// The screen has another size without us.
+    #[cfg(target_os = "linux")]
     pub fn moved(&self, width: usize, height: usize) -> Result<()> {
         ensure!(self.own, "Monitor changed. Restart sharing.");
         self.request(width as u32, height as u32);
