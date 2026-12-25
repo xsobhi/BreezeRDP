@@ -61,6 +61,23 @@ fn first_size(profile: Profile) -> conn::DesktopSize {
     }
 }
 
+/// What the server may leave out of the desktop to save bandwidth.
+fn experience(profile: Profile) -> (ConnectionType, PerformanceFlags) {
+    let plain = PerformanceFlags::DISABLE_FULLWINDOWDRAG
+        | PerformanceFlags::DISABLE_MENUANIMATIONS
+        | PerformanceFlags::DISABLE_WALLPAPER
+        | PerformanceFlags::DISABLE_CURSOR_SHADOW;
+    let smooth = PerformanceFlags::ENABLE_FONT_SMOOTHING;
+    match profile {
+        Profile::Slow => (ConnectionType::BroadbandLow, plain | smooth),
+        Profile::Balanced => (ConnectionType::Autodetect, plain | smooth),
+        Profile::Native => (
+            ConnectionType::Autodetect,
+            smooth | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION,
+        ),
+    }
+}
+
 /// H.264 is offered only with the decoder that Windows brings along. Without
 /// one the server uses its other codecs, which IronRDP decodes itself.
 pub fn h264() -> Option<Box<dyn H264Decoder>> {
@@ -113,10 +130,7 @@ fn channels(decoder: Option<Box<dyn H264Decoder>>) -> ironrdp_dvc::DrdynvcClient
 
 #[allow(deprecated)]
 fn config(opts: Options) -> Result<conn::Config> {
-    let flags = PerformanceFlags::DISABLE_FULLWINDOWDRAG
-        | PerformanceFlags::DISABLE_MENUANIMATIONS
-        | PerformanceFlags::DISABLE_WALLPAPER
-        | PerformanceFlags::DISABLE_CURSOR_SHADOW;
+    let (connection_type, performance_flags) = experience(opts.profile);
     let codecs = client_codecs_capabilities(&[]).map_err(anyhow::Error::msg)?;
     Ok(conn::Config {
         desktop_size: first_size(opts.profile),
@@ -144,7 +158,7 @@ fn config(opts: Options) -> Result<conn::Config> {
         keyboard_subtype: 0,
         keyboard_functional_keys_count: 12,
         keyboard_layout: 0,
-        connection_type: ConnectionType::Autodetect,
+        connection_type,
         ime_file_name: String::new(),
         bitmap: Some(conn::BitmapConfig {
             lossy_compression: true,
@@ -173,7 +187,7 @@ fn config(opts: Options) -> Result<conn::Config> {
         enable_audio_capture: false,
         redirect_multiple_audio_devices: false,
         audio_playback_mode: None,
-        performance_flags: flags,
+        performance_flags,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
         dynamic_time_zone: None,
@@ -776,6 +790,26 @@ mod tests {
             serve(listener, id, protocol)
         );
         (result.err().expect("no real server here").to_string(), sent)
+    }
+
+    #[test]
+    fn slow_lines_ask_for_a_plain_desktop() {
+        let (line, flags) = experience(Profile::Slow);
+        assert_eq!(line, ConnectionType::BroadbandLow);
+        assert!(flags.contains(PerformanceFlags::DISABLE_WALLPAPER));
+        assert!(flags.contains(PerformanceFlags::DISABLE_FULLWINDOWDRAG));
+        for profile in [Profile::Slow, Profile::Balanced, Profile::Native] {
+            assert!(
+                experience(profile)
+                    .1
+                    .contains(PerformanceFlags::ENABLE_FONT_SMOOTHING)
+            );
+        }
+        assert!(
+            !experience(Profile::Native)
+                .1
+                .contains(PerformanceFlags::DISABLE_WALLPAPER)
+        );
     }
 
     #[test]
