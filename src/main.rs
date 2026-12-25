@@ -18,6 +18,7 @@ mod late;
 mod layout;
 #[cfg(any(windows, test))]
 mod native;
+mod sound;
 #[cfg(test)]
 mod tests;
 mod trust;
@@ -70,6 +71,9 @@ enum Command {
         /// Keep the clipboards of the two computers apart
         #[arg(long)]
         no_clipboard: bool,
+        /// Leave the sound of the other computer off
+        #[arg(long)]
+        no_sound: bool,
         #[arg(long, hide = true)]
         password_stdin: bool,
         /// Default 3389, or 3390 together with --pin (a shared BreezeRDP desktop)
@@ -169,6 +173,7 @@ fn main() -> Result<()> {
             fixed_size,
             reconnect,
             no_clipboard,
+            no_sound,
             password_stdin,
             port,
             user,
@@ -213,6 +218,7 @@ fn main() -> Result<()> {
                 password,
                 udp: true,
                 clipboard: !no_clipboard,
+                sound: !no_sound,
             };
             rt.block_on(Box::pin(viewer::open(options, fixed_size, reconnect)))
         }

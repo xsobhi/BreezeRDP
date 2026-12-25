@@ -27,6 +27,7 @@ ironrdp-displaycontrol = "0.12"
 ironrdp-egfx = "0.6"
 ironrdp-pdu = "0.12"
 ironrdp-rdpeudp = "0.1"
+ironrdp-rdpsnd = "0.12"
 ironrdp-rdpeudp-tokio = { version = "0.4", features = ["rustls-ring"] }
 ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-verifier"] }
 ironrdp-tokio = "0.14"
@@ -46,6 +47,7 @@ rand = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 ironrdp-egfx-native = "0.3"
+ironrdp-rdpsnd-native = "0.10"
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 ironrdp-cliprdr-native = "0.10"

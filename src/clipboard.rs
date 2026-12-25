@@ -748,6 +748,7 @@ mod tests {
                 profile: Profile::Native,
                 password: "secret".into(),
                 clipboard: true,
+                sound: false,
                 udp: false,
             };
             let mut session = Box::pin(client::connect(options)).await.unwrap();
@@ -838,7 +839,7 @@ mod tests {
         let at = listener.local_addr().unwrap();
         let remote = Fake::new(ToServer(None));
         let clipboard = Box::new(Factory(remote.clone()));
-        let mut server = server(at, at, &Desktop::default(), &id, Some(clipboard));
+        let mut server = server(at, at, &Desktop::default(), &id, Some(clipboard), None);
         let serve = async {
             let (tcp, _) = listener.accept().await.unwrap();
             let _ = server.run_connection(tcp).await;

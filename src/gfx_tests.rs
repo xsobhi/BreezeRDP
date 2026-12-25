@@ -11,7 +11,7 @@ use ironrdp_server::{
     CliprdrServerFactory, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
     EgfxServerMessage, GfxContext, GfxServerFactory, KeyboardEvent, MouseEvent, RdpServer,
     RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent,
-    ServerEventSender, ServerResult,
+    ServerEventSender, ServerResult, SoundServerFactory,
 };
 use std::{
     net::{SocketAddr, UdpSocket},
@@ -245,6 +245,7 @@ pub fn server(
     desktop: &Desktop,
     own: &auth::Identity,
     clipboard: Option<Box<dyn CliprdrServerFactory>>,
+    sound: Option<Box<dyn SoundServerFactory>>,
 ) -> RdpServer {
     let mut server = RdpServer::builder()
         .with_addr(at)
@@ -254,6 +255,7 @@ pub fn server(
         .with_gfx_factory(Some(Box::new(desktop.clone())))
         .with_udp_transport(udp)
         .with_cliprdr_factory(clipboard)
+        .with_sound_factory(sound)
         .build();
     server.set_credentials(Some(Credentials {
         username: "breeze".into(),
@@ -275,6 +277,7 @@ pub fn options(port: u16, own: &auth::Identity, udp: bool) -> client::Options {
         password: "secret".into(),
         udp,
         clipboard: false,
+        sound: false,
     }
 }
 
@@ -314,7 +317,7 @@ async fn scenario(line: Line) -> Result<()> {
     let elsewhere: SocketAddr = "127.0.0.1:0".parse()?;
     let desktop = Desktop::default();
     let udp = if sink.is_some() { elsewhere } else { at };
-    let mut server = server(at, udp, &desktop, &identity, None);
+    let mut server = server(at, udp, &desktop, &identity, None, None);
     let cut = Arc::new(AtomicBool::new(false));
     let door = TcpListener::bind("127.0.0.1:0").await?;
     let port = if line == Line::Cut { &door } else { &listener }
@@ -410,7 +413,7 @@ async fn lateness() {
             .unwrap();
         let listener = socket.listen(1).unwrap();
         let at = listener.local_addr().unwrap();
-        let mut server = server(at, at, &desktop, &own, None);
+        let mut server = server(at, at, &desktop, &own, None, None);
         let view = async {
             let mut session = Box::pin(client::connect(options(at.port(), &own, udp))).await?;
             let (mut late, mut next) = (Vec::new(), 0);
