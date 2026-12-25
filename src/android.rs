@@ -1,0 +1,208 @@
+//! JNI for `io.github.xsobhi.breezerdp.Native`: thin calls into `session.rs`.
+//! A handle is a boxed value that Kotlin frees once.
+use crate::{Desktop, Event, Input, Options, Profile, Question, readable};
+use crate::{Doubt, accept, probe};
+use jni::{
+    JNIEnv,
+    objects::{JClass, JObject, JObjectArray, JString},
+    sys::{JNIEnv as RawEnv, jboolean, jint, jlong, jobject},
+};
+use std::{ffi::c_void, path::PathBuf, time::Duration};
+
+#[repr(C)]
+#[derive(Default)]
+struct BitmapInfo {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: i32,
+    flags: u32,
+}
+
+#[link(name = "jnigraphics")]
+unsafe extern "C" {
+    fn AndroidBitmap_getInfo(env: *mut RawEnv, bitmap: jobject, info: *mut BitmapInfo) -> i32;
+    fn AndroidBitmap_lockPixels(env: *mut RawEnv, bitmap: jobject, pixels: *mut *mut c_void)
+    -> i32;
+    fn AndroidBitmap_unlockPixels(env: *mut RawEnv, bitmap: jobject) -> i32;
+}
+
+const RGBA_8888: i32 = 1;
+
+fn text(env: &mut JNIEnv, s: &JString) -> String {
+    env.get_string(s).map(Into::into).unwrap_or_default()
+}
+
+fn java<'a>(env: &mut JNIEnv<'a>, s: &str) -> JString<'a> {
+    env.new_string(s).unwrap_or_default()
+}
+
+/// SAFETY for every `handle`: it came from `open` and was not freed. Kotlin
+/// calls all of this from the main thread, except `event`, whose thread ends
+/// before `free`.
+unsafe fn desktop<'a>(handle: jlong) -> &'a Desktop {
+    unsafe { &*(handle as *const Desktop) }
+}
+
+macro_rules! export {
+    ($name:ident ($env:ident $(, $arg:ident : $kind:ty)*) $(-> $out:ty)? $body:block) => {
+        #[unsafe(no_mangle)]
+        pub extern "system" fn $name<'a>(
+            #[allow(unused_mut, unused_variables)] mut $env: JNIEnv<'a>,
+            _: JClass<'a>
+            $(, $arg: $kind)*
+        ) $(-> $out)? $body
+    };
+}
+
+// Null: nothing to ask. Otherwise the question's handle and texts.
+export!(Java_io_github_xsobhi_breezerdp_Native_probe(env, host: JString<'a>, port: jint, trusted: JString<'a>) -> JObjectArray<'a> {
+    let (host, trusted) = (text(&mut env, &host), PathBuf::from(text(&mut env, &trusted)));
+    let question = match probe(&host, port as u16, &trusted) {
+        Ok(Some(question)) => question,
+        Ok(None) => return JObjectArray::default(),
+        Err(e) => {
+            let _ = env.throw_new("java/io/IOException", e.to_string());
+            return JObjectArray::default();
+        }
+    };
+    let seen = &question.seen.certificate;
+    let old = match &question.doubt {
+        Doubt::Changed(old) => readable(old),
+        _ => String::new(),
+    };
+    let mut list = vec![
+        String::new(),
+        question.title().into(),
+        if question.is_warning() { "1".into() } else { String::new() },
+        question.address.clone(),
+        seen.name.clone(),
+        seen.issuer.clone(),
+        format!("{} – {}", seen.from, seen.until),
+        readable(&seen.pin),
+        old,
+    ];
+    list.extend(question.explain().into_iter().map(String::from));
+    list[0] = (Box::into_raw(Box::new(question)) as jlong).to_string();
+    let Ok(array) = env.new_object_array(list.len() as i32, "java/lang/String", JObject::null()) else {
+        return JObjectArray::default();
+    };
+    for (i, item) in list.iter().enumerate() {
+        let item = java(&mut env, item);
+        let _ = env.set_object_array_element(&array, i as i32, item);
+    }
+    array
+});
+
+// Takes the question back: saves the yes, or only frees it.
+export!(Java_io_github_xsobhi_breezerdp_Native_answer(env, question: jlong, yes: jboolean, trusted: JString<'a>) {
+    // SAFETY: from `probe`, answered once.
+    let question = unsafe { Box::from_raw(question as *mut Question) };
+    let trusted = PathBuf::from(text(&mut env, &trusted));
+    if yes != 0 && let Err(e) = accept(&question, &trusted) {
+        let _ = env.throw_new("java/io/IOException", e.to_string());
+    }
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_open(env, host: JString<'a>, port: jint, user: JString<'a>, domain: JString<'a>, password: JString<'a>, profile: jint, trusted: JString<'a>) -> jlong {
+    let domain = Some(text(&mut env, &domain)).filter(|d| !d.is_empty());
+    let options = Options {
+        host: text(&mut env, &host),
+        port: port as u16,
+        user: text(&mut env, &user),
+        domain,
+        pin: None,
+        profile: match profile {
+            0 => Profile::Slow,
+            2 => Profile::Native,
+            _ => Profile::Balanced,
+        },
+        password: text(&mut env, &password),
+        udp: true,
+    };
+    let trusted = PathBuf::from(text(&mut env, &trusted));
+    Box::into_raw(Box::new(Desktop::open(options, trusted))) as jlong
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_event(env, handle: jlong, wait: jint) -> JString<'a> {
+    let event = unsafe { desktop(handle) }.event(Duration::from_millis(wait.max(0) as u64));
+    let words = match event {
+        None => return JString::default(),
+        Some(Event::Size(w, h)) => format!("size {w} {h}"),
+        Some(Event::Changed) => "changed".into(),
+        Some(Event::Reconnecting(n)) => format!("reconnecting {n}"),
+        Some(Event::Closed(why)) => format!("closed {why}"),
+    };
+    java(&mut env, &words)
+});
+
+// Copy what changed into an ARGB_8888 bitmap of the desktop's size.
+export!(Java_io_github_xsobhi_breezerdp_Native_draw(env, handle: jlong, bitmap: JObject<'a>, whole: jboolean) -> jboolean {
+    let raw = env.get_raw();
+    let target = bitmap.as_raw();
+    let mut info = BitmapInfo::default();
+    // SAFETY: `bitmap` is a live Bitmap for the length of this call.
+    if unsafe { AndroidBitmap_getInfo(raw, target, &mut info) } != 0 || info.format != RGBA_8888 {
+        return 0;
+    }
+    unsafe { desktop(handle) }.frame(|frame| {
+        if (info.width as usize, info.height as usize) != (frame.width, frame.height) {
+            return 0;
+        }
+        let Some([mut l, mut t, mut r, mut b]) = frame.dirty.take().or((whole != 0).then_some([0; 4])) else {
+            return 0;
+        };
+        if whole != 0 {
+            [l, t, r, b] = [0, 0, frame.width, frame.height];
+        }
+        let mut pixels = std::ptr::null_mut();
+        if unsafe { AndroidBitmap_lockPixels(raw, target, &mut pixels) } != 0 {
+            return 0;
+        }
+        for y in t..b {
+            let from = &frame.pixels[(y * frame.width + l) * 4..(y * frame.width + r) * 4];
+            // SAFETY: the sizes match, and `stride` is the length of a bitmap row.
+            unsafe {
+                let to = pixels.cast::<u8>().add(y * info.stride as usize + l * 4);
+                std::ptr::copy_nonoverlapping(from.as_ptr(), to, from.len());
+            }
+        }
+        unsafe { AndroidBitmap_unlockPixels(raw, target) };
+        1
+    })
+});
+
+// kind: 0 pointer to (a, b), 1 button a down b, 2 wheel vertical a units b,
+// 3 key a down b, 4 release all.
+export!(Java_io_github_xsobhi_breezerdp_Native_input(env, handle: jlong, kind: jint, a: jint, b: jint) {
+    let input = match kind {
+        0 => Input::Move(a.clamp(0, 0xffff) as u16, b.clamp(0, 0xffff) as u16),
+        1 => Input::Button(a as u8, b != 0),
+        2 => Input::Wheel(a != 0, b as i16),
+        3 => Input::Key(a as u16, b != 0),
+        _ => Input::ReleaseAll,
+    };
+    unsafe { desktop(handle) }.input(input);
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_type(env, handle: jlong, typed: JString<'a>, keys: jboolean) {
+    let typed = text(&mut env, &typed);
+    unsafe { desktop(handle) }.input(Input::Text(typed, keys != 0));
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_resize(env, handle: jlong, width: jint, height: jint, scale: jint) {
+    unsafe { desktop(handle) }.resize(width as u32, height as u32, scale as u32);
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_reconnect(env, handle: jlong) {
+    unsafe { desktop(handle) }.reconnect();
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_close(env, handle: jlong) {
+    unsafe { desktop(handle) }.close();
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_free(env, handle: jlong) {
+    // SAFETY: from `open`, freed once.
+    drop(unsafe { Box::from_raw(handle as *mut Desktop) });
+});

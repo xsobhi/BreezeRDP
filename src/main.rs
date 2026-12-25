@@ -13,6 +13,7 @@ mod input;
 mod layout;
 #[cfg(any(windows, test))]
 mod native;
+mod profile;
 #[cfg(test)]
 mod tests;
 mod trust;
@@ -20,7 +21,8 @@ mod udp;
 mod viewer;
 
 use anyhow::{Result, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
+use profile::Profile;
 use std::net::SocketAddr;
 
 #[derive(Parser)]
@@ -84,30 +86,6 @@ enum Command {
         #[arg(long)]
         roundtrip: bool,
     },
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum, Default)]
-enum Profile {
-    Slow,
-    #[default]
-    Balanced,
-    Native,
-}
-impl Profile {
-    fn width(self) -> u32 {
-        match self {
-            Self::Slow => 1024,
-            Self::Balanced => 1600,
-            Self::Native => 4096,
-        }
-    }
-    fn fps(self) -> u32 {
-        match self {
-            Self::Slow => 12,
-            Self::Balanced => 25,
-            Self::Native => 45,
-        }
-    }
 }
 
 fn main() -> Result<()> {

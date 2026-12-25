@@ -234,6 +234,22 @@ impl std::fmt::Display for SocketOpen {
     }
 }
 
+/// The line dropped, as opposed to the computer or the sign-in saying no.
+pub fn interrupted(error: &anyhow::Error) -> bool {
+    use std::io::{Error, ErrorKind::*};
+    error.downcast_ref::<Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            UnexpectedEof
+                | ConnectionAborted
+                | ConnectionReset
+                | BrokenPipe
+                | TimedOut
+                | NotConnected
+        )
+    })
+}
+
 pub struct Session {
     activation: conn::connection_activation::ConnectionActivationFactory,
     refresh: bool,
@@ -830,7 +846,17 @@ impl Session {
     }
 
     pub async fn resize(&mut self, width: u32, height: u32) -> Result<bool> {
-        let Some(batch) = self.stage.prepare_resize(width, height, None, None) else {
+        self.resize_scaled(width, height, None).await
+    }
+
+    /// `scale` in percent, for servers that enlarge their desktop themselves.
+    pub async fn resize_scaled(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: Option<u32>,
+    ) -> Result<bool> {
+        let Some(batch) = self.stage.prepare_resize(width, height, scale, None) else {
             return Ok(false);
         };
         self.send_channel(batch?).await?;
@@ -909,6 +935,17 @@ mod tests {
             serve(listener, id, protocol)
         );
         (result.err().expect("no real server here").to_string(), sent)
+    }
+
+    #[test]
+    fn retry_only_on_transport_loss() {
+        assert!(interrupted(
+            &std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()
+        ));
+        assert!(!interrupted(&anyhow::anyhow!("Server closed the session")));
+        assert!(!interrupted(
+            &std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()
+        ));
     }
 
     #[test]

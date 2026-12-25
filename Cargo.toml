@@ -13,10 +13,6 @@ wgc = ["xcap/wgc"]
 anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4.5", features = ["derive"] }
-enigo = "0.6"
-egui = { version = "0.34", default-features = false, features = ["default_fonts"] }
-egui-winit = { version = "0.34", default-features = false, features = ["clipboard"] }
-egui_software_backend = "0.0.3"
 zeroize = "1.9"
 ironrdp-server = { version = "0.15", default-features = false, features = ["rayon", "nscodec", "rustls-ring"] }
 ironrdp-connector = "0.14"
@@ -31,17 +27,33 @@ ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-v
 ironrdp-tokio = "0.14"
 ironrdp-session = "0.15"
 ironrdp-input = "0.10"
-minifb = "0.28"
 rcgen = "0.14"
-rpassword = "7"
 rustls-native-certs = "0.8"
 sha2 = "0.10"
 x509-cert = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-xcap = "0.11"
 
 rand = "0.9"
+
+# The library is the connection core alone; the Android app loads it
+# (`cargo rustc --lib --crate-type cdylib`).
+[lib]
+name = "breezecore"
+path = "src/lib.rs"
+
+# Windows, sharing and capture: not part of the Android library.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+enigo = "0.6"
+egui = { version = "0.34", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.34", default-features = false, features = ["clipboard"] }
+egui_software_backend = "0.0.3"
+minifb = "0.28"
+rpassword = "7"
+xcap = "0.11"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
 
 [target.'cfg(windows)'.dependencies]
 ironrdp-egfx-native = "0.3"

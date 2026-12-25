@@ -1,5 +1,5 @@
 use crate::Profile;
-use crate::client::{self, Options, Session};
+use crate::client::{self, Options, Session, interrupted};
 use anyhow::Result;
 use ironrdp_input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::geometry::InclusiveRectangle;
@@ -243,21 +243,6 @@ impl Damage {
     }
 }
 
-fn interrupted(error: &anyhow::Error) -> bool {
-    use std::io::{Error, ErrorKind::*};
-    error.downcast_ref::<Error>().is_some_and(|e| {
-        matches!(
-            e.kind(),
-            UnexpectedEof
-                | ConnectionAborted
-                | ConnectionReset
-                | BrokenPipe
-                | TimedOut
-                | NotConnected
-        )
-    })
-}
-
 pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Result<()> {
     let profile = options.profile;
     // Kept for the whole session: a lost UDP channel means signing in again.
@@ -418,17 +403,6 @@ async fn show(
     }
     let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
     Ok(())
-}
-
-#[test]
-fn retry_only_on_transport_loss() {
-    assert!(interrupted(
-        &std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()
-    ));
-    assert!(!interrupted(&anyhow::anyhow!("Server closed the session")));
-    assert!(!interrupted(
-        &std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()
-    ));
 }
 
 #[test]
