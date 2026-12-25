@@ -19,6 +19,10 @@ mod layout;
 #[cfg(any(windows, test))]
 mod native;
 mod profile;
+// The library's session API, here for its tests.
+#[cfg(test)]
+#[allow(dead_code)]
+mod session;
 #[cfg(test)]
 mod tests;
 mod trust;

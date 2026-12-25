@@ -33,13 +33,16 @@ class FakeNative {
     companion object {
         val sent = mutableListOf<String>()
         @Volatile var events = ArrayDeque<String>()
+        @Volatile var current = 0L
     }
 
     @Implementation fun probe(host: String, port: Int, trusted: String): Array<String>? = null
 
-    @Implementation fun open(host: String, port: Int, user: String, domain: String, password: String, profile: Int, trusted: String) = 1L
+    @Implementation fun open(host: String, port: Int, user: String, domain: String, password: String, profile: Int, trusted: String) = ++current
 
     @Implementation fun event(handle: Long, waitMs: Int): String? {
+        // The threads of earlier tests end, and take nothing from this one.
+        if (handle != current) return "closed "
         synchronized(sent) { events.removeFirstOrNull() }?.let { return it }
         Thread.sleep(20)
         return null
@@ -68,6 +71,7 @@ class ScreensTest {
 
     @Before fun clear() {
         FakeNative.sent.clear()
+        FakeNative.current++ // before the events: threads of earlier tests must not take them
         FakeNative.events = ArrayDeque(listOf("size 1600 900", "changed"))
     }
 

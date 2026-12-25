@@ -40,11 +40,13 @@ fun keyPanel(context: Context, sticky: Sticky, press: (List<Int>) -> Unit): View
 @SuppressLint("ClickableViewAccessibility")
 fun bar(context: Context, buttons: List<Button>): View = context.run {
     val box = LinearLayout(this)
+    val narrow = resources.configuration.screenWidthDp < 640
     // All in sight on any phone: two rows where one would not fit.
     val items = GridLayout(this).apply {
-        columnCount = if (resources.configuration.screenWidthDp < 640) 4 else buttons.size
+        columnCount = if (narrow) 4 else buttons.size
         buttons.forEach {
-            it.textSize = 12f
+            it.textSize = 11f
+            it.maxLines = 1
             it.setPadding(dp(2), 0, dp(2), 0)
             addView(it, GridLayout.LayoutParams().apply {
                 width = 0
@@ -78,7 +80,11 @@ fun bar(context: Context, buttons: List<Button>): View = context.run {
     }
     box.apply {
         setBackgroundResource(android.R.drawable.dialog_holo_dark_frame)
-        addView(column(handle, fold), LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT))
+        // Stacked beside two rows, side by side before one.
+        val grip = column(handle, fold)
+        if (!narrow) grip.orientation = LinearLayout.HORIZONTAL
+        if (!narrow) listOf(handle, fold).forEach { it.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)) }
+        addView(grip, LinearLayout.LayoutParams(dp(if (narrow) 48 else 96), ViewGroup.LayoutParams.WRAP_CONTENT))
         addView(items, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
     }
 }

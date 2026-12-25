@@ -42,6 +42,9 @@ rand = "0.9"
 [lib]
 name = "breezecore"
 path = "src/lib.rs"
+# The shared tests belong to the program, which has every module they use.
+test = false
+doctest = false
 
 # Windows, sharing and capture: not part of the Android library.
 [target.'cfg(not(target_os = "android"))'.dependencies]
