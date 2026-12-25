@@ -52,6 +52,8 @@ pub struct Options {
     /// Offer the computer to send the desktop over UDP.
     pub udp: bool,
     pub clipboard: bool,
+    /// Play the computer's sound here.
+    pub sound: bool,
 }
 
 fn first_size(profile: Profile) -> conn::DesktopSize {
@@ -202,7 +204,7 @@ fn config(opts: Options) -> Result<conn::Config> {
         request_data: None,
         // Servers without NLA open the session directly instead of asking again.
         autologon: true,
-        enable_audio_playback: false,
+        enable_audio_playback: opts.sound,
         enable_audio_capture: false,
         redirect_multiple_audio_devices: false,
         audio_playback_mode: None,
@@ -347,8 +349,13 @@ async fn negotiate(
         .and_then(|opened| opened.map_err(anyhow::Error::from))
         .context(SocketOpen)?;
     tcp.set_nodelay(true)?;
+    let sound = options.sound;
     let mut machine = ClientConnector::new(config(options)?, tcp.local_addr()?)
         .with_static_channel(channels.await?);
+    if sound {
+        let speaker = Box::new(crate::speaker::Speaker::default());
+        machine.attach_static_channel(ironrdp_rdpsnd::client::Rdpsnd::new(speaker));
+    }
     if let Some(clipboard) = clipboard {
         machine.attach_static_channel(clipboard);
     }
@@ -394,6 +401,7 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
             password: String::new(),
             udp: false,
             clipboard: false,
+            sound: false,
         };
         let none = async { Ok(ironrdp_dvc::DrdynvcClient::new()) };
         let (tcp, _, _, nla) = negotiate(options, none, None).await?;
@@ -1011,6 +1019,7 @@ mod tests {
             password: "secret".into(),
             udp: true,
             clipboard: false,
+            sound: false,
         };
         let list = Store::load(store.path().into());
         let (result, (_, sent)) = tokio::join!(

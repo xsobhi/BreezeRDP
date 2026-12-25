@@ -12,13 +12,17 @@ mod fullscreen;
 mod gfx_tests;
 mod host;
 // The viewer on Windows gets scancodes from the system instead of `scan`.
+mod adpcm;
 #[cfg_attr(windows, allow(dead_code))]
 mod input;
 mod late;
 mod layout;
 #[cfg(any(windows, test))]
 mod native;
+#[allow(dead_code)]
+mod phone;
 mod profile;
+mod speaker;
 // The library's session API, here for its tests.
 #[cfg(test)]
 #[allow(dead_code)]
@@ -195,6 +199,7 @@ fn main() -> Result<()> {
                 password,
                 udp: true,
                 clipboard: !no_clipboard,
+                sound: profile != Profile::Slow,
             };
             rt.block_on(Box::pin(viewer::open(options, fixed_size, reconnect)))
         }

@@ -106,6 +106,8 @@ export!(Java_io_github_xsobhi_breezerdp_Native_answer(env, question: jlong, yes:
 
 export!(Java_io_github_xsobhi_breezerdp_Native_open(env, host: JString<'a>, port: jint, user: JString<'a>, domain: JString<'a>, password: JString<'a>, profile: jint, trusted: JString<'a>) -> jlong {
     let domain = Some(text(&mut env, &domain)).filter(|d| !d.is_empty());
+    let trusted = PathBuf::from(text(&mut env, &trusted));
+    record_panics(trusted.with_file_name("crash.txt"));
     let options = Options {
         host: text(&mut env, &host),
         port: port as u16,
@@ -119,10 +121,10 @@ export!(Java_io_github_xsobhi_breezerdp_Native_open(env, host: JString<'a>, port
         },
         password: text(&mut env, &password),
         udp: true,
-        // shortcut: no clipboard sync yet, needs an Android backend in clipboard.rs.
-        clipboard: false,
+        clipboard: true,
+        // Sound costs about 180 kbit/s: not on a slow line.
+        sound: profile != 0,
     };
-    let trusted = PathBuf::from(text(&mut env, &trusted));
     Box::into_raw(Box::new(Desktop::open(options, trusted))) as jlong
 });
 
@@ -133,6 +135,7 @@ export!(Java_io_github_xsobhi_breezerdp_Native_event(env, handle: jlong, wait: j
         Some(Event::Size(w, h)) => format!("size {w} {h}"),
         Some(Event::Changed) => "changed".into(),
         Some(Event::Reconnecting(n)) => format!("reconnecting {n}"),
+        Some(Event::Clipboard) => "clipboard".into(),
         Some(Event::Closed(why)) => format!("closed {why}"),
     };
     java(&mut env, &words)
@@ -208,3 +211,28 @@ export!(Java_io_github_xsobhi_breezerdp_Native_free(env, handle: jlong) {
     // SAFETY: from `open`, freed once.
     drop(unsafe { Box::from_raw(handle as *mut Desktop) });
 });
+
+export!(Java_io_github_xsobhi_breezerdp_Native_setClipboard(env, handle: jlong, copied: JString<'a>) {
+    let copied = text(&mut env, &copied);
+    unsafe { desktop(handle) }.set_clipboard(copied);
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_takeClipboard(env, handle: jlong) -> JString<'a> {
+    let copied = unsafe { desktop(handle) }.take_clipboard().unwrap_or_default();
+    java(&mut env, &copied)
+});
+
+/// Where the core failed, for the person to photograph. The message is left
+/// out: it could hold an address or a name.
+fn record_panics(file: PathBuf) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(move |panic| {
+            let at = panic
+                .location()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let _ = std::fs::write(&file, format!("Core failed at {at}\n"));
+        }));
+    });
+}

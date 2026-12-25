@@ -28,7 +28,8 @@ fn main() -> anyhow::Result<()> {
         profile: Profile::Balanced,
         password,
         udp: true,
-        clipboard: false,
+        clipboard: true,
+        sound: true,
     };
     let desktop = std::sync::Arc::new(Desktop::open(options, trusted));
     let watched = desktop.clone();
@@ -36,6 +37,9 @@ fn main() -> anyhow::Result<()> {
         loop {
             match watched.event(Duration::from_secs(1)) {
                 Some(Event::Changed) => watched.frame(|f| f.dirty = None),
+                Some(Event::Clipboard) => {
+                    println!("copied: {:?}", watched.take_clipboard().unwrap_or_default());
+                }
                 Some(Event::Closed(why)) => return println!("closed: {why}"),
                 Some(event) => println!("{event:?}"),
                 None => {}
@@ -53,6 +57,7 @@ fn main() -> anyhow::Result<()> {
             "wheel" => desktop.input(Input::Wheel(n() != 0, n() as i16)),
             "key" => desktop.input(Input::Key(n() as u16, n() != 0)),
             "text" => desktop.input(Input::Text(rest.into(), false)),
+            "copy" => desktop.set_clipboard(rest.into()),
             "resize" => desktop.resize(n() as u32, n() as u32, n() as u32),
             "reconnect" => desktop.reconnect(),
             "sleep" => std::thread::sleep(Duration::from_millis(n() as u64)),

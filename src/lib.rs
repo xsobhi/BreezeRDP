@@ -5,14 +5,17 @@
 // The library uses part of what the program needs.
 #![allow(dead_code)]
 
+mod adpcm;
 #[cfg(target_os = "android")]
 mod android;
 mod auth;
 mod client;
 mod clipboard;
 mod late;
+mod phone;
 mod profile;
 mod session;
+mod speaker;
 mod trust;
 mod udp;
 

@@ -44,6 +44,7 @@ async fn run() -> Result<()> {
         domain: None,
         udp: false,
         clipboard: false,
+        sound: false,
     };
     let started = Instant::now();
     let host = async {

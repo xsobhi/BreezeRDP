@@ -275,6 +275,7 @@ pub fn options(port: u16, own: &auth::Identity, udp: bool) -> client::Options {
         password: "secret".into(),
         udp,
         clipboard: false,
+        sound: false,
     }
 }
 

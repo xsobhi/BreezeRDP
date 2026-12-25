@@ -2,6 +2,7 @@
 //! pixels come out. The Android app and `examples/drive.rs` use this.
 use crate::{
     client::{self, Options, Session, interrupted, lost_udp},
+    phone::Phone,
     trust::{self, Question, Store},
 };
 use anyhow::{Result, anyhow};
@@ -45,6 +46,8 @@ pub enum Event {
     Changed,
     /// The line dropped: attempt 1 to 3.
     Reconnecting(u32),
+    /// The computer copied text: [`Desktop::take_clipboard`].
+    Clipboard,
     /// The end. Empty when this side asked for it.
     Closed(String),
 }
@@ -120,6 +123,7 @@ pub struct Desktop {
     commands: UnboundedSender<Command>,
     events: Mutex<mpsc::Receiver<Event>>,
     frame: Arc<Mutex<Frame>>,
+    phone: Phone,
 }
 
 impl Desktop {
@@ -130,12 +134,17 @@ impl Desktop {
         let (outbox, events) = mpsc::channel();
         let frame = Arc::new(Mutex::new(Frame::default()));
         let shared = frame.clone();
+        let phone = Phone::default();
+        let clipboard = phone.clone();
         std::thread::spawn(move || {
+            clipboard.attach();
             let worker = Worker {
                 events: outbox.clone(),
                 frame: shared,
                 size: None,
                 keys_only: false,
+                phone: clipboard,
+                told: false,
             };
             let end = runtime().and_then(|rt| rt.block_on(worker.run(options, trusted, inbox)));
             let words = end.err().map_or(String::new(), |e| e.to_string());
@@ -145,7 +154,17 @@ impl Desktop {
             commands,
             events: Mutex::new(events),
             frame,
+            phone,
         }
+    }
+
+    /// The text this side's clipboard holds now.
+    pub fn set_clipboard(&self, text: String) {
+        self.phone.set(text);
+    }
+
+    pub fn take_clipboard(&self) -> Option<String> {
+        self.phone.take()
     }
 
     /// Waits up to `wait` for the next event.
@@ -199,6 +218,9 @@ struct Worker {
     size: Option<(u32, u32, u32)>,
     /// xrdp before 0.10.2 drops Unicode input. It is also the server without NLA.
     keys_only: bool,
+    phone: Phone,
+    /// The front end was told about text that waits for it.
+    told: bool,
 }
 
 impl Worker {
@@ -294,6 +316,8 @@ impl Worker {
         self.paint(&session.image, None);
         // The server offers resizing a moment after sign-in, or never.
         let mut retry = self.size.map(|_| (Instant::now(), 0));
+        // The clipboard channel is served on the clock, in small parts.
+        let mut clipboard = tokio::time::interval(Duration::from_millis(50));
         loop {
             let due = retry.map_or_else(Instant::now, |(at, _)| at);
             tokio::select! {
@@ -334,6 +358,13 @@ impl Worker {
                         }
                     }
                 },
+                _ = clipboard.tick() => {
+                    session.clipboard().await?;
+                    if self.phone.arrived() && !self.told {
+                        self.send(Event::Clipboard);
+                    }
+                    self.told = self.phone.arrived();
+                }
                 _ = sleep_until(due), if retry.is_some() => {
                     let (w, h, s) = self.size.ok_or_else(|| anyhow!("No size"))?;
                     let (_, tries) = retry.take().unwrap_or((due, 0));

@@ -250,14 +250,20 @@ pub struct Clipboard {
     channel: Arc<Channel>,
     queue: Queue,
     /// Connects to the clipboard of this computer until it is dropped.
-    _system: system::Guard,
+    _system: Option<system::Guard>,
 }
 
 impl Clipboard {
     pub fn start() -> Result<(Self, Box<dyn CliprdrBackend>)> {
         let (sender, messages) = unbounded_channel();
-        let (guard, system) =
-            system::start(Proxy(sender)).context("The clipboard is not shared")?;
+        let (guard, system) = match crate::phone::current() {
+            Some(phone) => (None, phone.backend(Proxy(sender))),
+            None => {
+                let (guard, system) =
+                    system::start(Proxy(sender)).context("The clipboard is not shared")?;
+                (Some(guard), system)
+            }
+        };
         let channel = Arc::<Channel>::default();
         let backend = Between {
             channel: channel.clone(),
@@ -748,6 +754,7 @@ mod tests {
                 profile: Profile::Native,
                 password: "secret".into(),
                 clipboard: true,
+                sound: false,
                 udp: false,
             };
             let mut session = Box::pin(client::connect(options)).await.unwrap();

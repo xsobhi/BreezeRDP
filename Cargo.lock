@@ -534,6 +534,7 @@ dependencies = [
  "ironrdp-pdu",
  "ironrdp-rdpeudp",
  "ironrdp-rdpeudp-tokio",
+ "ironrdp-rdpsnd",
  "ironrdp-server",
  "ironrdp-session",
  "ironrdp-svc",
