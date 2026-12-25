@@ -349,7 +349,7 @@ async fn scenario(line: Line) -> Result<()> {
                     Err(e) => break e,
                 }
             };
-            ensure!(viewer::lost_udp(&session, &lost), "{lost:#}");
+            ensure!(client::lost_udp(&session, &lost), "{lost:#}");
             return Ok(());
         }
         session.close().await

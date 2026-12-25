@@ -94,7 +94,11 @@ class ScreensTest {
         val computer = Computer(name = "Office", host = "pc.example", user = "alex")
         Target.next = Target(computer, "secret")
         val activity = Robolectric.buildActivity(DesktopActivity::class.java).setup().get()
+        // The events come on a thread of their own, slow under emulation.
+        repeat(100) { if (FakeNative.events.isNotEmpty()) Thread.sleep(50) }
         idle()
+        assertTrue(all(activity.window.decorView).filterIsInstance<TextView>()
+            .none { it.text.toString() == "Connecting…" && it.visibility == View.VISIBLE })
         return activity
     }
 

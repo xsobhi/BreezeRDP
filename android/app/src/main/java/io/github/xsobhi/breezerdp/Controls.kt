@@ -7,6 +7,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.GridLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 
@@ -39,7 +40,18 @@ fun keyPanel(context: Context, sticky: Sticky, press: (List<Int>) -> Unit): View
 @SuppressLint("ClickableViewAccessibility")
 fun bar(context: Context, buttons: List<Button>): View = context.run {
     val box = LinearLayout(this)
-    val items = strip(buttons)
+    // All in sight on any phone: two rows where one would not fit.
+    val items = GridLayout(this).apply {
+        columnCount = if (resources.configuration.screenWidthDp < 640) 4 else buttons.size
+        buttons.forEach {
+            it.textSize = 12f
+            it.setPadding(dp(2), 0, dp(2), 0)
+            addView(it, GridLayout.LayoutParams().apply {
+                width = 0
+                columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+            })
+        }
+    }
     val handle = button("⠿") {}.apply { contentDescription = getString(R.string.move_bar) }
     val fold = button("‹") {
         val folded = items.visibility == View.VISIBLE
@@ -47,6 +59,8 @@ fun bar(context: Context, buttons: List<Button>): View = context.run {
         it.text = if (folded) "›" else "‹"
         it.contentDescription = getString(if (folded) R.string.unfold_bar else R.string.fold_bar)
     }.apply { contentDescription = getString(R.string.fold_bar); tag = "fold" }
+    handle.setTextColor(Color.WHITE)
+    fold.setTextColor(Color.WHITE)
     var fromX = 0f
     var fromY = 0f
     handle.setOnTouchListener { _, event ->
@@ -64,8 +78,7 @@ fun bar(context: Context, buttons: List<Button>): View = context.run {
     }
     box.apply {
         setBackgroundResource(android.R.drawable.dialog_holo_dark_frame)
-        addView(handle)
-        addView(fold)
+        addView(column(handle, fold), LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT))
         addView(items, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
     }
 }
