@@ -116,7 +116,7 @@ breezerdp connect workstation.example.net --user alice --domain EXAMPLE
 
 Automatic redirects to another server are disabled.
 
-The viewer and host have been tested together, and the viewer signed in to a private xrdp 0.9.24 and to FreeRDP's shadow server 3.33 (TLS) with drawing and input checked. UDP was tested only against IronRDP's own server. With Microsoft's service, only negotiation and the certificate step were tested, so its graphics, H.264 and UDP are untested here. Full interactive sessions with that service and third-party clients still need interoperability testing.
+The viewer and host have been tested together, and the viewer signed in to a private xrdp 0.9.24 and to FreeRDP's shadow server 3.33 (TLS) with drawing and input checked. UDP and H.264 were tested only against IronRDP's own server, H.264 with a single small picture. With Microsoft's service, only negotiation and the certificate step were tested, so its graphics and UDP are untested here. Full interactive sessions with that service and third-party clients still need interoperability testing.
 
 ## Getting a build
 

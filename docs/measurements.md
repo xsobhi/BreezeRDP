@@ -25,6 +25,45 @@ Relevant protocol references include Microsoft's [connection sequence](https://l
 4. The host requests network measurements once a second. When the client supports them, observed bandwidth and the difference between current and minimum round-trip time influence capture frequency, rectangle width and pacing. A 65 ms rise above the minimum reduces the target rate by one third. This threshold is a starting point for testing.
 5. The viewer processes incoming RDP traffic and submits mouse and key events separately from image updates. It sends key and button releases when the window loses focus. The server discards input in view-only mode.
 
+## Graphics pipeline in the 0.5.0 viewer
+
+Viewer 0.4.0 (drawing orders and RemoteFX, no graphics pipeline) against viewer 0.5.0, both with `--profile slow`. The server is the development version of the Linux host for the next release, which sends its screen through the graphics pipeline when the viewer offers it. The remote screen is 1280×720: a blue desktop with thin diagonal lines, a line of text and a gray box. "Window" is a 640×460 white window with 26 lines of text that opens and closes on a key.
+
+The line is Linux netem on the loopback device of a private network namespace, with a queue for each direction, 1500-byte packets and no segmentation offload. Bytes are what the server side sent, including TCP, IP and Ethernet headers. Times are taken from the screens: from the password, or from pressing the key with xdotool, until every pixel in the viewer's window is within 45 of 255 of the server's screen. They include 20 to 50 ms for the key press and the screenshot. Medians of three runs, on a machine that was busy with other work.
+
+| | 0.4.0, 512 kbit/s, 100 ms | 0.5.0, 512 kbit/s, 100 ms | 0.4.0, 2 Mbit/s, 150 ms, 1 % loss | 0.5.0, 2 Mbit/s, 150 ms, 1 % loss |
+| --- | ---: | ---: | ---: | ---: |
+| First full picture | 7.6 s | 3.4 s | 3.6 s | 3.4 s |
+| Bytes until then | 396,926 | 57,004 | 395,944 | 54,793 |
+| Key to a changed 200×100 box | 249 ms | 212 ms | 282 ms | 265 ms |
+| Bytes for that | 3,035 | 747 | 2,750 | 727 |
+| Window opens, first time | 15.9 s | 0.9 s | 15.3 s | 0.5 s |
+| Bytes for that | 257,873 | 25,107 | 258,155 | 25,100 |
+| Window opens, second time | 16.4 s | 0.2 s | 16.9 s | 0.2 s |
+| Bytes for that | 257,919 | 2,323 | 258,349 | 2,386 |
+| Largest difference after settling | 42 of 255 | 0 | 42 of 255 | 0 |
+
+Most of the gain comes from the two ends working together: exact text and fills instead of RemoteFX tiles, and the picture cache when something comes back. The host also paces the older path on purpose, so its 15 seconds do not show what the line could carry.
+
+**Other servers gain little or nothing.** One run each on the same lines:
+
+- xrdp 0.9.24 with xorgxrdp has no graphics pipeline. Both viewers used the older path: 277 KB for the first picture, 163 to 191 ms from key to box at 512 kbit/s, and every pixel exact in both.
+- FreeRDP's shadow server 3.33 sends whole RemoteFX tiles either way: about 403 KB before and 415 KB after for the first picture. At 2 Mbit/s with loss the single 0.5.0 run was slower (7.9 s against 4.4 s to the first picture). One run each does not tell whether that is chance.
+
+Decoding was compared with FreeRDP's own client on the same server and picture. RemoteFX and progressive pictures differ by at most 1 of 255 between the two clients. Planar and uncompressed pictures are exact.
+
+**UDP against TCP.** The test `gfx_tests::lateness` sends ten small noise pictures a second from IronRDP's own server and times each one until it is decoded. The range covers three runs of 150 pictures, four for the heavy load.
+
+| Median ms late (95 % value) | TCP | UDP |
+| --- | ---: | ---: |
+| Light load, 512 kbit/s, 100 ms | 145 (199 to 202) | 93 (97 to 99) |
+| Light load, 2 Mbit/s, 150 ms, 1 % loss | 161 to 170 (191 to 332) | 86 (235 to 334) |
+| About 540 kbit/s of pictures, 2 Mbit/s, 150 ms, 1 % loss | 180 to 251 (244 to 659) | 325 to 596 (753 to 1179) |
+
+UDP is faster for small changes and slower when much is sent over a line that loses packets. The sender decides how fast it goes on after a loss, so this says something about IronRDP's server, not about Windows. When UDP was cut in a running session, the viewer was back on TCP after 14 seconds (one run).
+
+H.264 was tested on Windows 10 with one small picture through the graphics channel, over TCP and UDP. Not measured: Windows servers, H.264 speed, a real slow line, video, and scrolling.
+
 ## Startup pacing and interactive latency in 0.2.0
 
 A Windows x64 release build ran each case five times with the test process restricted to one logical CPU and one Rayon worker. Both cases used the same synthetic 1024×576 desktop, 512 kbit/s FIFO link with 50 ms propagation each way, and a 48×16 update. A key release received at the server triggers the edit. The client times from submitting the key events to decoding the updated pixel.

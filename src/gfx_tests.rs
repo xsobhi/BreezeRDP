@@ -1,8 +1,8 @@
 //! The graphics channel and UDP against IronRDP's own server, on loopback.
-use crate::{Profile, auth, client, udp};
+use crate::{Profile, auth, client, udp, viewer};
 use anyhow::{Context, Result, ensure};
 use ironrdp_egfx::{
-    pdu::{CapabilitiesAdvertisePdu, CapabilitySet, Color, Point},
+    pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet, Color, Point},
     server::GraphicsPipelineHandler,
 };
 use ironrdp_graphics::clearcodec::ClearCodecEncoder;
@@ -25,6 +25,8 @@ use tokio::{net::TcpListener, sync::mpsc::UnboundedSender, time::timeout};
 const W: u16 = 200;
 const H: u16 = 120;
 const PICTURES: u8 = 150;
+/// Where the H.264 picture goes, on a computer that decodes it.
+const VIDEO: (u32, u32) = (136, 0);
 
 struct Input;
 impl RdpServerInputHandler for Input {
@@ -104,6 +106,24 @@ fn expected() -> Vec<u8> {
     p
 }
 
+/// H.264 is not exact: its red and blue halves are compared loosely, the rest exactly.
+fn arrived(image: &[u8], video: bool) -> bool {
+    let (mut image, mut expected) = (image.to_vec(), expected());
+    let near = |a: &[u8], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 8);
+    for y in 0..if video { 64 } else { 0 } {
+        let start = (y * usize::from(W) + VIDEO.0 as usize) * 4;
+        let color = if y < 32 { [255, 36, 10] } else { [13, 28, 249] };
+        let row = &mut image[start..start + 64 * 4];
+        if !(28..36).contains(&y) && !row.as_chunks::<4>().0.iter().all(|p| near(&p[..3], color)) {
+            return false;
+        }
+        row.fill(0);
+        expected[start..start + 64 * 4].fill(0);
+    }
+    image == expected
+}
+
+#[derive(Clone)]
 struct Updates(Desktop, DisplayContext, bool);
 impl Updates {
     /// Hands over all that the graphics channel has to send.
@@ -141,13 +161,21 @@ impl Updates {
         };
         gfx.try_send_solid_fill(id, color, vec![area(150, 70, 20, 10)], 5)
             .unwrap();
+        if gfx.supports_avc420() {
+            let video = gfx.create_surface(64, 64).unwrap();
+            assert!(gfx.map_surface_to_output(video, VIDEO.0, VIDEO.1));
+            let whole = [Avc420Region::full_frame(64, 64, 20)];
+            gfx.try_send_avc420_frame(video, include_bytes!("probe.h264"), &whole, 6)
+                .unwrap();
+        }
         self.flush(&mut gfx);
         id
     }
 
-    /// Ten pictures of about 5 KB a second, each with its number in the corner.
-    async fn measured(&self, id: u16, sent: &Mutex<Vec<Instant>>) {
-        const SIDE: u16 = 40;
+    /// Ten pictures of about 2.5 KB a second, each with its number in the corner.
+    async fn measured(self, id: u16, sent: Arc<Mutex<Vec<Instant>>>) {
+        const SIDE: u16 = 24;
+        tokio::time::sleep(Duration::from_secs(5)).await;
         for number in 0..PICTURES {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let mut noise: Vec<u8> = (0..usize::from(SIDE).pow(2) * 4)
@@ -175,9 +203,9 @@ impl RdpServerDisplayUpdates for Updates {
             tokio::time::sleep(Duration::from_millis(300)).await;
             let id = self.commands();
             self.2 = true;
-            if let Some(sent) = &self.0.pictures {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                self.measured(id, sent).await;
+            if let Some(sent) = self.0.pictures.clone() {
+                // The server drops this future whenever something else happens.
+                tokio::spawn(self.clone().measured(id, sent));
             }
         }
         std::future::pending().await
@@ -296,8 +324,8 @@ async fn scenario(line: Line) -> Result<()> {
             started.elapsed() < Duration::from_secs(5),
             "UDP held up the sign-in"
         );
-        let expected = expected();
-        while session.image.data() != expected {
+        let video = client::tested_h264().is_some();
+        while !arrived(session.image.data(), video) {
             let outputs = session.read().await?;
             session.outputs(outputs).await?;
         }
@@ -312,7 +340,7 @@ async fn scenario(line: Line) -> Result<()> {
                     Err(e) => break e,
                 }
             };
-            ensure!(lost.is::<udp::Lost>(), "{lost:#}");
+            ensure!(viewer::lost_udp(&session, &lost), "{lost:#}");
             return Ok(());
         }
         session.close().await

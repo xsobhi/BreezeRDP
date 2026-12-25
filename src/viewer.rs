@@ -258,6 +258,12 @@ fn interrupted(error: &anyhow::Error) -> bool {
     })
 }
 
+/// UDP died under the desktop. Either end can notice first, and a server that
+/// does closes TCP as well.
+pub fn lost_udp(session: &Session, error: &anyhow::Error) -> bool {
+    error.is::<crate::udp::Lost>() || session.over_udp() && interrupted(error)
+}
+
 pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Result<()> {
     let profile = options.profile;
     // Kept for the whole session: a lost UDP channel means signing in again.
@@ -292,7 +298,7 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
-        let lost_udp = template.udp && failure.is::<crate::udp::Lost>();
+        let lost_udp = template.udp && lost_udp(&session, &failure);
         let again = lost_udp || reconnect && interrupted(&failure);
         if !window.is_open() || !again || attempts >= 3 {
             return Err(failure);

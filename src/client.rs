@@ -833,7 +833,6 @@ impl Session {
         Ok(())
     }
 
-    #[cfg(test)]
     pub fn over_udp(&self) -> bool {
         self.stage.reliable_udp_dvc_tunnel_in_use()
     }
