@@ -692,8 +692,14 @@ mod tests {
         notices
     }
 
+    // One after the other: `LAST` is shared.
     #[tokio::test]
     async fn both_ways_over_the_wire() {
+        Box::pin(on_the_old_path()).await;
+        Box::pin(beside_the_graphics_channel()).await;
+    }
+
+    async fn on_the_old_path() {
         let id = auth::identity().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -821,6 +827,50 @@ mod tests {
         tokio::select! {
             _ = serve => panic!("The server ended the session"),
             () = view => {}
+        }
+    }
+
+    /// The same with the desktop on the graphics channel and on UDP.
+    async fn beside_the_graphics_channel() {
+        use crate::gfx_tests::{Desktop, arrived, options, server};
+        let id = auth::identity().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let remote = Fake::new(ToServer(None));
+        let clipboard = Box::new(Factory(remote.clone()));
+        let mut server = server(at, at, &Desktop::default(), &id, Some(clipboard));
+        let serve = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = server.run_connection(tcp).await;
+        };
+        let view = async {
+            let mut options = options(at.port(), &id, true);
+            options.clipboard = true;
+            let mut session = Box::pin(client::connect(options)).await.unwrap();
+            let local = LAST.lock().unwrap().take().unwrap();
+            // Three megabytes each way while the picture arrives.
+            let mut large: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+            large.extend([0, 0]);
+            *local.text.lock().unwrap() = large.clone();
+            until(&mut session, || remote.offers() > 0).await;
+            remote.paste();
+            until(&mut session, || !remote.pasted.lock().unwrap().is_empty()).await;
+            assert!(remote.pasted() == Some(Some(large.clone())));
+            remote.copy(&large);
+            until(&mut session, || local.offers() > 0).await;
+            local.paste();
+            until(&mut session, || !local.pasted.lock().unwrap().is_empty()).await;
+            assert!(local.pasted() == Some(Some(large)));
+            let video = client::tested_h264().is_some();
+            while !arrived(session.image.data(), video) {
+                let outputs = session.read().await.unwrap();
+                session.outputs(outputs).await.unwrap();
+            }
+            assert!(session.over_udp());
+        };
+        tokio::select! {
+            _ = serve => panic!("The server ended the session"),
+            done = tokio::time::timeout(Duration::from_secs(60), view) => done.unwrap(),
         }
     }
 

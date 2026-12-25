@@ -8,9 +8,10 @@ use ironrdp_egfx::{
 use ironrdp_graphics::clearcodec::ClearCodecEncoder;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_server::{
-    Credentials, DesktopSize, DisplayContext, DisplayUpdate, EgfxServerMessage, GfxContext,
-    GfxServerFactory, KeyboardEvent, MouseEvent, RdpServer, RdpServerDisplay,
-    RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent, ServerEventSender, ServerResult,
+    CliprdrServerFactory, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
+    EgfxServerMessage, GfxContext, GfxServerFactory, KeyboardEvent, MouseEvent, RdpServer,
+    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent,
+    ServerEventSender, ServerResult,
 };
 use std::{
     net::{SocketAddr, UdpSocket},
@@ -43,7 +44,7 @@ impl GraphicsPipelineHandler for Handler {
 }
 
 #[derive(Clone, Default)]
-struct Desktop {
+pub struct Desktop {
     sender: Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>,
     chosen: Arc<Mutex<Option<CapabilitySet>>>,
     /// When each picture of the measurement below was sent.
@@ -107,7 +108,7 @@ fn expected() -> Vec<u8> {
 }
 
 /// H.264 is not exact: its red and blue halves are compared loosely, the rest exactly.
-fn arrived(image: &[u8], video: bool) -> bool {
+pub fn arrived(image: &[u8], video: bool) -> bool {
     let (mut image, mut expected) = (image.to_vec(), expected());
     let near = |a: &[u8], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 8);
     for y in 0..if video { 64 } else { 0 } {
@@ -238,7 +239,13 @@ enum Line {
     Cut,
 }
 
-fn server(at: SocketAddr, udp: SocketAddr, desktop: &Desktop, own: &auth::Identity) -> RdpServer {
+pub fn server(
+    at: SocketAddr,
+    udp: SocketAddr,
+    desktop: &Desktop,
+    own: &auth::Identity,
+    clipboard: Option<Box<dyn CliprdrServerFactory>>,
+) -> RdpServer {
     let mut server = RdpServer::builder()
         .with_addr(at)
         .with_hybrid(own.tls.clone(), own.key.clone())
@@ -246,6 +253,7 @@ fn server(at: SocketAddr, udp: SocketAddr, desktop: &Desktop, own: &auth::Identi
         .with_display_handler(desktop.clone())
         .with_gfx_factory(Some(Box::new(desktop.clone())))
         .with_udp_transport(udp)
+        .with_cliprdr_factory(clipboard)
         .build();
     server.set_credentials(Some(Credentials {
         username: "breeze".into(),
@@ -256,7 +264,7 @@ fn server(at: SocketAddr, udp: SocketAddr, desktop: &Desktop, own: &auth::Identi
     server
 }
 
-fn options(port: u16, own: &auth::Identity, udp: bool) -> client::Options {
+pub fn options(port: u16, own: &auth::Identity, udp: bool) -> client::Options {
     client::Options {
         host: "127.0.0.1".into(),
         port,
@@ -306,7 +314,7 @@ async fn scenario(line: Line) -> Result<()> {
     let elsewhere: SocketAddr = "127.0.0.1:0".parse()?;
     let desktop = Desktop::default();
     let udp = if sink.is_some() { elsewhere } else { at };
-    let mut server = server(at, udp, &desktop, &identity);
+    let mut server = server(at, udp, &desktop, &identity, None);
     let cut = Arc::new(AtomicBool::new(false));
     let door = TcpListener::bind("127.0.0.1:0").await?;
     let port = if line == Line::Cut { &door } else { &listener }
@@ -402,7 +410,7 @@ async fn lateness() {
             .unwrap();
         let listener = socket.listen(1).unwrap();
         let at = listener.local_addr().unwrap();
-        let mut server = server(at, at, &desktop, &own);
+        let mut server = server(at, at, &desktop, &own, None);
         let view = async {
             let mut session = Box::pin(client::connect(options(at.port(), &own, udp))).await?;
             let (mut late, mut next) = (Vec::new(), 0);
