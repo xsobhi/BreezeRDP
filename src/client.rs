@@ -7,6 +7,11 @@ use ironrdp_connector::{
     self as conn, ClientConnector, ClientConnectorState, ConnectorError, ConnectorErrorKind,
     Credentials, Sequence as _,
 };
+use ironrdp_egfx::{
+    client::{GraphicsPipelineClient, GraphicsPipelineHandler},
+    decode::H264Decoder,
+    pdu::{CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV107Flags, CapabilitySet},
+};
 use ironrdp_input::{Database, Operation};
 use ironrdp_pdu::{
     Action,
@@ -54,6 +59,56 @@ fn first_size(profile: Profile) -> conn::DesktopSize {
         width,
         height: width * 9 / 16,
     }
+}
+
+/// H.264 is offered only with the decoder that Windows brings along. Without
+/// one the server uses its other codecs, which IronRDP decodes itself.
+pub fn h264() -> Option<Box<dyn H264Decoder>> {
+    #[cfg(windows)]
+    {
+        use ironrdp_egfx_native::{MediaFoundationH264Decoder, YuvMatrix};
+        // The graphics channel takes the planes, so the matrix is not used.
+        match MediaFoundationH264Decoder::new(YuvMatrix::Bt709Full) {
+            Ok(decoder) => return Some(Box::new(decoder)),
+            Err(e) => eprintln!("No H.264: {e}"),
+        }
+    }
+    None
+}
+
+struct Graphics {
+    avc: bool,
+}
+impl GraphicsPipelineHandler for Graphics {
+    // All with the full 100 MB of bitmap cache, which spares a slow line most.
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        let (mut v10, mut v81) = (
+            CapabilitiesV107Flags::empty(),
+            CapabilitiesV81Flags::empty(),
+        );
+        if self.avc {
+            v81 |= CapabilitiesV81Flags::AVC420_ENABLED;
+        } else {
+            v10 |= CapabilitiesV107Flags::AVC_DISABLED;
+        }
+        vec![
+            CapabilitySet::V10_7 { flags: v10 },
+            CapabilitySet::V8_1 { flags: v81 },
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::empty(),
+            },
+        ]
+    }
+}
+
+fn channels(decoder: Option<Box<dyn H264Decoder>>) -> ironrdp_dvc::DrdynvcClient {
+    let avc = decoder.is_some();
+    let graphics = GraphicsPipelineClient::new(Box::new(Graphics { avc }), decoder)
+        .with_h264_decoder_factory(Box::new(h264));
+    let display = ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new()));
+    ironrdp_dvc::DrdynvcClient::new()
+        .with_dynamic_channel(display)
+        .with_dynamic_channel(graphics)
 }
 
 #[allow(deprecated)]
@@ -126,7 +181,7 @@ fn config(opts: Options) -> Result<conn::Config> {
         enable_server_pointer: false,
         pointer_software_rendering: false,
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: false,
+        support_dyn_vc_gfx_protocol: true,
         rdp_version: RdpVersion::V5_PLUS,
     })
 }
@@ -219,7 +274,7 @@ fn logon_error(error: ConnectorError, nla: bool) -> anyhow::Error {
 /// anything but the user name was sent.
 async fn negotiate(
     options: Options,
-    channels: ironrdp_dvc::DrdynvcClient,
+    channels: impl Future<Output = Result<ironrdp_dvc::DrdynvcClient>>,
 ) -> Result<(TcpStream, ClientConnector, rdp::ShouldUpgrade, bool)> {
     let open = TcpStream::connect((options.host.clone(), options.port));
     let tcp = timeout(Duration::from_secs(12), open)
@@ -228,8 +283,8 @@ async fn negotiate(
         .and_then(|opened| opened.map_err(anyhow::Error::from))
         .context(SocketOpen)?;
     tcp.set_nodelay(true)?;
-    let mut machine =
-        ClientConnector::new(config(options)?, tcp.local_addr()?).with_static_channel(channels);
+    let mut machine = ClientConnector::new(config(options)?, tcp.local_addr()?)
+        .with_static_channel(channels.await?);
     let mut socket = TokioFramed::new(tcp);
     let start = rdp::connect_begin(&mut socket, &mut machine)
         .await
@@ -271,7 +326,8 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
             profile: Profile::Slow,
             password: String::new(),
         };
-        let (tcp, _, _, nla) = negotiate(options, ironrdp_dvc::DrdynvcClient::new()).await?;
+        let none = async { Ok(ironrdp_dvc::DrdynvcClient::new()) };
+        let (tcp, _, _, nla) = negotiate(options, none).await?;
         let (tls, observer) = auth::Observer::connector()?;
         let mut tls = tls
             .connect(ServerName::try_from(host.to_owned())?, tcp)
@@ -413,8 +469,9 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
     };
     let known = store.as_ref().and_then(|s| s.get(&address));
     let tls = auth::connector(explicit.or(known.and_then(|k| k.pin)))?;
-    let display = ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new()));
-    let channels = ironrdp_dvc::DrdynvcClient::new().with_dynamic_channel(display);
+    // Starting the decoder takes a moment, about as long as reaching the server.
+    let decoder = tokio::task::spawn_blocking(h264);
+    let channels = async { Ok(channels(decoder.await?)) };
     let (tcp, mut machine, start, nla) = negotiate(options, channels).await?;
     ensure!(
         nla || !known.is_some_and(|k| k.nla),
@@ -530,7 +587,12 @@ impl Session {
                         drawing_orders_color_depth
                             .map(|color_depth| DrawingOrdersConfig { color_depth }),
                     );
-                    self.image = framebuffer(desktop_size)?;
+                    // The graphics channel does not repeat what is already here.
+                    if (self.image.width(), self.image.height())
+                        != (desktop_size.width, desktop_size.height)
+                    {
+                        self.image = framebuffer(desktop_size)?;
+                    }
                     self.refresh = refresh_rect_support;
                     self.suppress = suppress_output_support;
                     return Ok(());

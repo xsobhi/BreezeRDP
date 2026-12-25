@@ -4,6 +4,8 @@ mod client;
 mod delta;
 mod desktop;
 mod diagnostics;
+#[cfg(test)]
+mod gfx_tests;
 mod host;
 // The viewer on Windows gets scancodes from the system instead of `scan`.
 #[cfg_attr(windows, allow(dead_code))]
