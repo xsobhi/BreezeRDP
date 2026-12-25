@@ -3,12 +3,16 @@
 //! server and the programs, `host` lets the user in. The host can crash or be
 //! replaced without the desktop noticing.
 use crate::{
-    Profile, auth,
+    Profile, account,
+    auth::{self, Identity},
     capture::{Display, Source},
+    clip::Clipboard,
     displays,
+    gfx::Graphics,
     host::local_address,
     layout::Layout,
-    seat::{Input, Seat},
+    seat::{Input, Left, Seat},
+    sound::Sound,
     x11,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -59,6 +63,10 @@ pub enum Action {
         /// Listen on loopback or a specific private LAN/VPN address
         #[arg(long, default_value = "127.0.0.1:3390")]
         bind: SocketAddr,
+        /// Sign in with the password of this Linux user, over TLS without NLA.
+        /// Nothing is stored
+        #[arg(long, conflicts_with_all = ["user", "generate"])]
+        system_password: bool,
         /// Sign-in name, by default the name of this user
         #[arg(long)]
         user: Option<String>,
@@ -93,6 +101,8 @@ pub enum Action {
         keyboard: Option<String>,
         #[arg(long)]
         no_sound: bool,
+        #[arg(long)]
+        system_password: bool,
     },
 }
 
@@ -113,18 +123,23 @@ pub fn run(action: Action) -> Result<()> {
     match action {
         Action::Setup {
             bind,
+            system_password,
             user,
             generate,
             keyboard,
             no_sound,
             no_start,
             desktop,
-        } => setup(bind, user, generate, keyboard, no_sound, no_start, desktop),
+        } => {
+            let sign_in = (!system_password).then_some((user, generate));
+            setup(bind, sign_in, keyboard, no_sound, no_start, desktop)
+        }
         Action::Desktop { command } => desktop(command),
         Action::Host {
             bind,
             keyboard,
             no_sound,
+            system_password,
         } => {
             // Every display is opened with its cookie from this file.
             // SAFETY: no other thread runs yet.
@@ -136,7 +151,7 @@ pub fn run(action: Action) -> Result<()> {
                 .worker_threads(2)
                 .enable_all()
                 .build()?
-                .block_on(Box::pin(host(bind, keyboard, !no_sound)))
+                .block_on(Box::pin(host(bind, keyboard, !no_sound, system_password)))
         }
     }
 }
@@ -215,26 +230,9 @@ fn identity(dir: &Path) -> Result<auth::Identity> {
     auth::kept_identity(read_private(&cert)?, read_private(&key)?)
 }
 
-fn setup(
-    bind: SocketAddr,
-    user: Option<String>,
-    generate: bool,
-    keyboard: Option<String>,
-    no_sound: bool,
-    no_start: bool,
-    desktop: Vec<String>,
-) -> Result<()> {
-    ensure!(
-        local_address(bind.ip()),
-        "Choose a private LAN, VPN or loopback address."
-    );
-    let command: Vec<OsString> = desktop.iter().map(Into::into).collect();
-    if command.is_empty() {
-        default_desktop()?;
-    }
-    for program in ["Xvfb", "dbus-run-session", "setxkbmap", "xset", "xrdb"] {
-        ensure!(on_path(program).is_some(), "Missing command: {program}");
-    }
+/// Ask for the own password, or make one up, and keep it. Returns the lines
+/// that say how to sign in.
+fn choose_password(bind: SocketAddr, user: Option<String>, generate: bool) -> Result<String> {
     let user = user
         .or_else(|| std::env::var("USER").ok())
         .context("Give a sign-in name with --user")?;
@@ -261,9 +259,52 @@ fn setup(
     };
     ensure!(!password.contains(['\n', '\r']), "Unusable password");
 
-    let dir = config(true)?;
     let secret = Zeroizing::new(format!("{user}\n{}\n", *password));
-    write_private(&dir.join("sign-in"), secret.as_bytes())?;
+    write_private(&config(true)?.join("sign-in"), secret.as_bytes())?;
+    let mut lines = format!("Sign in to {bind} as {user}");
+    if generate {
+        lines += &format!("\nPassword, shown only now: {}", *password);
+    }
+    Ok(lines)
+}
+
+fn setup(
+    bind: SocketAddr,
+    // Name, and whether to make up a password. None for the one of the system.
+    sign_in: Option<(Option<String>, bool)>,
+    keyboard: Option<String>,
+    no_sound: bool,
+    no_start: bool,
+    desktop: Vec<String>,
+) -> Result<()> {
+    ensure!(
+        local_address(bind.ip()),
+        "Choose a private LAN, VPN or loopback address."
+    );
+    let command: Vec<OsString> = desktop.iter().map(Into::into).collect();
+    if command.is_empty() {
+        default_desktop()?;
+    }
+    for program in ["Xvfb", "dbus-run-session", "setxkbmap", "xset", "xrdb"] {
+        ensure!(on_path(program).is_some(), "Missing command: {program}");
+    }
+    let dir = config(true)?;
+    let system_password = sign_in.is_none();
+    let how = if let Some((user, generate)) = sign_in {
+        choose_password(bind, user, generate)?
+    } else {
+        ensure!(
+            Path::new(account::CHECKER).is_file(),
+            "Missing command: {}",
+            account::CHECKER
+        );
+        let user = account::name()?;
+        match fs::remove_file(dir.join("sign-in")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        format!("Sign in to {bind} as {user} with the password this user has on this computer")
+    };
     let identity = identity(&dir)?;
 
     let units = config(false)?.join("systemd/user");
@@ -279,18 +320,21 @@ fn setup(
     if no_sound {
         host.push("--no-sound");
     }
+    if system_password {
+        host.push("--system-password");
+    }
     let mut inner = vec![program, "session", "desktop"];
     if !desktop.is_empty() {
         inner.push("--");
         inner.extend(desktop.iter().map(String::as_str));
     }
-    for (name, text) in UNITS.into_iter().zip(units_text(&inner, &host)?) {
+    for (name, text) in UNITS
+        .into_iter()
+        .zip(units_text(&inner, &host, system_password)?)
+    {
         fs::write(units.join(name), text)?;
     }
-    println!("Sign in to {bind} as {user}");
-    if generate {
-        println!("Password, shown only now: {}", *password);
-    }
+    println!("{how}");
     println!(
         "Certificate fingerprint: {}",
         auth::format_pin(&identity.pin)
@@ -319,7 +363,7 @@ fn setup(
     Ok(())
 }
 
-fn units_text(desktop: &[&str], host: &[&str]) -> Result<[String; 2]> {
+fn units_text(desktop: &[&str], host: &[&str], system_password: bool) -> Result<[String; 2]> {
     let line = |words: &[&str]| -> Result<String> {
         let quoted = words.iter().map(|word| {
             ensure!(!word.contains(['\n', '\r']), "Unusable command");
@@ -360,12 +404,14 @@ ExecStart={}
 Restart=always
 RestartSec=1
 UMask=0077
-NoNewPrivileges=yes
+NoNewPrivileges={}
 
 [Install]
 WantedBy=default.target
 ",
-        line(host)?
+        line(host)?,
+        // The program that checks passwords has rights of its own.
+        if system_password { "no" } else { "yes" }
     );
     Ok([desktop, host])
 }
@@ -601,18 +647,16 @@ pub fn keyboard(display: &str, chosen: Option<&str>, windows: u32, repeats: bool
 
 /// Counts wrong passwords. All clients count together: through a tunnel they
 /// have one address, and there is only one account to guess.
-struct Tries {
+#[derive(Default)]
+pub struct Tries {
     wrong: u32,
     shut: Option<Instant>,
 }
 
 impl Tries {
-    fn result(&mut self, right: bool, now: Instant) {
+    pub fn result(&mut self, right: bool, now: Instant) {
         if right {
-            *self = Self {
-                wrong: 0,
-                shut: None,
-            };
+            *self = Self::default();
             return;
         }
         self.wrong += 1;
@@ -622,7 +666,7 @@ impl Tries {
         }
     }
 
-    fn closed(&self, now: Instant) -> bool {
+    pub fn closed(&self, now: Instant) -> bool {
         self.shut.is_some_and(|until| now < until)
     }
 }
@@ -676,28 +720,33 @@ struct Listener(TcpListener);
 impl ConnectionSource for Listener {
     type Stream = TcpStream;
     async fn accept(&mut self) -> std::io::Result<Option<IncomingConnection<TcpStream>>> {
-        let (stream, peer) = match self.0.accept().await {
-            Ok(new) => new,
-            Err(e) => {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                return Err(e);
-            }
-        };
-        stream.set_nodelay(true)?;
-        // Notice a line that is gone within a minute, also when idle.
-        for (option, value) in [
-            (libc::TCP_KEEPIDLE, 20),
-            (libc::TCP_KEEPINTVL, 10),
-            (libc::TCP_KEEPCNT, 4),
-            (libc::TCP_USER_TIMEOUT, 60_000),
-        ] {
-            set(&stream, libc::IPPROTO_TCP, option, value)?;
-        }
-        set(&stream, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
+        let (stream, peer) = accept(&self.0).await?;
         let local = stream.local_addr()?;
         let connection = IncomingConnection::new(stream, TransportTls::Managed, Some(peer));
         Ok(Some(connection.with_local_addr(local)))
     }
+}
+
+pub async fn accept(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let (stream, peer) = match listener.accept().await {
+        Ok(new) => new,
+        Err(e) => {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            return Err(e);
+        }
+    };
+    stream.set_nodelay(true)?;
+    // Notice a line that is gone within a minute, also when idle.
+    for (option, value) in [
+        (libc::TCP_KEEPIDLE, 20),
+        (libc::TCP_KEEPINTVL, 10),
+        (libc::TCP_KEEPCNT, 4),
+        (libc::TCP_USER_TIMEOUT, 60_000),
+    ] {
+        set(&stream, libc::IPPROTO_TCP, option, value)?;
+    }
+    set(&stream, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
+    Ok((stream, peer))
 }
 
 fn set(stream: &TcpStream, level: i32, option: i32, value: i32) -> std::io::Result<()> {
@@ -718,86 +767,140 @@ fn set(stream: &TcpStream, level: i32, option: i32, value: i32) -> std::io::Resu
     }
 }
 
-async fn host(bind: SocketAddr, keyboard: Option<String>, sound: bool) -> Result<()> {
+/// What every connection needs.
+pub struct Host {
+    bind: SocketAddr,
+    identity: Identity,
+    keyboard: Option<String>,
+    sound: bool,
+    folder: PathBuf,
+    left: Left,
+}
+
+/// A seat with what belongs to it.
+pub struct Place {
+    pub seat: Arc<Seat>,
+    layout: Layout,
+    graphics: Graphics,
+    clipboard: Clipboard,
+    sound: Option<Sound>,
+}
+
+impl Host {
+    pub fn seat(&self) -> Place {
+        let layout = Layout::session(FIRST_SIZE);
+        let graphics = Graphics::default();
+        let clipboard = Clipboard::default();
+        let sound = self.sound.then(Sound::default);
+        Place {
+            seat: Seat::new(
+                self.folder.clone(),
+                self.keyboard.clone(),
+                layout.clone(),
+                clipboard.clone(),
+                sound.clone(),
+                graphics.wake.clone(),
+                self.left.clone(),
+            ),
+            layout,
+            graphics,
+            clipboard,
+            sound,
+        }
+    }
+
+    pub fn server(&self, at: &Place, nla: bool, door: Box<dyn ConnectionHandler>) -> RdpServer {
+        let display = Display {
+            layout: at.layout.clone(),
+            max_kbps: None,
+            profile: Profile::Native,
+            source: Source::Seat(at.seat.clone()),
+            bytes: Arc::default(),
+            metrics: Arc::default(),
+            started: Arc::default(),
+            refresh: Arc::default(),
+            graphics: at.graphics.clone(),
+        };
+        let server = RdpServer::builder().with_addr(self.bind);
+        let mut server = if nla {
+            server.with_hybrid(self.identity.tls.clone(), self.identity.key.clone())
+        } else {
+            server.with_tls(self.identity.tls.clone())
+        }
+        .with_input_handler(Input(at.seat.clone()))
+        .with_display_handler(display)
+        .with_gfx_factory(Some(Box::new(at.graphics.clone())))
+        .with_cliprdr_factory(Some(Box::new(at.clipboard.clone())))
+        .with_sound_factory(at.sound.clone().map(|s| Box::new(s) as _))
+        .with_connection_handler(Some(door))
+        .with_connection_policy(ConnectionPolicy::Preempt)
+        .with_honor_client_desktop_size(Some(x11::LARGEST))
+        .build();
+        server.enable_autodetect();
+        server
+    }
+}
+
+async fn host(
+    bind: SocketAddr,
+    keyboard: Option<String>,
+    sound: bool,
+    system_password: bool,
+) -> Result<()> {
     ensure!(
         local_address(bind.ip()),
         "Choose a private LAN, VPN or loopback address."
     );
     let dir = config(true)?;
+    let host = Host {
+        bind,
+        identity: identity(&dir)?,
+        keyboard,
+        sound,
+        folder: runtime()?,
+        left: Left::default(),
+    };
+    let own = (!system_password).then(|| own_password(&dir)).transpose()?;
+    let listener = TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("Cannot listen on {bind}"))?;
+    println!(
+        "Ready on {}, certificate {}",
+        listener.local_addr()?,
+        auth::format_pin(&host.identity.pin)
+    );
+    let Some(own) = own else {
+        return account::serve(host, listener).await;
+    };
+    let at = host.seat();
+    let door = Door {
+        tries: Tries::default(),
+        seat: at.seat.clone(),
+    };
+    let mut server = host.server(&at, true, Box::new(door));
+    server.set_credentials(Some(own));
+    Ok(server.serve(&mut Listener(listener)).await?)
+}
+
+/// The name and password that `setup` keeps for NLA.
+fn own_password(dir: &Path) -> Result<Credentials> {
     let secret = Zeroizing::new(String::from_utf8(read_private(&dir.join("sign-in"))?)?);
     let mut lines = secret.lines();
     let (Some(user), Some(password)) = (lines.next(), lines.next()) else {
         bail!("The sign-in file is damaged. Run breezerdp session setup");
     };
     ensure!(password.chars().count() >= 12, "The password is too short");
-    let identity = identity(&dir)?;
-    let layout = Layout::session(FIRST_SIZE);
-    let graphics = crate::gfx::Graphics::default();
-    let clipboard = crate::clip::Clipboard::default();
-    let sound = sound.then(crate::sound::Sound::default);
-    let wake = graphics.wake.clone();
-    let seat = Seat::new(
-        runtime()?,
-        keyboard,
-        layout.clone(),
-        clipboard.clone(),
-        sound.clone(),
-        wake,
-    );
-    let listener = TcpListener::bind(bind)
-        .await
-        .with_context(|| format!("Cannot listen on {bind}"))?;
-    let display = Display {
-        layout,
-        max_kbps: None,
-        profile: Profile::Native,
-        source: Source::Seat(seat.clone()),
-        bytes: Arc::default(),
-        metrics: Arc::default(),
-        started: Arc::default(),
-        refresh: Arc::default(),
-        graphics: graphics.clone(),
-    };
-    let door = Door {
-        tries: Tries {
-            wrong: 0,
-            shut: None,
-        },
-        seat: seat.clone(),
-    };
-    let mut server = RdpServer::builder()
-        .with_addr(bind)
-        .with_hybrid(identity.tls.clone(), identity.key.clone())
-        .with_input_handler(Input(seat))
-        .with_display_handler(display)
-        .with_gfx_factory(Some(Box::new(graphics)))
-        .with_cliprdr_factory(Some(Box::new(clipboard)))
-        .with_sound_factory(sound.map(|s| Box::new(s) as _))
-        .with_connection_handler(Some(Box::new(door)))
-        .with_connection_policy(ConnectionPolicy::Preempt)
-        .with_honor_client_desktop_size(Some(x11::LARGEST))
-        .build();
-    server.set_credentials(Some(Credentials {
+    Ok(Credentials {
         username: user.to_owned(),
         password: password.to_owned(),
         domain: None,
-    }));
-    server.enable_autodetect();
-    println!(
-        "Ready on {}, certificate {}",
-        listener.local_addr()?,
-        auth::format_pin(&identity.pin)
-    );
-    Ok(server.serve(&mut Listener(listener)).await?)
+    })
 }
 
 #[test]
 fn wrong_passwords_close_the_door() {
     let start = Instant::now();
-    let mut tries = Tries {
-        wrong: 0,
-        shut: None,
-    };
+    let mut tries = Tries::default();
     for _ in 1..TRIES {
         tries.result(false, start);
         assert!(!tries.closed(start));
@@ -829,13 +932,17 @@ fn units_keep_words_apart_and_hold_no_secret() {
             "say \"50%\" $HOME",
         ],
         &["/usr/bin/breezerdp", "session", "host"],
+        false,
     )
     .unwrap();
     assert!(desktop.contains(
         r#"ExecStart="/opt/a b/breezerdp" "session" "desktop" "--" "say \"50%%\" $$HOME""#
     ));
     assert!(host.contains(r#"ExecStart="/usr/bin/breezerdp" "session" "host""#));
-    assert!(units_text(&["a\nb"], &[]).is_err());
+    assert!(host.contains("NoNewPrivileges=yes"));
+    let [_, host] = units_text(&[], &[], true).unwrap();
+    assert!(host.contains("NoNewPrivileges=no"));
+    assert!(units_text(&["a\nb"], &[], false).is_err());
 }
 
 #[test]

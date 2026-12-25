@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stands in for /usr/sbin/unix_chkpwd in session.py. The password is "right one".
+# Only what the shell itself can do: AppArmor may confine this path.
+read -r given
+[ "$2" = nonull ] && [ "$given" = "right one" ] || exit 7

@@ -75,9 +75,13 @@ loginctl enable-linger   # start with the computer, without anyone signed in
 
 `setup` asks for a sign-in password, or makes one up with `--generate`, and keeps it with the certificate in `~/.config/breezerdp`, readable only by you. It prints the certificate fingerprint, which stays the same from then on. Run `setup` again to change the password or the address. The desktop and its programs keep running.
 
+`setup --system-password` uses the password your Linux user already has and stores none. NLA cannot do that, so the client sends the password inside TLS and `unix_chkpwd` of PAM checks it before anything is shown. Compare the certificate fingerprint when a client first asks: whoever you accept there gets this password. Clients that insist on NLA cannot sign in this way, and most show a general connection error for a wrong password.
+
 - The desktop is `~/.xsession` if you have one, otherwise LXQt or Xfce. To choose another, append `--` and the command.
 - The screen takes the size of the client's window, up to 5120×2880. Programs started after that use its scale.
 - The keyboard layout follows the client. `--keyboard us,ara` sets fixed layouts, switched with Alt+Shift.
+- If other X displays of your user are open, a page after signing in lets you choose one. Ctrl+Alt+Shift+D returns to it. Displays that BreezeRDP did not start keep their size and settings.
+- Copied text travels both ways. Sound needs `pulseaudio-utils` and plays with clients that know Opus or IMA ADPCM. `--no-sound` keeps it off.
 - After five wrong passwords in a row, sign-in closes for a minute, then for longer each time.
 - Two user services do the work: `breezerdp-desktop` holds the desktop, `breezerdp-host` lets you in. `systemctl --user restart breezerdp-host` leaves the desktop alone. `systemctl --user disable --now breezerdp-host breezerdp-desktop` ends both. Save your work first.
 

@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod account;
 mod auth;
 mod capture;
 mod client;

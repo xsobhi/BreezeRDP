@@ -4,7 +4,7 @@
 Uses a throwaway home, its own X displays and a loopback port. Needs Xvfb,
 xfreerdp3, ImageMagick, xdotool and GTK 3 for Python. Usage: session.py BREEZERDP [-- desktop]
 """
-import array, math, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import array, math, os, pwd, re, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 
 # The host lists every display of this user and looks at them. Real ones have
 # no place in a test: run it as `unshare -m` with an empty /tmp, for example.
@@ -377,8 +377,93 @@ def sound():
     stop(door)
 
 
+def account():
+    """Signing in with the password of the Linux user."""
+    with open("/usr/sbin/unix_chkpwd", "rb") as f:
+        if f.read(2) != b"#!":
+            sys.exit("This would try passwords of yours. Bind tests/checker over /usr/sbin/unix_chkpwd, in a mount namespace of its own.")
+    me = pwd.getpwuid(os.getuid()).pw_name
+
+    def setup(*how):
+        return subprocess.run([BIN, "session", "setup", *how, "--no-start", "--bind", f"127.0.0.1:{PORT}"],
+                              env=env, capture_output=True, text=True, check=True).stdout
+
+    setup("--generate")
+    kept = f"{ROOT}/home/.config/breezerdp/sign-in"
+    assert os.path.exists(kept)
+    told = setup("--system-password")
+    unit = open(f"{ROOT}/home/.config/systemd/user/breezerdp-host.service").read()
+    assert not os.path.exists(kept) and me in told and "--system-password" in unit and "NoNewPrivileges=no" in unit
+    start("Xvfb", VIEW, "-screen", "0", "2560x1600x24", "-nolisten", "tcp", "-noreset", log="view")
+    start(BIN, "session", "desktop", "--", *DESKTOP, log="desktop")
+    until("the desktop starts", lambda: os.path.exists(ROOT + "/run/breezerdp/display"))
+    door = start(BIN, "session", "host", "--bind", f"127.0.0.1:{PORT}", "--system-password", log="host")
+    until("the host listens", lambda: "Ready on" in log("host"))
+    asked = lambda: log("host").count("Sign-in failed")
+    signed = lambda: log("host").count("Signed in")
+
+    def sign(name, password, *more, size=(1280, 800), sec="tls"):
+        given = [f"/u:{name}"] * bool(name) + [f"/p:{password}"]
+        return start("xfreerdp3", f"/v:127.0.0.1:{PORT}", *given, "/cert:ignore", f"/size:{size[0]}x{size[1]}", f"/sec:{sec}", "/gfx",
+                     "/log-level:WARN", "+clipboard", "-decorations", "/window-position:0x0", "-grab-keyboard", *more, log="sign", DISPLAY=VIEW)
+
+    def refused(what, name, password, checks, **more):
+        before = asked(), signed()
+        c = sign(name, password, **more)
+        until(what, lambda: c.poll() is not None)
+        now, want = (asked(), signed()), (before[0] + checks, before[1])
+        assert now == want, f"{what}: checks and sign-ins {now}, not {want}\n{log('host')[-1500:]}\n--- client\n{log('sign')[-2500:]}"
+
+    refused("a wrong password", me, "wrong one", 1)
+    refused("no password", me, "", 0)
+    refused("no name and no password", "", "", 0)
+    refused("another name", "root", "right one", 1)
+    refused("only NLA", me, "right one", 0, sec="nla")
+    refused("only the old encryption", me, "right one", 0, sec="rdp")
+    print("ok  wrong and missing passwords, other names and other kinds of security are refused")
+
+    a = sign(me, "right one")
+    until("the right password", lambda: same((1280, 800)), 40)
+    refused("a wrong password beside a session", me, "wrong two", 1)
+    # Through TLS and the first messages, then silent.
+    silent = socket.create_connection(("127.0.0.1", int(PORT)))
+    silent.sendall(bytes.fromhex("030000130ee000000000000100080001000000"))
+    assert silent.recv(100)[11] == 2, "TLS is agreed on"
+    trust = ssl.create_default_context()
+    trust.check_hostname, trust.verify_mode = False, ssl.CERT_NONE
+    silent = trust.wrap_socket(silent)
+    dumb = socket.create_connection(("127.0.0.1", int(PORT)))
+    began = time.time()
+    time.sleep(3)
+    assert a.poll() is None and same((1280, 800)) and signed() == 1
+    print("ok  they do not disturb a session")
+    for s in (silent, dumb):
+        s.settimeout(40)
+        try:
+            assert s.recv(1) == b""
+        except OSError as e:
+            assert not isinstance(e, TimeoutError), "a silent connection stays"
+    assert 25 < time.time() - began < 40 and a.poll() is None and same((1280, 800))
+    print("ok  who says nothing has to leave")
+
+    b = sign(me, "right one", size=(1024, 768))
+    until("the right password takes over", lambda: a.poll() is not None and same((1024, 768)), 40)
+    stop(b, signal.SIGKILL)
+    a = sign(me, "right one")
+    until("signing in again", lambda: same((1280, 800)), 40)
+    print("ok  the right password takes over, and gets in again after a lost line")
+    for i in range(5):
+        refused(f"wrong password {i + 1}", me, f"wrong one {i}", 1)
+    refused("the right one after five wrong ones", me, "right one", 0)
+    assert a.poll() is None and same((1280, 800))
+    print("ok  five wrong passwords close the sign-in, not the session")
+    assert "right one" not in log("host") and "wrong one" not in log("host")
+    stop(a)
+    stop(door)
+
+
 try:
-    {"displays": displays, "sound": sound}.get(os.environ.get("ONLY"), main)()
+    {"displays": displays, "sound": sound, "account": account}.get(os.environ.get("ONLY"), main)()
     print("All session checks passed.")
 finally:
     for p in reversed(running):

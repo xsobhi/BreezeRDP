@@ -47,14 +47,16 @@ struct State {
     windows: u32,
     repeats: bool,
     at: Option<u32>,
-    /// Who left which display, until when it is kept for them.
-    left: Option<(String, u32, Instant)>,
     controller: Option<Controller>,
     /// Ctrl, Alt, Shift and D.
     held: [bool; 4],
 }
 
+/// Who left which display, until when it is kept for them.
+pub type Left = Arc<Mutex<Option<(String, u32, Instant)>>>;
+
 pub struct Seat {
+    left: Left,
     folder: PathBuf,
     keyboard: Option<String>,
     layout: Layout,
@@ -74,9 +76,11 @@ impl Seat {
         clipboard: Clipboard,
         sound: Option<Sound>,
         wake: Arc<Wake>,
+        left: Left,
     ) -> Arc<Self> {
         let last = std::fs::read_to_string(folder.join("last")).ok();
         Arc::new(Self {
+            left,
             page: Mutex::new(Page::new(last.and_then(|n| n.parse().ok()))),
             folder,
             keyboard,
@@ -93,7 +97,6 @@ impl Seat {
                 windows: 0,
                 repeats: true,
                 at: None,
-                left: None,
                 controller: None,
                 held: [false; 4],
             }),
@@ -102,10 +105,15 @@ impl Seat {
 
     pub fn connected(self: &Arc<Self>, info: &ConnectionInfo) {
         let mut state = self.state.lock().unwrap();
-        let back = state.left.take().filter(|(client, _, until)| {
-            // The name is only a hint. Who got here knows the password.
-            *client == info.client_name && Instant::now() < *until
-        });
+        let back = self
+            .left
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|(client, _, until)| {
+                // The name is only a hint. Who got here knows the password.
+                *client == info.client_name && Instant::now() < *until
+            });
         state.present = true;
         state.newcomer = false;
         state.client = info.client_name.clone();
@@ -129,7 +137,8 @@ impl Seat {
         // A client that takes over from itself had lost its line as well.
         let broken = broken || state.newcomer;
         if let Some(number) = state.at.take().filter(|_| broken) {
-            state.left = Some((state.client.clone(), number, Instant::now() + RETURN));
+            let left = (state.client.clone(), number, Instant::now() + RETURN);
+            *self.left.lock().unwrap() = Some(left);
         }
         state.present = false;
         state.controller = None;
