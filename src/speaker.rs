@@ -1,6 +1,6 @@
-//! Sound from the computer: IMA ADPCM or plain samples, played by the system.
-//! Opus would need a library that neither Windows nor Android hands out, so it
-//! is not offered and the host falls back to ADPCM.
+//! The phone's playback behind sound.rs: IMA ADPCM or plain samples through
+//! AAudio. Android hands out no Opus decoder here, so it is not offered and the
+//! computer falls back to ADPCM.
 use crate::adpcm;
 use ironrdp_rdpsnd::{
     client::RdpsndClientHandler,
@@ -142,133 +142,8 @@ mod system {
     }
 }
 
-#[cfg(all(windows, not(test)))]
-mod system {
-    use std::{collections::VecDeque, time::Duration};
-
-    #[repr(C)]
-    struct Format {
-        tag: u16,
-        channels: u16,
-        rate: u32,
-        bytes_per_second: u32,
-        align: u16,
-        bits: u16,
-        extra: u16,
-    }
-
-    #[repr(C)]
-    struct Header {
-        data: *mut i16,
-        length: u32,
-        recorded: u32,
-        user: usize,
-        flags: u32,
-        loops: u32,
-        next: *mut Header,
-        reserved: usize,
-    }
-    const DONE: u32 = 1;
-
-    #[link(name = "winmm")]
-    unsafe extern "system" {
-        fn waveOutOpen(
-            h: *mut isize,
-            id: u32,
-            f: *const Format,
-            cb: usize,
-            i: usize,
-            fl: u32,
-        ) -> u32;
-        fn waveOutPrepareHeader(h: isize, header: *mut Header, size: u32) -> u32;
-        fn waveOutWrite(h: isize, header: *mut Header, size: u32) -> u32;
-        fn waveOutUnprepareHeader(h: isize, header: *mut Header, size: u32) -> u32;
-        fn waveOutReset(h: isize) -> u32;
-        fn waveOutClose(h: isize) -> u32;
-    }
-    const SIZE: u32 = size_of::<Header>() as u32;
-
-    /// The system keeps pointers to both until a piece is done.
-    pub struct Device(isize, VecDeque<(Box<Header>, Vec<i16>)>);
-
-    impl Device {
-        pub fn open(rate: u32, channels: u16) -> Option<Self> {
-            let align = channels * 2;
-            let format = Format {
-                tag: 1,
-                channels,
-                rate,
-                bytes_per_second: rate * u32::from(align),
-                align,
-                bits: 16,
-                extra: 0,
-            };
-            let mut handle = 0;
-            // SAFETY: WAVE_MAPPER with a PCM format and no callback.
-            let opened = unsafe { waveOutOpen(&mut handle, u32::MAX, &format, 0, 0, 0) };
-            (opened == 0).then(|| Self(handle, VecDeque::new()))
-        }
-
-        fn reap(&mut self) {
-            // SAFETY: `flags` is written by the system, the header stays put.
-            while let Some((header, _)) = self.1.front_mut()
-                && unsafe { std::ptr::read_volatile(&header.flags) } & DONE != 0
-            {
-                unsafe { waveOutUnprepareHeader(self.0, &mut **header, SIZE) };
-                self.1.pop_front();
-            }
-        }
-
-        pub fn play(&mut self, mut samples: Vec<i16>) -> bool {
-            self.reap();
-            for _ in 0..200 {
-                if self.1.len() < 6 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-                self.reap();
-            }
-            let mut header = Box::new(Header {
-                data: samples.as_mut_ptr(),
-                length: (samples.len() * 2) as u32,
-                recorded: 0,
-                user: 0,
-                flags: 0,
-                loops: 0,
-                next: std::ptr::null_mut(),
-                reserved: 0,
-            });
-            // SAFETY: header and samples live in the queue until DONE or reset.
-            unsafe {
-                if self.1.len() >= 6 || waveOutPrepareHeader(self.0, &mut *header, SIZE) != 0 {
-                    return false;
-                }
-                if waveOutWrite(self.0, &mut *header, SIZE) != 0 {
-                    waveOutUnprepareHeader(self.0, &mut *header, SIZE);
-                    return false;
-                }
-            }
-            self.1.push_back((header, samples));
-            true
-        }
-    }
-
-    impl Drop for Device {
-        fn drop(&mut self) {
-            // SAFETY: reset hands every header back before they are freed.
-            unsafe {
-                waveOutReset(self.0);
-                for (header, _) in &mut self.1 {
-                    waveOutUnprepareHeader(self.0, &mut **header, SIZE);
-                }
-                waveOutClose(self.0);
-            }
-        }
-    }
-}
-
-// shortcut: no sound on Linux and macOS viewers yet, and none in tests.
-#[cfg(any(test, not(any(windows, target_os = "android"))))]
+// The host's tests compile this file too, without a device to play on.
+#[cfg(test)]
 mod system {
     pub struct Device;
     impl Device {

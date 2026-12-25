@@ -62,6 +62,7 @@ jni = "0.21"
 
 [target.'cfg(windows)'.dependencies]
 ironrdp-egfx-native = "0.3"
+ironrdp-rdpsnd-native = "0.10"
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 ironrdp-cliprdr-native = "0.10"

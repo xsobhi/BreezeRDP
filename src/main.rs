@@ -12,6 +12,7 @@ mod fullscreen;
 mod gfx_tests;
 mod host;
 // The viewer on Windows gets scancodes from the system instead of `scan`.
+#[cfg(test)]
 mod adpcm;
 #[cfg_attr(windows, allow(dead_code))]
 mod input;
@@ -22,6 +23,8 @@ mod native;
 #[allow(dead_code)]
 mod phone;
 mod profile;
+mod sound;
+#[cfg(test)]
 mod speaker;
 // The library's session API, here for its tests.
 #[cfg(test)]
@@ -80,6 +83,9 @@ enum Command {
         /// Keep the clipboards of the two computers apart
         #[arg(long)]
         no_clipboard: bool,
+        /// Leave the sound of the other computer off
+        #[arg(long)]
+        no_sound: bool,
         #[arg(long, hide = true)]
         password_stdin: bool,
         /// Default 3389, or 3390 together with --pin (a shared BreezeRDP desktop)
@@ -155,6 +161,7 @@ fn main() -> Result<()> {
             fixed_size,
             reconnect,
             no_clipboard,
+            no_sound,
             password_stdin,
             port,
             user,
@@ -199,7 +206,7 @@ fn main() -> Result<()> {
                 password,
                 udp: true,
                 clipboard: !no_clipboard,
-                sound: profile != Profile::Slow,
+                sound: !no_sound,
             };
             rt.block_on(Box::pin(viewer::open(options, fixed_size, reconnect)))
         }

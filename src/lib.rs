@@ -5,6 +5,7 @@
 // The library uses part of what the program needs.
 #![allow(dead_code)]
 
+#[cfg(any(target_os = "android", test))]
 mod adpcm;
 #[cfg(target_os = "android")]
 mod android;
@@ -15,6 +16,8 @@ mod late;
 mod phone;
 mod profile;
 mod session;
+mod sound;
+#[cfg(any(target_os = "android", test))]
 mod speaker;
 mod trust;
 mod udp;

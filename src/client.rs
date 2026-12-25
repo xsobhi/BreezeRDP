@@ -2,6 +2,7 @@ use crate::{
     Profile, auth,
     clipboard::Clipboard,
     late::Late,
+    sound,
     trust::{self, Seen, Store},
     udp,
 };
@@ -207,7 +208,7 @@ fn config(opts: Options) -> Result<conn::Config> {
         enable_audio_playback: opts.sound,
         enable_audio_capture: false,
         redirect_multiple_audio_devices: false,
-        audio_playback_mode: None,
+        audio_playback_mode: (opts.sound && sound::HERE).then_some(conn::AudioPlaybackMode::Client),
         performance_flags,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
@@ -352,12 +353,11 @@ async fn negotiate(
     let sound = options.sound;
     let mut machine = ClientConnector::new(config(options)?, tcp.local_addr()?)
         .with_static_channel(channels.await?);
-    if sound {
-        let speaker = Box::new(crate::speaker::Speaker::default());
-        machine.attach_static_channel(ironrdp_rdpsnd::client::Rdpsnd::new(speaker));
-    }
     if let Some(clipboard) = clipboard {
         machine.attach_static_channel(clipboard);
+    }
+    if sound {
+        sound::attach(&mut machine);
     }
     let mut socket = TokioFramed::new(tcp);
     let start = rdp::connect_begin(&mut socket, &mut machine)
@@ -585,7 +585,15 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
     };
     // Starting the decoder takes a moment, about as long as reaching the server.
     let decoder = tokio::task::spawn_blocking(tested_h264);
-    let channels = async { Ok(channels(decoder.await?)) };
+    let sound = options.sound;
+    let channels = async {
+        let channels = channels(decoder.await?);
+        Ok(if sound {
+            sound::dynamic(channels)
+        } else {
+            channels
+        })
+    };
     let (tcp, mut machine, start, nla) = negotiate(options, channels, remote).await?;
     ensure!(
         nla || !known.is_some_and(|k| k.nla),
