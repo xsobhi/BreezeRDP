@@ -104,7 +104,7 @@ breezerdp connect workstation.example.net --user alice --domain EXAMPLE
 
 **Sign-in method.** The viewer offers NLA (CredSSP) and TLS, and the server picks. With NLA the server checks the password before it opens a desktop. A server with TLS only receives the password through the verified connection. If a computer used NLA before and stops offering it, BreezeRDP asks again. The old RDP encryption is never used.
 
-**Graphics.** The viewer offers the RDP graphics pipeline: ClearCodec, planar, RemoteFX and progressive pictures, plus a picture cache of up to 100 MB that lasts for the session. A server without the pipeline draws the older way. H.264 is offered only on Windows, and only after the decoder that comes with Windows has decoded a test picture correctly. `breezerdp check` prints whether it did.
+**Graphics.** The viewer offers the RDP graphics pipeline: ClearCodec, planar, RemoteFX and progressive pictures, plus a picture cache of up to 100 MB. A server without the pipeline draws the older way. H.264 is offered only on Windows, and only after the decoder that comes with Windows has decoded a test picture correctly. `breezerdp check` prints whether it did.
 
 **Slow lines.** With `--profile slow` the viewer asks for a desktop without wallpaper, animations and window contents while dragging, and says that the line is slow. `balanced` asks for the same plain desktop and lets the server measure the line. `native` leaves everything on. Font smoothing stays on in all three. The server decides what it follows.
 
@@ -124,7 +124,11 @@ What you copy, text and pictures included, is announced only while the viewer ha
 
 **Sound.** The Windows viewer plays what the other computer plays: Opus, AAC, ADPCM and PCM, whichever the server lists first. About 200 ms are kept ready so that a busy line does not chop the sound, and whatever piles up beyond that during an interruption is left out, so the delay does not grow. Untick **Play sound**, or use `--no-sound`, to leave it off and save the bandwidth. The viewers for Linux and macOS have no sound, and a shared BreezeRDP desktop sends none. The microphone is not passed on.
 
-**Saved computers** keep a name, address, port, user, profile and the choices for clipboard and sound, never the password. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
+**Saved password (Windows).** Tick **Save password** and the password goes into the Windows Credential Manager once the desktop has opened with it. Windows encrypts it for your account on this computer. There is one entry for each user and address, and the next connection there needs no typing. **Forget** deletes it, and so does removing the saved computer. Without the tick nothing is saved.
+
+**Kept pictures (Windows).** With **Keep pictures here for a faster start**, or `--keep-pictures`, the picture cache stays on your computer after the session. A server that takes it back need not send those parts of the desktop again. The file is encrypted for your Windows account, holds at most 32 MB for each computer, and only the last eight computers are kept, under `%LOCALAPPDATA%\BreezeRDP\pictures`. It is on by default only where the password is saved. Unticking it, **Delete** and **Forget** remove the file.
+
+**Saved computers** keep a name, address, port, user, profile and the choices for clipboard, sound and pictures, never the password. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
 
 Automatic redirects to another server are disabled.
 
@@ -173,7 +177,7 @@ Windows capture requires a connected desktop. If `check` reports a solid-color f
 
 One primary display and one viewer are supported. Restart the host after changing display topology. Common physical keys use the host keyboard layout. International input, shortcuts reserved by the OS, multi-monitor coordinates and high-DPI scaling need more testing.
 
-Files on the clipboard work in the Windows viewer only. Microphone, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard, sound, UDP or H.264. The picture cache is not kept between sessions. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
+Files on the clipboard work in the Windows viewer only. Microphone, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard, sound, UDP or H.264. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
 
 ## Project components
 

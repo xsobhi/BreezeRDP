@@ -18,6 +18,14 @@ pub struct WindowsClient {
     pub(crate) multimon: bool,
 }
 
+/// With its whole path: a file of that name beside ours is not what we want.
+#[cfg(windows)]
+pub fn system_program(name: &str) -> Result<std::path::PathBuf> {
+    use anyhow::Context;
+    let root = std::env::var_os("SystemRoot").context("Missing Windows system root")?;
+    Ok(std::path::PathBuf::from(root).join("System32").join(name))
+}
+
 impl WindowsClient {
     fn arguments(&self) -> Result<Vec<String>> {
         let mut args = Vec::new();
@@ -57,10 +65,7 @@ impl WindowsClient {
     #[cfg(windows)]
     pub fn launch(&self) -> Result<()> {
         use anyhow::Context;
-        let root = std::env::var_os("SystemRoot").context("Missing Windows system root")?;
-        let path = std::path::PathBuf::from(root)
-            .join("System32")
-            .join("mstsc.exe");
+        let path = system_program("mstsc.exe")?;
         ensure!(
             path.is_absolute() && path.is_file(),
             "Microsoft Remote Desktop Connection is unavailable"

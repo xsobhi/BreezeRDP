@@ -23,6 +23,8 @@ mod late;
 mod layout;
 #[cfg(any(windows, test))]
 mod native;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pictures;
 mod scene;
 mod sound;
 #[cfg(windows)]
@@ -34,6 +36,7 @@ mod transfer;
 mod transfer_tests;
 mod trust;
 mod udp;
+mod vault;
 mod viewer;
 
 use anyhow::{Result, ensure};
@@ -85,6 +88,10 @@ enum Command {
         /// Leave the sound of the other computer off
         #[arg(long)]
         no_sound: bool,
+        /// Keep pictures of the desktop on this computer, encrypted, for a faster next start
+        #[cfg(windows)]
+        #[arg(long)]
+        keep_pictures: bool,
         #[arg(long, hide = true)]
         password_stdin: bool,
         /// Default 3389, or 3390 together with --pin (a shared BreezeRDP desktop)
@@ -185,6 +192,8 @@ fn main() -> Result<()> {
             reconnect,
             no_clipboard,
             no_sound,
+            #[cfg(windows)]
+            keep_pictures,
             password_stdin,
             port,
             user,
@@ -230,6 +239,10 @@ fn main() -> Result<()> {
                 udp: true,
                 clipboard: !no_clipboard,
                 sound: !no_sound,
+                #[cfg(windows)]
+                pictures: keep_pictures,
+                #[cfg(not(windows))]
+                pictures: false,
             };
             rt.block_on(Box::pin(viewer::open(options, fixed_size, reconnect)))
         }

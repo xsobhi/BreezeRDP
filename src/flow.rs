@@ -53,7 +53,9 @@ pub async fn run(
 ) -> (Result<()>, bool) {
     let result = pass(&mut session, &shared, orders).await;
     shared.ring();
-    (result, session.over_udp())
+    let over_udp = session.over_udp();
+    session.keep_pictures();
+    (result, over_udp)
 }
 
 async fn clipboard(session: &mut Session, shared: &Shared) -> Result<()> {

@@ -1018,6 +1018,7 @@ mod tests {
                 password: "secret".into(),
                 clipboard: true,
                 sound: false,
+                pictures: false,
                 udp: false,
             };
             let mut session = Box::pin(client::connect(options)).await.unwrap();

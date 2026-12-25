@@ -3,7 +3,9 @@
 use crate::{
     Profile, auth, capture, client,
     host::{self, Control, Status},
+    pictures,
     trust::{self, Doubt, Question, Store},
+    vault,
 };
 use anyhow::{Context, Result, ensure};
 use egui::{self, Color32 as Color, RichText as Text, Stroke, Ui, vec2};
@@ -48,6 +50,16 @@ struct Target {
     apart: bool,
     /// Its sound stays off.
     mute: bool,
+    /// Keep pictures between sessions. Not chosen: if its password is saved.
+    pictures: Option<bool>,
+}
+
+/// What is saved for the computer and user in the form.
+#[derive(Default)]
+struct Saved {
+    entry: String,
+    password: bool,
+    pictures: bool,
 }
 
 fn port(s: &str) -> Result<u16> {
@@ -110,6 +122,11 @@ impl Target {
         Ok(())
     }
 
+    fn entry(&self) -> String {
+        let port = port(&self.port).unwrap_or_default();
+        vault::entry(&trust::address(&self.host, port), self.user.trim())
+    }
+
     fn arguments(&self, profile: Profile) -> Result<Vec<String>> {
         let name = self.host.trim();
         ensure!(
@@ -166,10 +183,12 @@ struct Computer {
     profile: Profile,
     apart: bool,
     mute: bool,
+    pictures: Option<bool>,
 }
 
 const APART: &str = "no clipboard";
 const MUTE: &str = "no sound";
+const PICTURES: [&str; 2] = ["no pictures", "pictures"];
 
 impl Computer {
     fn parse(line: &str) -> Option<Self> {
@@ -186,20 +205,24 @@ impl Computer {
             profile: Profile::ALL.into_iter().find(|p| p.label() == profile)?,
             apart: rest.contains(&APART),
             mute: rest.contains(&MUTE),
+            pictures: [false, true]
+                .into_iter()
+                .find(|on| rest.contains(&PICTURES[usize::from(*on)])),
         })
     }
 
     fn line(&self) -> String {
         let field = |s: &str| s.replace(char::is_control, " ").trim().to_string();
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             field(&self.name),
             field(&self.host),
             self.port,
             field(&self.user),
             self.profile.label(),
             if self.apart { APART } else { "clipboard" },
-            if self.mute { MUTE } else { "sound" }
+            if self.mute { MUTE } else { "sound" },
+            self.pictures.map_or("", |on| PICTURES[usize::from(on)])
         )
     }
 }
@@ -230,14 +253,44 @@ impl Drop for Sharing {
 struct Viewer {
     child: Child,
     output: Receiver<String>,
+    /// To save as soon as the computer has accepted it.
+    password: Option<(String, Zeroizing<String>)>,
 }
 impl Drop for Viewer {
     fn drop(&mut self) {
+        // Closing its window lets it sign off and put its pictures away.
+        #[cfg(windows)]
+        if let Ok(None) = self.child.try_wait()
+            && close_window(self.child.id())
+        {
+            for _ in 0..60 {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
     }
+}
+
+#[cfg(windows)]
+fn close_window(process: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    // Without /F this only asks, like the button in the title bar.
+    let Ok(program) = crate::native::system_program("taskkill.exe") else {
+        return false;
+    };
+    let mut ask = Command::new(program);
+    ask.args(["/PID", &process.to_string()])
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    ask.status().is_ok_and(|status| status.success())
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -351,6 +404,9 @@ struct Desktop {
     microsoft: Microsoft,
     profile: Profile,
     secret: Zeroizing<String>,
+    /// The person wants the password they type saved.
+    keep: bool,
+    saved: Saved,
     computers: Vec<Computer>,
     name: String,
     check: Option<Receiver<Result<Option<Question>>>>,
@@ -388,6 +444,8 @@ impl Default for Desktop {
             },
             profile: Profile::Balanced,
             secret: Zeroizing::default(),
+            keep: false,
+            saved: Default::default(),
             sharing: None,
             viewer: None,
             info: String::new(),
@@ -412,6 +470,13 @@ impl Desktop {
     fn connect(&mut self) -> Result<()> {
         self.target.import()?;
         self.target.arguments(self.profile)?;
+        if self.password_saved() && self.secret.is_empty() {
+            self.secret = vault::load(&self.saved.entry)?;
+            // Not typed, so there is nothing new to save.
+            self.keep = false;
+        } else {
+            self.keep |= self.saved.password;
+        }
         ensure!(
             !self.secret.is_empty(),
             "Enter the password for this connection."
@@ -441,6 +506,37 @@ impl Desktop {
         Ok(())
     }
 
+    /// Is there a password for the computer and user in the form?
+    fn password_saved(&mut self) -> bool {
+        if self.target.shared {
+            self.keep = false;
+            self.saved = Default::default();
+        } else {
+            let entry = self.target.entry();
+            if entry != self.saved.entry {
+                self.saved = Saved {
+                    password: vault::exists(&entry),
+                    pictures: pictures::exist(&entry),
+                    entry,
+                };
+            }
+        }
+        self.saved.password
+    }
+
+    /// Something was forgotten, or not. Look again.
+    fn after(&mut self, forgotten: Result<()>) {
+        if let Err(e) = forgotten {
+            self.error = e.to_string();
+        }
+        self.saved = Default::default();
+    }
+
+    fn keeps_pictures(&self) -> bool {
+        let default = self.saved.password || self.keep;
+        vault::HERE && !self.target.shared && self.target.pictures.unwrap_or(default)
+    }
+
     fn trust(&mut self, question: &Question) -> Result<()> {
         Store::open()?.accept(question)?;
         self.open_viewer()
@@ -458,6 +554,7 @@ impl Desktop {
             profile: self.profile,
             apart: self.target.apart,
             mute: self.target.mute,
+            pictures: self.target.pictures,
         };
         self.name = saved.name.clone();
         self.store_computers(
@@ -487,15 +584,23 @@ impl Desktop {
         self.target.user = computer.user;
         self.target.apart = computer.apart;
         self.target.mute = computer.mute;
+        self.target.pictures = computer.pictures;
         self.profile = computer.profile;
         self.name = computer.name;
+        self.keep = false;
         self.secret.zeroize();
         self.error.clear();
         self.info.clear();
     }
 
     fn open_viewer(&mut self) -> Result<()> {
-        let args = self.target.arguments(self.profile)?;
+        let mut args = self.target.arguments(self.profile)?;
+        self.password_saved();
+        if self.keeps_pictures() {
+            args.push("--keep-pictures".into());
+        } else if self.saved.pictures {
+            pictures::forget(&self.saved.entry)?;
+        }
         let mut cmd = Command::new(std::env::current_exe()?);
         #[cfg(windows)]
         {
@@ -520,7 +625,14 @@ impl Desktop {
                 }
             }
         });
-        let mut viewer = Viewer { child, output };
+        let password = self
+            .keep
+            .then(|| (self.target.entry(), self.secret.clone()));
+        let mut viewer = Viewer {
+            child,
+            output,
+            password,
+        };
         let result = viewer
             .child
             .stdin
@@ -672,6 +784,15 @@ impl Desktop {
                 if let Some(message) = line.strip_prefix("Error: ") {
                     self.error = message.to_string();
                 } else {
+                    if line == "Desktop ready"
+                        && let Some((entry, password)) = viewer.password.take()
+                    {
+                        if let Err(e) = vault::save(&entry, &password) {
+                            self.error = e.to_string();
+                        }
+                        self.saved = Default::default();
+                        self.keep = false;
+                    }
                     self.info = line;
                 }
             }
@@ -685,6 +806,7 @@ impl Desktop {
                     String::new()
                 };
                 self.viewer = None;
+                self.saved = Default::default();
             }
         }
     }
@@ -799,6 +921,7 @@ impl Desktop {
         }
         let sharing = self.page == Page::Share;
         let mut submit = false;
+        let saved = !sharing && self.password_saved();
         if !sharing {
             self.kinds(ui);
         }
@@ -885,6 +1008,8 @@ impl Desktop {
                 &mut self.secret,
                 if sharing {
                     "At least 12 characters"
+                } else if saved {
+                    "Saved"
                 } else {
                     "Required"
                 },
@@ -957,10 +1082,38 @@ impl Desktop {
                     self.target.mute = !play;
                 }
             });
-            ui.checkbox(
-                &mut self.target.reconnect,
-                "Reconnect after a network interruption",
-            );
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.target.reconnect,
+                    "Reconnect after a network interruption",
+                );
+                if saved {
+                    ui.label("Password saved");
+                    if ui.button("Forget").clicked() {
+                        let entry = &self.saved.entry;
+                        let forgotten = vault::forget(entry).and(pictures::forget(entry));
+                        self.after(forgotten);
+                    }
+                } else if vault::HERE && !self.target.shared {
+                    ui.checkbox(&mut self.keep, "Save password");
+                }
+            });
+            if vault::HERE && !self.target.shared {
+                ui.horizontal(|ui| {
+                    let mut keep = self.keeps_pictures();
+                    let label = "Keep pictures here for a faster start";
+                    let tick = ui.checkbox(&mut keep, label);
+                    if tick
+                        .on_hover_text("Parts of the desktop, encrypted for your Windows account.")
+                        .changed()
+                    {
+                        self.target.pictures = Some(keep);
+                    }
+                    if self.saved.pictures && ui.button("Delete").clicked() {
+                        self.after(pictures::forget(&self.saved.entry));
+                    }
+                });
+            }
         }
         if primary(ui, if sharing { "Start sharing" } else { "Connect" }, BLUE) || submit {
             self.info.clear();
@@ -1032,7 +1185,15 @@ impl Desktop {
                 .clicked()
             {
                 let name = std::mem::take(&mut self.name);
-                result = self.store_computers(|list| list.retain(|c| c.name != name.trim()));
+                let gone = self.computers.iter().find(|c| c.name == name.trim());
+                let entry = gone.map(|c| vault::entry(&trust::address(&c.host, c.port), &c.user));
+                let forgotten = entry.map_or(Ok(()), |entry| {
+                    vault::forget(&entry).and(pictures::forget(&entry))
+                });
+                self.saved = Default::default();
+                result = self
+                    .store_computers(|list| list.retain(|c| c.name != name.trim()))
+                    .and(forgotten);
             }
         });
         if let Some(computer) = chosen {
@@ -1341,6 +1502,7 @@ mod tests {
             profile: Profile::Slow,
             apart: true,
             mute: true,
+            pictures: Some(false),
         };
         let line = saved.line();
         assert_eq!(line.lines().count(), 1);
@@ -1348,10 +1510,10 @@ mod tests {
         assert_eq!(back.name, "Desk at work");
         assert_eq!((back.port, back.profile), (3389, Profile::Slow));
         assert_eq!((back.host, back.user), (saved.host, saved.user));
-        assert!(back.apart && back.mute);
+        assert!(back.apart && back.mute && back.pictures == Some(false));
         // As version 0.4.0 wrote it: the clipboard is shared.
         let old = Computer::parse("desk\thost\t3389\tuser\tSlow").unwrap();
-        assert!(!old.apart && !old.mute);
+        assert!(!old.apart && !old.mute && old.pictures.is_none());
         assert_eq!(Computer::parse(old.line().trim_end()).unwrap(), old);
         assert!(Computer::parse("desk\thost\tport\tuser\tSlow").is_none());
     }
