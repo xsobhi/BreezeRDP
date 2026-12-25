@@ -11,6 +11,8 @@ mod diagnostics;
 #[cfg(target_os = "linux")]
 mod displays;
 mod gfx;
+#[cfg(target_os = "linux")]
+mod guests;
 mod host;
 mod input;
 mod layout;

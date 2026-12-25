@@ -5,8 +5,9 @@
 //! anybody who gets through TLS, so every connection has a server and a seat
 //! of its own here, and leaves the others alone until its password was right.
 use crate::{
+    guests::{Guests, Place, home},
     seat::Seat,
-    session::{self, Host, Tries},
+    session::{self, Host},
 };
 use anyhow::{Context, Result, bail, ensure};
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
@@ -18,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::CStr,
     io::Write,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     os::fd::AsFd,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -28,7 +29,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Mutex as Queue, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{Mutex as Queue, Notify, mpsc, oneshot},
     time::{sleep, timeout},
 };
 use zeroize::Zeroizing;
@@ -41,10 +42,9 @@ const CHECK: Duration = Duration::from_secs(5);
 const LONGEST: usize = 511;
 /// From the first byte to the right password. Some clients ask for it meanwhile.
 const PATIENCE: Duration = Duration::from_secs(30);
-/// Clients that are refused try the same password again by themselves.
-const AGAIN: Duration = Duration::from_secs(10);
-/// Connections at a time that have not signed in.
-const STRANGERS: usize = 8;
+/// After a wrong password from an address nobody signed in from, before the
+/// next check for any such address. Many addresses guess no faster than one.
+const BRAKE: Duration = Duration::from_millis(250);
 /// For the present session to say goodbye.
 const GOODBYE: Duration = Duration::from_millis(750);
 
@@ -102,34 +102,70 @@ fn check(program: &Path, user: &str, password: &str) -> Result<bool> {
 struct Guard {
     program: PathBuf,
     user: String,
-    /// Held during a check, so that many connections get no more tries.
-    tries: Queue<Tries>,
-    /// The last wrong name and password, as a hash that means nothing elsewhere.
-    wrong: Mutex<Option<([u8; 32], Instant)>>,
+    guests: Arc<Mutex<Guests>>,
+    /// One check at a time for strangers, and one for addresses that somebody
+    /// signed in from: a crowd makes only strangers wait.
+    turns: [Arc<Queue<()>>; 2],
     salt: [u8; 32],
 }
 
 impl Guard {
-    async fn admits(&self, credentials: &Credentials, origin: CredentialOrigin) -> bool {
+    fn new(program: PathBuf, user: String) -> Self {
+        Self {
+            program,
+            user,
+            guests: Arc::default(),
+            turns: Default::default(),
+            salt: rand::random(),
+        }
+    }
+
+    async fn admits(
+        self: &Arc<Self>,
+        from: IpAddr,
+        credentials: &Credentials,
+        origin: CredentialOrigin,
+    ) -> bool {
         // Some clients look first and ask for the password then.
         if origin != CredentialOrigin::ClientInfo || credentials.password.is_empty() {
             eprintln!("Sign-in without a password refused");
             return false;
         }
-        let mut tries = self.tries.lock().await;
-        if tries.closed(Instant::now()) {
-            eprintln!("Sign-in refused, too many wrong passwords");
-            return false;
-        }
+        let (guard, credentials) = (self.clone(), credentials.clone());
+        let (tell, answer) = oneshot::channel();
+        // On its own, so that a client that hangs up is counted all the same.
+        tokio::spawn(async move {
+            let friend = guard.guests.lock().unwrap().friend(from);
+            let _turn = guard.turns[usize::from(friend)].lock().await;
+            if tell.is_closed() {
+                return;
+            }
+            let tried = guard.tries(from, &credentials).await;
+            let _ = tell.send(tried == Some(true));
+            if tried == Some(false) && !friend {
+                sleep(BRAKE).await;
+            }
+        });
+        answer.await.unwrap_or(false)
+    }
+
+    /// None if the password was not looked at.
+    async fn tries(&self, from: IpAddr, credentials: &Credentials) -> Option<bool> {
         let mut hash = Sha256::new_with_prefix(self.salt);
         hash.update(&credentials.username);
         hash.update([0]);
         hash.update(&credentials.password);
         let hash: [u8; 32] = hash.finalize().into();
-        let same = |(wrong, at): ([u8; 32], Instant)| wrong == hash && at.elapsed() < AGAIN;
-        if self.wrong.lock().unwrap().is_some_and(same) {
-            eprintln!("Sign-in refused, the same wrong password again");
-            return false;
+        {
+            let guests = self.guests.lock().unwrap();
+            if guests.closed(from, Instant::now()) {
+                eprintln!("Sign-in from {from} refused, too many wrong passwords");
+                return None;
+            }
+            if guests.repeats(from, &hash, Instant::now()) {
+                eprintln!("Sign-in from {from} refused, the same wrong password again");
+                return None;
+            }
         }
         let right = if credentials.username == self.user {
             let password = Zeroizing::new(credentials.password.clone());
@@ -146,12 +182,12 @@ impl Guard {
         } else {
             false
         };
-        tries.result(right, Instant::now());
+        let mut guests = self.guests.lock().unwrap();
+        guests.result(from, hash, right, Instant::now());
         if !right {
-            *self.wrong.lock().unwrap() = Some((hash, Instant::now()));
-            eprintln!("Sign-in failed: wrong name or password");
+            eprintln!("Sign-in from {from} failed: wrong name or password");
         }
-        right
+        Some(right)
     }
 }
 
@@ -184,8 +220,9 @@ struct Entry {
     guard: Arc<Guard>,
     present: Arc<Queue<Option<Session>>>,
     new: Mutex<Option<Session>>,
-    /// A place among the strangers, given back by whoever signs in.
-    stranger: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    from: IpAddr,
+    /// A place among those at the door, given back by whoever signs in.
+    stranger: Arc<Mutex<Option<Place>>>,
 }
 
 #[async_trait::async_trait]
@@ -202,7 +239,7 @@ impl CredentialValidator for Entry {
         credentials: &Credentials,
         origin: CredentialOrigin,
     ) -> Result<CredentialDecision, CredentialValidationError> {
-        if !self.guard.admits(credentials, origin).await {
+        if !self.guard.admits(self.from, credentials, origin).await {
             return Ok(CredentialDecision::Reject);
         }
         let mut present = self.present.lock().await;
@@ -242,20 +279,12 @@ pub async fn serve(host: Host, listener: TcpListener) -> Result<()> {
         unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 0,
         "Passwords cannot be checked under NoNewPrivileges. Run breezerdp session setup again."
     );
-    let guard = Arc::new(Guard {
-        program: CHECKER.into(),
-        user: name()?,
-        tries: Queue::default(),
-        wrong: Mutex::default(),
-        salt: rand::random(),
-    });
+    let guard = Arc::new(Guard::new(CHECKER.into(), name()?));
     let host = Arc::new(host);
     let present = Arc::new(Queue::new(None));
-    let strangers = Arc::new(Semaphore::new(STRANGERS));
     tokio::task::LocalSet::new()
         .run_until(async {
             loop {
-                let place = strangers.clone().acquire_owned().await?;
                 let (stream, peer) = match session::accept(&listener).await {
                     Ok(new) => new,
                     Err(e) => {
@@ -265,7 +294,7 @@ pub async fn serve(host: Host, listener: TcpListener) -> Result<()> {
                 };
                 let (host, guard, present) = (host.clone(), guard.clone(), present.clone());
                 tokio::task::spawn_local(async move {
-                    connection(&host, guard, present, place, stream, peer).await;
+                    connection(&host, guard, present, stream, peer).await;
                 });
             }
         })
@@ -276,7 +305,6 @@ async fn connection(
     host: &Host,
     guard: Arc<Guard>,
     present: Arc<Queue<Option<Session>>>,
-    place: OwnedSemaphorePermit,
     stream: TcpStream,
     peer: SocketAddr,
 ) {
@@ -287,6 +315,8 @@ async fn connection(
     let mut leaving = Leaving(seat.seat.clone(), true);
     let mut server = host.server(&seat, false, Box::new(Welcome(seat.seat.clone())));
     let cut = Arc::new(Notify::new());
+    let from = home(peer.ip());
+    let place = Place::take(&guard.guests, from, cut.clone());
     let stranger = Arc::new(Mutex::new(Some(place)));
     let entry = Entry {
         guard,
@@ -297,6 +327,7 @@ async fn connection(
             cut: cut.clone(),
             gone,
         })),
+        from,
         stranger: stranger.clone(),
     };
     server.set_credential_validator(Some(Arc::new(entry)));
@@ -309,7 +340,12 @@ async fn connection(
     };
     let end = tokio::select! {
         end = Box::pin(server.run_connection(stream)) => end.map_err(anyhow::Error::from),
-        () = cut.notified() => Err(anyhow::anyhow!("Another client took over")),
+        () = cut.notified() => {
+            // Either somebody signed in, or too many are at the door.
+            let crowded = stranger.lock().unwrap().is_some();
+            let why = if crowded { "Its place was needed" } else { "Another client took over" };
+            Err(anyhow::anyhow!(why))
+        }
         () = late => Err(anyhow::anyhow!("No sign-in")),
     };
     leaving.1 = end.is_err();
@@ -338,7 +374,7 @@ mod tests {
 
     /// Stands in for the program of the system. It wants "right one" and a
     /// zero byte, writes down each call, and hangs for "slow".
-    fn guard() -> (Guard, PathBuf) {
+    fn guard() -> (Arc<Guard>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("breeze-checker-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("checker");
@@ -351,24 +387,24 @@ given=$(/usr/bin/od -An -c | /usr/bin/tr -d ' \\n')
 ";
         std::fs::write(&program, text).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let guard = Guard {
-            program,
-            user: "me".into(),
-            tries: Queue::default(),
-            wrong: Mutex::default(),
-            salt: [1; 32],
-        };
+        let guard = Arc::new(Guard::new(program, "me".into()));
         (guard, dir)
     }
 
-    async fn ask(guard: &Guard, user: &str, password: &str) -> bool {
+    const MINE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1));
+
+    async fn ask(guard: &Arc<Guard>, user: &str, password: &str) -> bool {
+        ask_from(MINE, guard, user, password).await
+    }
+
+    async fn ask_from(from: IpAddr, guard: &Arc<Guard>, user: &str, password: &str) -> bool {
         let credentials = Credentials {
             username: user.into(),
             password: password.into(),
             domain: None,
         };
         guard
-            .admits(&credentials, CredentialOrigin::ClientInfo)
+            .admits(from, &credentials, CredentialOrigin::ClientInfo)
             .await
     }
 
@@ -388,7 +424,7 @@ given=$(/usr/bin/od -An -c | /usr/bin/tr -d ' \\n')
             domain: None,
         };
         let origin = CredentialOrigin::CredSspDelegated;
-        assert!(!guard.admits(&delegated, origin).await);
+        assert!(!guard.admits(MINE, &delegated, origin).await);
 
         // The same one again is no new try.
         for _ in 0..9 {
@@ -402,6 +438,10 @@ given=$(/usr/bin/od -An -c | /usr/bin/tr -d ' \\n')
         let before = calls();
         assert!(!ask(&guard, "me", "right one").await, "closed by now");
         assert_eq!(calls(), before);
+        // Only that address: the owner still gets in from another one.
+        let other = IpAddr::from([10, 0, 0, 2]);
+        assert!(ask_from(other, &guard, "me", "right one").await);
+        assert!(!ask(&guard, "me", "right one").await, "still closed");
 
         // A checker that hangs or is missing admits nobody.
         let start = Instant::now();

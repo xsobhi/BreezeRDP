@@ -399,12 +399,38 @@ def account():
     until("the desktop starts", lambda: os.path.exists(ROOT + "/run/breezerdp/display"))
     door = start(BIN, "session", "host", "--bind", f"127.0.0.1:{PORT}", "--system-password", log="host")
     until("the host listens", lambda: "Ready on" in log("host"))
-    asked = lambda: log("host").count("Sign-in failed")
+    asked = lambda: log("host").count("failed: wrong name")
     signed = lambda: log("host").count("Signed in")
 
-    def sign(name, password, *more, size=(1280, 800), sec="tls"):
+    def relay(own):
+        """A port whose connections reach the host from another address."""
+        door = socket.create_server(("127.0.0.1", 0))
+
+        def copy(a, b):
+            try:
+                while data := a.recv(65536):
+                    b.sendall(data)
+            except OSError:
+                pass
+            for s in (a, b):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def work():
+            while True:
+                a = door.accept()[0]
+                b = socket.create_connection(("127.0.0.1", int(PORT)), source_address=(own, 0))
+                for pair in ((a, b), (b, a)):
+                    threading.Thread(target=copy, args=pair, daemon=True).start()
+
+        threading.Thread(target=work, daemon=True).start()
+        return door.getsockname()[1]
+
+    def sign(name, password, *more, size=(1280, 800), sec="tls", port=PORT):
         given = [f"/u:{name}"] * bool(name) + [f"/p:{password}"]
-        return start("xfreerdp3", f"/v:127.0.0.1:{PORT}", *given, "/cert:ignore", f"/size:{size[0]}x{size[1]}", f"/sec:{sec}", "/gfx",
+        return start("xfreerdp3", f"/v:127.0.0.1:{port}", *given, "/cert:ignore", f"/size:{size[0]}x{size[1]}", f"/sec:{sec}", "/gfx",
                      "/log-level:WARN", "+clipboard", "-decorations", "/window-position:0x0", "-grab-keyboard", *more, log="sign", DISPLAY=VIEW)
 
     def refused(what, name, password, checks, **more):
@@ -457,6 +483,27 @@ def account():
     refused("the right one after five wrong ones", me, "right one", 0)
     assert a.poll() is None and same((1280, 800))
     print("ok  five wrong passwords close the sign-in, not the session")
+    b = sign(me, "right one", size=(1024, 768), port=relay("127.0.0.2"))
+    until("the right password from another address", lambda: a.poll() is not None and same((1024, 768)), 40)
+    print("ok  but not for another address")
+    crowd = [socket.create_connection(("127.0.0.1", int(PORT)), source_address=(f"127.0.1.{i}", 0)) for i in range(1, 60)]
+    time.sleep(2)
+    for s in crowd:
+        s.setblocking(False)
+
+    def there(s):
+        try:
+            return s.recv(1) != b""
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+
+    left = sum(map(there, crowd))
+    assert 0 < left <= 32, f"{left} strangers stay"
+    a = sign(me, "right one", port=relay("127.0.0.2"))
+    until("signing in through a crowd", lambda: b.poll() is not None and same((1280, 800)), 40)
+    print("ok  a crowd at the door keeps nobody out who was here before")
     assert "right one" not in log("host") and "wrong one" not in log("host")
     stop(a)
     stop(door)
