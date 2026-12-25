@@ -1,0 +1,165 @@
+package io.github.xsobhi.breezerdp
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.os.Looper
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.TextView
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowDialog
+import java.io.File
+
+/** The core, pretended: the screens run without the Rust library. */
+@Implements(Native::class)
+class FakeNative {
+    companion object {
+        val sent = mutableListOf<String>()
+        @Volatile var events = ArrayDeque<String>()
+    }
+
+    @Implementation fun probe(host: String, port: Int, trusted: String): Array<String>? = null
+
+    @Implementation fun open(host: String, port: Int, user: String, domain: String, password: String, profile: Int, trusted: String) = 1L
+
+    @Implementation fun event(handle: Long, waitMs: Int): String? {
+        synchronized(sent) { events.removeFirstOrNull() }?.let { return it }
+        Thread.sleep(20)
+        return null
+    }
+
+    @Implementation fun draw(handle: Long, bitmap: Bitmap, whole: Boolean): Boolean {
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.rgb(25, 77, 181))
+        canvas.drawRect(300f, 200f, 900f, 600f, android.graphics.Paint().apply { color = Color.WHITE })
+        return true
+    }
+
+    @Implementation fun input(handle: Long, kind: Int, a: Int, b: Int) { sent += "$kind $a $b" }
+    @Implementation fun type(handle: Long, typed: String, keys: Boolean) { sent += "type $typed $keys" }
+    @Implementation fun resize(handle: Long, width: Int, height: Int, scale: Int) { sent += "resize $width $height $scale" }
+    @Implementation fun reconnect(handle: Long) {}
+    @Implementation fun close(handle: Long) { sent += "close" }
+    @Implementation fun free(handle: Long) {}
+}
+
+@RunWith(RobolectricTestRunner::class)
+@ConscryptMode(ConscryptMode.Mode.OFF)
+@Config(sdk = [34], shadows = [FakeNative::class], qualifiers = "w360dp-h780dp-xxhdpi")
+class ScreensTest {
+    private val shots = System.getProperty("breeze.shots")
+
+    @Before fun clear() {
+        FakeNative.sent.clear()
+        FakeNative.events = ArrayDeque(listOf("size 1600 900", "changed"))
+    }
+
+    private fun idle() {
+        repeat(10) { Thread.sleep(30); shadowOf(Looper.getMainLooper()).idle() }
+    }
+
+    private fun all(view: View): List<View> =
+        listOf(view) + ((view as? ViewGroup)?.let { g -> (0 until g.childCount).flatMap { all(g.getChildAt(it)) } } ?: emptyList())
+
+    private fun press(activity: Activity, text: String) {
+        all(activity.window.decorView).filterIsInstance<Button>().first { it.text.toString() == text }.performClick()
+        idle()
+    }
+
+    private fun shot(name: String, view: View) {
+        val folder = shots ?: return
+        val picture = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(picture))
+        File(folder, "$name.png").outputStream().use { picture.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    private fun desktop(): DesktopActivity {
+        val computer = Computer(name = "Office", host = "pc.example", user = "alex")
+        Target.next = Target(computer, "secret")
+        val activity = Robolectric.buildActivity(DesktopActivity::class.java).setup().get()
+        idle()
+        return activity
+    }
+
+    private fun screens(prefix: String) {
+        Computers(RuntimeEnvironment.getApplication()).save(Computer(name = "Office", host = "pc.example", user = "alex"))
+        val list = Robolectric.buildActivity(ComputersActivity::class.java).setup().get()
+        idle()
+        shot("$prefix-computers", list.window.decorView)
+        press(list, "Add computer")
+        shot("$prefix-add", ShadowDialog.getLatestDialog().window!!.decorView)
+        val desktop = desktop()
+        shot("$prefix-desktop", desktop.window.decorView)
+        press(desktop, "Keyboard")
+        shot("$prefix-keys", desktop.window.decorView)
+    }
+
+    @Test fun portrait() = screens("portrait")
+
+    @Test @Config(qualifiers = "w780dp-h360dp-land-xhdpi") fun landscape() = screens("landscape")
+
+    @Test @Config(qualifiers = "w320dp-h520dp-xhdpi") fun smallPhone() = screens("small")
+
+    @Test fun keysAndStickyReachTheComputer() {
+        val activity = desktop()
+        assertTrue(FakeNative.sent.any { it.startsWith("resize ") && it.endsWith(" 150") })
+        FakeNative.sent.clear()
+        press(activity, "Keyboard")
+        press(activity, "Ctrl")
+        press(activity, "Esc")
+        assertEquals(listOf("3 29 1", "3 1 1", "3 1 0", "3 29 0"), FakeNative.sent)
+        FakeNative.sent.clear()
+        press(activity, "Alt+F4")
+        assertEquals(listOf("3 56 1", "3 62 1", "3 62 0", "3 56 0"), FakeNative.sent)
+        // Back closes the keyboard first, then it is Esc; it never disconnects.
+        FakeNative.sent.clear()
+        activity.onBackPressed()
+        activity.onBackPressed()
+        assertEquals(listOf("3 1 1", "3 1 0"), FakeNative.sent)
+        assertTrue(!activity.isFinishing)
+        activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A))
+        assertEquals("3 30 1", FakeNative.sent.last())
+    }
+
+    @Test fun typingIsReplayedOnce() {
+        val activity = desktop()
+        press(activity, "Keyboard")
+        val field = all(activity.window.decorView).filterIsInstance<TypeField>().single()
+        FakeNative.sent.clear()
+        field.text.append("مرح")
+        field.text.replace(field.text.length - 3, field.text.length, "مرحبا") // a suggestion taken
+        field.text.delete(field.text.length - 1, field.text.length)
+        field.text.append("\n")
+        assertEquals(listOf("type مرح false", "type با false", "3 14 1", "3 14 0", "3 28 1", "3 28 0"), FakeNative.sent)
+    }
+
+    @Test fun passwordIsNotKeptUnlessTicked() {
+        val app = RuntimeEnvironment.getApplication()
+        Computers(app).save(Computer(host = "pc.example", user = "alex"))
+        val list = Robolectric.buildActivity(ComputersActivity::class.java).setup().get()
+        idle()
+        all(list.window.decorView).filterIsInstance<TextView>().first { it.text == "pc.example" }.let { (it.parent as View).performClick() }
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        all(dialog.window!!.decorView).filterIsInstance<android.widget.EditText>().single().setText("hunter2")
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        idle()
+        assertEquals("", Computers(app).all().single().sealed)
+    }
+}

@@ -112,6 +112,16 @@ Automatic redirects to another server are disabled.
 
 The viewer and host have been tested together, and the viewer signed in to a private xrdp 0.9.24 (TLS) with drawing and input checked. With Microsoft's service, only negotiation and the certificate step were tested. Full interactive sessions with that service and third-party clients still need interoperability testing.
 
+## Android
+
+The app in `android/` (Android 8 or newer, arm64) uses the same connection core. It signs in, shows the desktop, and offers touch and trackpad pointers, zoom, the phone keyboard and a key row. Clipboard sync, sound and staying connected in the background are not there yet; Paste types the phone's clipboard. xrdp older than 0.10.2 ignores Unicode input, so only Latin characters can be typed there.
+
+```sh
+cargo rustc --release --lib --crate-type cdylib --target aarch64-linux-android  # with the NDK as linker
+cp target/aarch64-linux-android/release/libbreezecore.so android/app/src/main/jniLibs/arm64-v8a/
+cd android && gradle testDebugUnitTest assembleRelease -Pbreeze.keystore=/path/to/release.jks
+```
+
 ## Getting a build
 
 Get a packaged build from [Releases](https://github.com/xsobhi/BreezeRDP/releases). For a specific commit, open [Desktop builds](https://github.com/xsobhi/BreezeRDP/actions/workflows/desktop.yml), select a successful run and download the artifact for your operating system. Extract the archive before running it. The installers are unsigned. The Windows ZIP includes a portable build and the MSI.

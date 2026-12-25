@@ -1,0 +1,203 @@
+package io.github.xsobhi.breezerdp
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipboardManager
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.ConnectivityManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+
+class DesktopActivity : Activity(), Session.Listener {
+    private lateinit var computer: Computer
+    private lateinit var view: DesktopView
+    private lateinit var field: TypeField
+    private lateinit var keys: View
+    private lateinit var bar: View
+    private lateinit var status: TextView
+    private var session: Session? = null
+    private var keyboard = false
+    private var turned = 0
+    private val sticky = Sticky { code, down -> session?.key(code, down) }
+    private val typing = Typing(sticky) { session }
+    private val later = Handler(Looper.getMainLooper())
+    private val giveUp = Runnable { session?.close() }
+    private val networks = NetworkWatch { session?.reconnect() }
+
+    override fun onCreate(saved: Bundle?) {
+        super.onCreate(saved)
+        val target = Target.next
+        // The password lives in memory only: after the process was killed, start over.
+        if (target == null) return finish()
+        Target.next = null
+        computer = target.computer
+        turned = resources.configuration.orientation
+        actionBar?.hide()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        build()
+        session = Session(target, filesDir.resolve("trusted.txt").path, this)
+        view.session = session
+        applySize()
+        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networks)
+    }
+
+    private fun build() {
+        view = DesktopView(this, sticky).apply { trackpad = computer.trackpad }
+        field = TypeField(this, typing::edit)
+        keys = keyPanel(this, sticky, typing::press).apply { visibility = View.GONE }
+        status = TextView(this).apply {
+            setText(R.string.connecting)
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xCC000000.toInt())
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        fun item(text: Int, click: (Button) -> Unit) = button(getString(text), click).apply { setTextColor(Color.WHITE) }
+        val way = item(if (computer.trackpad) R.string.trackpad else R.string.touch) { switchWay(it) }
+        way.contentDescription = getString(R.string.pointer_way, way.text)
+        bar = bar(
+            this,
+            listOf(
+                item(R.string.keyboard) { showKeyboard(!keyboard) },
+                way,
+                item(R.string.fit) { view.transform.fit(); view.invalidate() },
+                item(R.string.actual) { view.transform.actual(view.transform.toDeskX(view.width / 2f), view.transform.toDeskY(view.height / 2f)); view.invalidate() },
+                item(R.string.keys) { keys.visibility = if (keys.visibility == View.VISIBLE) View.GONE else View.VISIBLE },
+                item(R.string.paste) { paste() },
+                item(R.string.size) { chooseSize(this, computer, ::applySize) },
+                item(R.string.disconnect) { session?.close(); finish() },
+            ),
+        )
+        val screen = FrameLayout(this).apply {
+            addView(view)
+            addView(field, FrameLayout.LayoutParams(1, 1))
+            addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+            addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(8), dp(8), dp(8), 0) })
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            addView(screen, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(keys.apply { setBackgroundColor(0xFF202124.toInt()) })
+        }
+        for (i in 0 until ((keys as LinearLayout).childCount)) white((keys as LinearLayout).getChildAt(i))
+        setContentView(root)
+        // The keyboard closed with the phone's own button or gesture.
+        fullScreen(root) { keyboard = false }
+    }
+
+    private fun white(strip: View) {
+        val row = (strip as android.view.ViewGroup).getChildAt(0) as LinearLayout
+        for (i in 0 until row.childCount) (row.getChildAt(i) as Button).setTextColor(Color.WHITE)
+    }
+
+    private fun showKeyboard(show: Boolean) {
+        keyboard = show
+        keys.visibility = if (show) View.VISIBLE else View.GONE
+        val input = getSystemService(InputMethodManager::class.java)
+        if (show) {
+            field.reset()
+            field.requestFocus()
+            input.showSoftInput(field, 0)
+        } else {
+            input.hideSoftInputFromWindow(field.windowToken, 0)
+            field.clearFocus()
+        }
+    }
+
+    private fun switchWay(button: Button) {
+        computer.trackpad = !computer.trackpad
+        view.trackpad = computer.trackpad
+        button.setText(if (computer.trackpad) R.string.trackpad else R.string.touch)
+        button.contentDescription = getString(R.string.pointer_way, button.text)
+        Computers(this).save(computer)
+    }
+
+    // Types the phone's clipboard. Read only on this press, never logged.
+    private fun paste() {
+        val clip = getSystemService(ClipboardManager::class.java).primaryClip ?: return
+        if (clip.itemCount > 0) typing.insert(clip.getItemAt(0).coerceToText(this).toString().take(10_000))
+    }
+
+    private fun applySize() {
+        val (w, h) = desktopSize(this, computer)
+        session?.resize(w, h, computer.scale)
+    }
+
+    override fun onConfigurationChanged(now: Configuration) {
+        super.onConfigurationChanged(now)
+        if (now.orientation != turned && ::computer.isInitialized) {
+            turned = now.orientation
+            if (computer.size == 0) applySize()
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent) =
+        HardKeys.handle(event, sticky) { code, down -> session?.key(code, down) } || super.dispatchKeyEvent(event)
+
+    // Back never ends the session: it closes what is open, then it is Esc.
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        val fold = bar.findViewWithTag<Button>("fold")
+        when {
+            keyboard || keys.visibility == View.VISIBLE -> showKeyboard(false)
+            fold.text == "›" -> fold.performClick()
+            else -> sticky.press(Scan.ESC)
+        }
+    }
+
+    override fun picture(bitmap: Bitmap) {
+        status.visibility = View.GONE
+        view.show(bitmap)
+    }
+
+    override fun changed() {
+        status.visibility = View.GONE
+        view.invalidate()
+    }
+
+    override fun reconnecting(attempt: Int) {
+        status.text = getString(R.string.reconnecting, attempt)
+        status.visibility = View.VISIBLE
+    }
+
+    override fun closed(why: String) {
+        if (why.isEmpty() || isFinishing) return finish()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.ended)
+            .setMessage(why)
+            .setPositiveButton(R.string.close) { _, _ -> finish() }
+            .setOnCancelListener { finish() }
+            .show()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        later.removeCallbacks(giveUp)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        session?.releaseAll()
+        later.postDelayed(giveUp, 10 * 60 * 1000)
+    }
+
+    override fun onDestroy() {
+        later.removeCallbacks(giveUp)
+        if (session != null) getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networks)
+        session?.close()
+        super.onDestroy()
+    }
+}
