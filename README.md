@@ -16,7 +16,7 @@ Download the [latest release](https://github.com/xsobhi/BreezeRDP/releases/lates
 
 The default address `127.0.0.1` works locally. If you already have SSH access to the host, you can leave that address in both apps. Run `ssh -N -L 127.0.0.1:3390:127.0.0.1:3390 user@host` on the laptop, substituting your SSH account and host. Keep the tunnel open while connected.
 
-**Reconnect after a network interruption** is optional. The viewer keeps the password in memory for that session and can reconnect to the same computer up to three times. Every new connection verifies the certificate again and stops on certificate or logon errors. A restarted BreezeRDP host needs a new invitation. The equivalent command-line option is `connect --reconnect`.
+**Reconnect after a network interruption** is optional. With it the viewer can reconnect to the same computer up to three times. The viewer keeps the password in memory while a session is open and erases it afterwards. Every new connection verifies the certificate again and stops on certificate or logon errors. A restarted BreezeRDP host needs a new invitation. The equivalent command-line option is `connect --reconnect`.
 
 ## Command line
 
@@ -90,7 +90,7 @@ On the slow profile, pacing starts at 448 kbit/s until the first usable estimate
 
 When you resize the viewer, it waits 300 ms for the window to settle and sends an [RDP display control request](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/bdc90b21-4b14-43bc-9c03-b7fecbfc6a1f) if the server advertises support. BreezeRDP scales the shared image within the profile, preserves the host's aspect ratio and leaves the physical display settings alone. Other servers can change the remote desktop geometry. Use `connect --fixed-size` to scale the image locally only.
 
-The host compares 64×64 tiles against the pixels already submitted to the encoder. It combines neighboring changes and trims unchanged margins to four-pixel columns. It replaces stale captures and paces later updates using socket writes and RDP network measurements. The viewer advertises RemoteFX and drawing orders. See [measurements and design](docs/measurements.md) for what was tested.
+The host compares 64×64 tiles against the pixels already submitted to the encoder. It combines neighboring changes and trims unchanged margins to four-pixel columns. It replaces stale captures and paces later updates using socket writes and RDP network measurements. See [measurements and design](docs/measurements.md) for what was tested.
 
 ## Connecting to an existing RDP server
 
@@ -104,13 +104,19 @@ breezerdp connect workstation.example.net --user alice --domain EXAMPLE
 
 **Sign-in method.** The viewer offers NLA (CredSSP) and TLS, and the server picks. With NLA the server checks the password before it opens a desktop. A server with TLS only receives the password through the verified connection. If a computer used NLA before and stops offering it, BreezeRDP asks again. The old RDP encryption is never used.
 
+**Graphics.** The viewer offers the RDP graphics pipeline: ClearCodec, planar, RemoteFX and progressive pictures, plus a picture cache of up to 100 MB that lasts for the session. A server without the pipeline draws the older way. H.264 is offered only on Windows, and only after the decoder that comes with Windows has decoded a test picture correctly. `breezerdp check` prints whether it did.
+
+**Slow lines.** With `--profile slow` the viewer asks for a desktop without wallpaper, animations and window contents while dragging, and says that the line is slow. `balanced` asks for the same plain desktop and lets the server measure the line. `native` leaves everything on. Font smoothing stays on in all three. The server decides what it follows.
+
+**UDP.** If the server offers a UDP connection, the viewer opens it beside TCP on the same port number. Drawing moves there and input stays on TCP. UDP must show exactly the certificate accepted on TCP. If UDP is blocked, the session stays on TCP and sign-in does not wait for it. If UDP stops later, the viewer notices within about 16 seconds and signs in again on TCP alone.
+
 **Pins.** `--pin` followed by the 64 hex digits of the server's SHA-256 fingerprint accepts exactly that certificate and asks nothing. With `--pin`, the default port is 3390 and the default user is `breeze`, as in an invitation.
 
 **Saved computers** keep a name, address, port, user and profile, never the password. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
 
 Automatic redirects to another server are disabled.
 
-The viewer and host have been tested together, and the viewer signed in to a private xrdp 0.9.24 (TLS) with drawing and input checked. With Microsoft's service, only negotiation and the certificate step were tested. Full interactive sessions with that service and third-party clients still need interoperability testing.
+The viewer and host have been tested together, and the viewer signed in to a private xrdp 0.9.24 and to FreeRDP's shadow server 3.33 (TLS) with drawing and input checked. UDP was tested only against IronRDP's own server. With Microsoft's service, only negotiation and the certificate step were tested, so its graphics, H.264 and UDP are untested here. Full interactive sessions with that service and third-party clients still need interoperability testing.
 
 ## Getting a build
 
@@ -155,7 +161,7 @@ Windows capture requires a connected desktop. If `check` reports a solid-color f
 
 One primary display and one viewer are supported. Restart the host after changing display topology. Common physical keys use the host keyboard layout. International input, shortcuts reserved by the OS, multi-monitor coordinates and high-DPI scaling need more testing.
 
-No UDP transport, AVC/H.264 graphics pipeline, audio, clipboard, printer or drive redirection is implemented. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
+Audio, clipboard, printer and drive redirection are not implemented. The picture cache is not kept between sessions. The host does not offer UDP or H.264. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
 
 ## Project components
 

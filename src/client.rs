@@ -100,6 +100,15 @@ pub fn h264() -> Option<Box<dyn H264Decoder>> {
     None
 }
 
+/// The decoder, once it has turned a small known picture (64x64, red above blue)
+/// into the right colors. Some Windows editions have none, or one that only starts.
+pub fn tested_h264() -> Option<Box<dyn H264Decoder>> {
+    let picture = h264()?.decode(include_bytes!("probe.h264")).ok()?;
+    let (red, blue) = (picture.data().get(..4)?, picture.data().last_chunk::<4>()?);
+    let right = red[0] > 200 && red[2] < 60 && blue[0] < 60 && blue[2] > 200;
+    right.then(h264)?
+}
+
 struct Graphics {
     avc: bool,
 }
@@ -519,7 +528,7 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
     let known = store.as_ref().and_then(|s| s.get(&address));
     let tls = auth::connector(explicit.or(known.and_then(|k| k.pin)))?;
     // Starting the decoder takes a moment, about as long as reaching the server.
-    let decoder = tokio::task::spawn_blocking(h264);
+    let decoder = tokio::task::spawn_blocking(tested_h264);
     let channels = async { Ok(channels(decoder.await?)) };
     let (tcp, mut machine, start, nla) = negotiate(options, channels).await?;
     ensure!(

@@ -14,13 +14,17 @@ use ironrdp_server::{
 };
 use std::{
     net::{SocketAddr, UdpSocket},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::mpsc::UnboundedSender, time::timeout};
 
 const W: u16 = 200;
 const H: u16 = 120;
+const PICTURES: u8 = 150;
 
 struct Input;
 impl RdpServerInputHandler for Input {
@@ -40,6 +44,8 @@ impl GraphicsPipelineHandler for Handler {
 struct Desktop {
     sender: Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>,
     chosen: Arc<Mutex<Option<CapabilitySet>>>,
+    /// When each picture of the measurement below was sent.
+    pictures: Option<Arc<Mutex<Vec<Instant>>>>,
 }
 impl ServerEventSender for Desktop {
     fn set_sender(&mut self, sender: UnboundedSender<ServerEvent>) {
@@ -99,6 +105,64 @@ fn expected() -> Vec<u8> {
 }
 
 struct Updates(Desktop, DisplayContext, bool);
+impl Updates {
+    /// Hands over all that the graphics channel has to send.
+    fn flush(&self, gfx: &mut ironrdp_egfx::server::GraphicsPipelineServer) {
+        let flags = ironrdp_svc::ChannelFlags::SHOW_PROTOCOL;
+        let channel = gfx.channel_id().unwrap();
+        let messages =
+            ironrdp_dvc::encode_dvc_messages(channel, gfx.drain_output(), flags).unwrap();
+        let sender = self.0.sender.lock().unwrap().clone().unwrap();
+        let _ = sender.send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
+            messages,
+        }));
+    }
+
+    /// Every kind of command `expected` counts on. Returns the surface.
+    fn commands(&self) -> u16 {
+        let mut gfx = self.1.gfx_handle.as_ref().unwrap().lock().unwrap();
+        gfx.set_max_frames_in_flight(0);
+        let id = gfx.create_surface(W, H).unwrap();
+        assert!(gfx.map_surface_to_output(id, 0, 0));
+        let text = ClearCodecEncoder::new().encode(&picture(), W, H);
+        gfx.send_clearcodec_frame(id, area(0, 0, W, H), text, 1)
+            .unwrap();
+        let to = |x, y| vec![Point { x, y }];
+        gfx.try_send_surface_to_cache(id, area(60, 5, 30, 20), 9, 77, 2)
+            .unwrap();
+        gfx.try_send_surface_to_surface(id, area(10, 10, 30, 20), id, to(100, 50), 3)
+            .unwrap();
+        gfx.try_send_cache_to_surface(9, id, to(3, 90), 4).unwrap();
+        let color = Color {
+            b: 1,
+            g: 2,
+            r: 3,
+            xa: 255,
+        };
+        gfx.try_send_solid_fill(id, color, vec![area(150, 70, 20, 10)], 5)
+            .unwrap();
+        self.flush(&mut gfx);
+        id
+    }
+
+    /// Ten pictures of about 5 KB a second, each with its number in the corner.
+    async fn measured(&self, id: u16, sent: &Mutex<Vec<Instant>>) {
+        const SIDE: u16 = 40;
+        for number in 0..PICTURES {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut noise: Vec<u8> = (0..usize::from(SIDE).pow(2) * 4)
+                .map(|_| rand::random())
+                .collect();
+            noise[..4].copy_from_slice(&[number, 200, 100, 255]);
+            let block = ClearCodecEncoder::new().encode(&noise, SIDE, SIDE);
+            let mut gfx = self.1.gfx_handle.as_ref().unwrap().lock().unwrap();
+            gfx.send_clearcodec_frame(id, area(0, 0, SIDE, SIDE), block, 10)
+                .unwrap();
+            sent.lock().unwrap().push(Instant::now());
+            self.flush(&mut gfx);
+        }
+    }
+}
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for Updates {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
@@ -109,36 +173,12 @@ impl RdpServerDisplayUpdates for Updates {
                 continue;
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
-            let mut gfx = self.1.gfx_handle.as_ref().unwrap().lock().unwrap();
-            gfx.set_max_frames_in_flight(0);
-            let id = gfx.create_surface(W, H).unwrap();
-            assert!(gfx.map_surface_to_output(id, 0, 0));
-            let text = ClearCodecEncoder::new().encode(&picture(), W, H);
-            gfx.send_clearcodec_frame(id, area(0, 0, W, H), text, 1)
-                .unwrap();
-            let to = |x, y| vec![Point { x, y }];
-            gfx.try_send_surface_to_cache(id, area(60, 5, 30, 20), 9, 77, 2)
-                .unwrap();
-            gfx.try_send_surface_to_surface(id, area(10, 10, 30, 20), id, to(100, 50), 3)
-                .unwrap();
-            gfx.try_send_cache_to_surface(9, id, to(3, 90), 4).unwrap();
-            let color = Color {
-                b: 1,
-                g: 2,
-                r: 3,
-                xa: 255,
-            };
-            gfx.try_send_solid_fill(id, color, vec![area(150, 70, 20, 10)], 5)
-                .unwrap();
-            let flags = ironrdp_svc::ChannelFlags::SHOW_PROTOCOL;
-            let channel = gfx.channel_id().unwrap();
-            let messages =
-                ironrdp_dvc::encode_dvc_messages(channel, gfx.drain_output(), flags).unwrap();
-            let sender = self.0.sender.lock().unwrap().clone().unwrap();
-            let _ = sender.send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
-                messages,
-            }));
+            let id = self.commands();
             self.2 = true;
+            if let Some(sent) = &self.0.pictures {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                self.measured(id, sent).await;
+            }
         }
         std::future::pending().await
     }
@@ -166,6 +206,64 @@ enum Line {
     Udp,
     /// The server offers UDP, but nothing comes back.
     Silent,
+    /// UDP works at first, then nothing comes through any more.
+    Cut,
+}
+
+fn server(at: SocketAddr, udp: SocketAddr, desktop: &Desktop, own: &auth::Identity) -> RdpServer {
+    let mut server = RdpServer::builder()
+        .with_addr(at)
+        .with_hybrid(own.tls.clone(), own.key.clone())
+        .with_input_handler(Input)
+        .with_display_handler(desktop.clone())
+        .with_gfx_factory(Some(Box::new(desktop.clone())))
+        .with_udp_transport(udp)
+        .build();
+    server.set_credentials(Some(Credentials {
+        username: "breeze".into(),
+        password: "secret".into(),
+        domain: None,
+    }));
+    server.enable_autodetect();
+    server
+}
+
+fn options(port: u16, own: &auth::Identity, udp: bool) -> client::Options {
+    client::Options {
+        host: "127.0.0.1".into(),
+        port,
+        user: "breeze".into(),
+        domain: None,
+        pin: Some(own.pin),
+        profile: Profile::Slow,
+        password: "secret".into(),
+        udp,
+    }
+}
+
+/// Passes TCP and UDP on to `to`, UDP only until `cut`.
+async fn relay(listener: TcpListener, to: SocketAddr, cut: Arc<AtomicBool>) -> Result<()> {
+    let front = tokio::net::UdpSocket::bind(listener.local_addr()?).await?;
+    let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    back.connect(to).await?;
+    let (mut viewer, mut one, mut two) = (to, [0; 2048], [0; 2048]);
+    loop {
+        tokio::select! {
+            tcp = listener.accept() => {
+                let (mut near, mut far) = (tcp?.0, tokio::net::TcpStream::connect(to).await?);
+                tokio::spawn(async move { tokio::io::copy_bidirectional(&mut near, &mut far).await });
+            }
+            got = front.recv_from(&mut one) => {
+                let (n, from) = got?;
+                viewer = from;
+                if !cut.load(Ordering::Relaxed) { back.send(&one[..n]).await?; }
+            }
+            got = back.recv(&mut two) => {
+                let n = got?;
+                if !cut.load(Ordering::Relaxed) { front.send_to(&two[..n], viewer).await?; }
+            }
+        }
+    }
 }
 
 async fn scenario(line: Line) -> Result<()> {
@@ -178,30 +276,15 @@ async fn scenario(line: Line) -> Result<()> {
         .transpose()?;
     let elsewhere: SocketAddr = "127.0.0.1:0".parse()?;
     let desktop = Desktop::default();
-    let mut server = RdpServer::builder()
-        .with_addr(at)
-        .with_hybrid(identity.tls.clone(), identity.key.clone())
-        .with_input_handler(Input)
-        .with_display_handler(desktop.clone())
-        .with_gfx_factory(Some(Box::new(desktop.clone())))
-        .with_udp_transport(if sink.is_some() { elsewhere } else { at })
-        .build();
-    server.set_credentials(Some(Credentials {
-        username: "breeze".into(),
-        password: "secret".into(),
-        domain: None,
-    }));
-    server.enable_autodetect();
-    let options = client::Options {
-        host: "127.0.0.1".into(),
-        port: at.port(),
-        user: "breeze".into(),
-        domain: None,
-        pin: Some(identity.pin),
-        profile: Profile::Slow,
-        password: "secret".into(),
-        udp: line != Line::Tcp,
-    };
+    let udp = if sink.is_some() { elsewhere } else { at };
+    let mut server = server(at, udp, &desktop, &identity);
+    let cut = Arc::new(AtomicBool::new(false));
+    let door = TcpListener::bind("127.0.0.1:0").await?;
+    let port = if line == Line::Cut { &door } else { &listener }
+        .local_addr()?
+        .port();
+    let options = options(port, &identity, line != Line::Tcp);
+    let passing = tokio::spawn(relay(door, at, cut.clone()));
     let serve = async {
         let (tcp, _) = listener.accept().await?;
         Ok::<(), anyhow::Error>(server.run_connection(tcp).await?)
@@ -218,15 +301,29 @@ async fn scenario(line: Line) -> Result<()> {
             let outputs = session.read().await?;
             session.outputs(outputs).await?;
         }
-        ensure!(session.over_udp() == (line == Line::Udp));
+        ensure!(session.over_udp() == matches!(line, Line::Udp | Line::Cut));
+        if line == Line::Cut {
+            cut.store(true, Ordering::Relaxed);
+            let lost = loop {
+                match session.read().await {
+                    Ok(outputs) => {
+                        session.outputs(outputs).await?;
+                    }
+                    Err(e) => break e,
+                }
+            };
+            ensure!(lost.is::<udp::Lost>(), "{lost:#}");
+            return Ok(());
+        }
         session.close().await
     };
     tokio::select! {
         result = Box::pin(serve) => result.context("The server ended first")?,
-        result = timeout(Duration::from_secs(20), Box::pin(view)) => {
+        result = timeout(Duration::from_secs(40), Box::pin(view)) => {
             result.context("The picture is not right")??;
         }
     }
+    passing.abort();
     let chosen = desktop.chosen.lock().unwrap().clone();
     let Some(CapabilitySet::V10_7 { flags }) = chosen else {
         anyhow::bail!("{chosen:?}");
@@ -249,6 +346,67 @@ async fn graphics_over_udp() {
 #[tokio::test]
 async fn silent_udp_leaves_the_desktop_on_tcp() {
     Box::pin(scenario(Line::Silent)).await.unwrap();
+}
+
+#[tokio::test]
+async fn udp_that_dies_ends_the_session_as_lost() {
+    Box::pin(scenario(Line::Cut)).await.unwrap();
+}
+
+/// How late pictures are on this line, over TCP and over UDP. For a line that is
+/// slow or loses packets; BREEZE_PORT fixes the port that line is set up for.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn lateness() {
+    let port = std::env::var("BREEZE_PORT").map_or(0, |p| p.parse().unwrap());
+    for udp in [false, true] {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let desktop = Desktop {
+            pictures: Some(sent.clone()),
+            ..Default::default()
+        };
+        let own = auth::identity().unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket
+            .bind(SocketAddr::from(([127, 0, 0, 1], port)))
+            .unwrap();
+        let listener = socket.listen(1).unwrap();
+        let at = listener.local_addr().unwrap();
+        let mut server = server(at, at, &desktop, &own);
+        let view = async {
+            let mut session = Box::pin(client::connect(options(at.port(), &own, udp))).await?;
+            let (mut late, mut next) = (Vec::new(), 0);
+            while next < PICTURES {
+                let outputs = session.read().await?;
+                session.outputs(outputs).await?;
+                let [red, green, blue, _] = *session.image.data().first_chunk().unwrap();
+                if (red, green) == (100, 200) && blue >= next && blue < PICTURES {
+                    let sent = sent.lock().unwrap();
+                    late.extend((next..=blue).map(|n| sent[usize::from(n)].elapsed().as_millis()));
+                    next = blue + 1;
+                }
+            }
+            ensure!(session.over_udp() == udp);
+            Ok(late)
+        };
+        let serve = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            server.run_connection(tcp).await
+        };
+        let mut late: Vec<u128> = tokio::select! {
+            ended = Box::pin(serve) => panic!("The server ended first: {ended:?}"),
+            late = timeout(Duration::from_secs(120), Box::pin(view)) => late.unwrap().unwrap(),
+        };
+        late.sort_unstable();
+        let at = |percent| late[(late.len() - 1) * percent / 100];
+        println!(
+            "udp {udp}: ms late, median {}, 95 % {}, most {}",
+            at(50),
+            at(95),
+            at(100)
+        );
+    }
 }
 
 /// The UDP side of a server with the certificate of `server`, and a client that

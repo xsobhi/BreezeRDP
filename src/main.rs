@@ -125,7 +125,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Mstsc(client) => client.launch(),
         Command::Check { roundtrip: false } => {
-            let h264 = client::h264().map_or("not on this computer", |_| "yes");
+            let h264 = client::tested_h264().map_or("not on this computer", |_| "yes");
             println!("H.264 for viewing: {h264}");
             capture::check()
         }
