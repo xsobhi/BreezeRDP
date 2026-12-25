@@ -17,7 +17,7 @@ use ironrdp_egfx::{
         CacheImportOfferPdu, CapabilitiesAdvertisePdu, CapabilitySet, Color, EndFramePdu, GfxPdu,
         Point, StartFramePdu, Timestamp,
     },
-    server::GraphicsPipelineHandler,
+    server::{GraphicsPipelineHandler, GraphicsPipelineServer},
 };
 use ironrdp_graphics::{
     clearcodec::ClearCodecEncoder,
@@ -81,6 +81,7 @@ impl Wake {
     }
 }
 
+const CLOSED: &str = "The client closed the graphics pipeline";
 /// Bitmap cache slots every client has.
 const SLOTS: usize = 1000;
 
@@ -89,6 +90,7 @@ const SLOTS: usize = 1000;
 struct News {
     /// Counts how often the client opened the pipeline.
     opened: u32,
+    closed: bool,
     confirmed: Vec<(u32, bool, Instant)>,
     /// Tiles the client kept from an earlier connection, and their slots.
     offer: Option<Vec<(u64, u16)>>,
@@ -113,6 +115,9 @@ impl GraphicsPipelineHandler for Handler {
     fn capabilities_advertise(&mut self, _: &CapabilitiesAdvertisePdu) {}
     fn on_ready(&mut self, _: &CapabilitySet) {
         self.tell(|news| news.opened += 1);
+    }
+    fn on_close(&mut self) {
+        self.tell(|news| news.closed = true);
     }
     fn on_frame_ack(&mut self, frame: u32, queue: u32, _: u32) {
         let at = Instant::now();
@@ -500,6 +505,16 @@ fn planar(canvas: &Canvas, r: Rect) -> Result<Vec<u8>> {
     Ok(best)
 }
 
+/// Queue commands and take them out again under one lock. With each answer to
+/// the client the server sends whatever is queued, which would be too early.
+fn take(
+    handle: &GfxServerHandle,
+    make: impl FnOnce(&mut GraphicsPipelineServer) -> Option<u32>,
+) -> (Option<u32>, Vec<ironrdp_dvc::DvcMessage>) {
+    let mut server = handle.lock().unwrap();
+    (make(&mut server), server.drain_output())
+}
+
 impl Work {
     fn feed(&self) -> Result<Feed> {
         #[cfg(target_os = "linux")]
@@ -535,6 +550,9 @@ impl Work {
                 };
                 std::mem::replace(&mut *news, fresh)
             };
+            // A client does this when it could not follow. Better a new
+            // connection than a picture that stands still.
+            ensure!(!news.closed, CLOSED);
             for (frame, blind, at) in news.confirmed {
                 self.pacer.blind = blind;
                 self.pacer.confirmed(frame, at);
@@ -664,26 +682,30 @@ impl Work {
 
     fn resize(&mut self, canvas: &mut Canvas, size: DesktopSize) -> Result<()> {
         canvas.resized(size.width.into(), size.height.into());
-        {
-            let mut server = self.handle.lock().unwrap();
-            server.resize(size.width, size.height);
-            self.surface = server
-                .create_surface(size.width, size.height)
-                .context("The client closed the graphics pipeline")?;
-            server.map_surface_to_output(self.surface, 0, 0);
-        }
         let mut batch = Batch::default();
-        self.collect(&mut batch, None, true)?;
+        let mut surface = None;
+        self.queue(&mut batch, true, |server| {
+            server.resize(size.width, size.height);
+            surface = server.create_surface(size.width, size.height);
+            server.map_surface_to_output(surface?, 0, 0);
+            None
+        })?;
+        self.surface = surface.context(CLOSED)?;
         self.flush(&mut batch)?;
         let _ = self.out.send(DisplayUpdate::GraphicsResize(size));
         Ok(())
     }
 
-    /// Take the commands just queued. All of a batch becomes one frame.
-    fn collect(&mut self, batch: &mut Batch, frame: Option<u32>, pack: bool) -> Result<()> {
+    /// Add the commands that `make` queues. All of a batch becomes one frame.
+    fn queue(
+        &mut self,
+        batch: &mut Batch,
+        pack: bool,
+        make: impl FnOnce(&mut GraphicsPipelineServer) -> Option<u32>,
+    ) -> Result<bool> {
         const START: u16 = 0x0b;
         const END: u16 = 0x0c;
-        let messages = self.handle.lock().unwrap().drain_output();
+        let (frame, messages) = take(&self.handle, make);
         for message in messages {
             let wrapped = encode_vec(message.as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
             // Two bytes say that one uncompressed piece follows.
@@ -702,10 +724,8 @@ impl Work {
                 _ => batch.parts.push((command.to_vec(), pack)),
             }
         }
-        if frame.is_some() {
-            batch.frame = frame;
-        }
-        Ok(())
+        batch.frame = frame.or(batch.frame);
+        Ok(frame.is_some())
     }
 
     fn encode(&mut self, batch: &mut Batch, canvas: &mut Canvas, op: Op) -> Result<()> {
@@ -726,68 +746,46 @@ impl Work {
             y: y as u16,
         };
         let id = self.surface;
-        let (frame, pack) = match op {
+        let sent = match op {
             Op::Photo { .. } => unreachable!(),
             Op::Text(r) => {
-                let data = self
-                    .text
-                    .encode(&bytes(&canvas.pixels(r)), r.w as u16, r.h as u16);
-                let mut server = self.handle.lock().unwrap();
-                (server.send_clearcodec_frame(id, edges(r), data, time), true)
+                let source = bytes(&canvas.pixels(r));
+                let data = self.text.encode(&source, r.w as u16, r.h as u16);
+                self.queue(batch, true, |s| {
+                    s.send_clearcodec_frame(id, edges(r), data, time)
+                })?
             }
             Op::Exact(r) => {
                 let data = planar(canvas, r)?;
-                let mut server = self.handle.lock().unwrap();
-                (
-                    server.try_send_planar_region(id, data, edges(r), time).ok(),
-                    false,
-                )
+                self.queue(batch, false, |s| {
+                    s.try_send_planar_region(id, data, edges(r), time).ok()
+                })?
             }
             Op::Fill { color, rects } => {
                 let [xa, r, g, b] = color.to_be_bytes();
                 let rects = rects.into_iter().map(edges).collect();
-                let mut server = self.handle.lock().unwrap();
-                (
-                    server
-                        .try_send_solid_fill(id, Color { b, g, r, xa }, rects, time)
-                        .ok(),
-                    true,
-                )
+                self.queue(batch, true, |s| {
+                    s.try_send_solid_fill(id, Color { b, g, r, xa }, rects, time)
+                        .ok()
+                })?
             }
-            Op::Copy { from, x, y } => {
-                let mut server = self.handle.lock().unwrap();
-                let to = vec![point(x, y)];
-                (
-                    server
-                        .try_send_surface_to_surface(id, edges(from), id, to, time)
-                        .ok(),
-                    true,
-                )
-            }
-            Op::Paste { slot, x, y } => {
-                let mut server = self.handle.lock().unwrap();
-                (
-                    server
-                        .try_send_cache_to_surface(slot, id, vec![point(x, y)], time)
-                        .ok(),
-                    true,
-                )
-            }
-            Op::Keep { slot, key, rect } => {
-                let mut server = self.handle.lock().unwrap();
-                (
-                    server
-                        .try_send_surface_to_cache(id, edges(rect), slot, key, time)
-                        .ok(),
-                    true,
-                )
-            }
+            Op::Copy { from, x, y } => self.queue(batch, true, |s| {
+                s.try_send_surface_to_surface(id, edges(from), id, vec![point(x, y)], time)
+                    .ok()
+            })?,
+            Op::Paste { slot, x, y } => self.queue(batch, true, |s| {
+                s.try_send_cache_to_surface(slot, id, vec![point(x, y)], time)
+                    .ok()
+            })?,
+            Op::Keep { slot, key, rect } => self.queue(batch, true, |s| {
+                s.try_send_surface_to_cache(id, edges(rect), slot, key, time)
+                    .ok()
+            })?,
         };
-        if frame.is_none() {
-            // The client opened the pipeline again meanwhile, or lost a tile.
-            canvas.forget();
-        }
-        self.collect(batch, frame, pack)
+        // Codec state and cache differ from the client's now. Starting again
+        // is safe, going on is not.
+        ensure!(sent, CLOSED);
+        Ok(())
     }
 
     fn photos(&mut self, batch: &mut Batch) -> Result<()> {
@@ -810,13 +808,11 @@ impl Work {
             let data = pictures(&tiles[..count], time)?;
             tiles.drain(..count);
             let size = batch.size;
-            let frame = self.handle.lock().unwrap().send_remotefx_progressive_frame(
-                self.surface,
-                0,
-                data,
-                time,
-            );
-            self.collect(batch, frame, false)?;
+            let id = self.surface;
+            let sent = self.queue(batch, false, |s| {
+                s.send_remotefx_progressive_frame(id, 0, data, time)
+            })?;
+            ensure!(sent, CLOSED);
             // Counted when the tile was encoded.
             batch.size = size;
         }
@@ -879,7 +875,7 @@ impl Work {
             server.channel_id()
         };
         let Some(channel) = channel else {
-            bail!("The client closed the graphics pipeline");
+            bail!(CLOSED);
         };
         if let Some(frame) = batch.frame {
             self.pacer.sent(frame, total, now);
@@ -895,4 +891,50 @@ impl Work {
             }));
         Ok(true)
     }
+}
+
+#[test]
+fn acknowledgements_never_carry_commands_away() {
+    use ironrdp_dvc::DvcProcessor;
+    use ironrdp_egfx::pdu::{CapabilitiesV8Flags, FrameAcknowledgePdu, QueueDepth};
+    let mut server = GraphicsPipelineServer::new(Box::new(Handler(Arc::default())));
+    server.start(1).unwrap();
+    let flags = CapabilitiesV8Flags::empty();
+    let hello = CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V8 { flags }]);
+    let hello = encode_vec(&GfxPdu::CapabilitiesAdvertise(hello)).unwrap();
+    server.process(1, &hello).unwrap();
+    server.resize(640, 480);
+    let id = server.create_surface(640, 480).unwrap();
+    server.drain_output();
+    let handle = Arc::new(Mutex::new(server));
+    let (client, done) = (handle.clone(), Arc::new(AtomicBool::new(false)));
+    let ended = done.clone();
+    let answers = std::thread::spawn(move || {
+        let ack = encode_vec(&GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
+            queue_depth: QueueDepth::Unavailable,
+            frame_id: 0,
+            total_frames_decoded: 0,
+        }));
+        let (ack, mut stolen) = (ack.unwrap(), 0);
+        while !ended.load(Ordering::Acquire) {
+            stolen += client.lock().unwrap().process(1, &ack).unwrap().len();
+        }
+        stolen
+    });
+    let all = edges(Rect {
+        x: 0,
+        y: 0,
+        w: 64,
+        h: 64,
+    });
+    for _ in 0..50_000 {
+        let data = vec![0; 8];
+        let (frame, messages) = take(&handle, |s| {
+            s.send_clearcodec_frame(id, all.clone(), data, 0)
+        });
+        assert!(frame.is_some());
+        assert_eq!(messages.len(), 3);
+    }
+    done.store(true, Ordering::Release);
+    assert_eq!(answers.join().unwrap(), 0);
 }
