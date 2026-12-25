@@ -96,7 +96,7 @@ fn is_modifier(code: u16) -> bool {
 }
 
 #[cfg(windows)]
-pub use window::{events, hook, locks, work_area};
+pub use window::{events, focused, hook, locks, work_area};
 
 // The window library drops Alt, AltGr and other keys, keeps only the last
 // wheel step and misses a tap that starts and ends between two redraws.
@@ -120,6 +120,7 @@ mod window {
         ) -> isize;
         fn SetCapture(window: isize) -> isize;
         fn ReleaseCapture() -> i32;
+        fn GetFocus() -> isize;
         fn GetKeyState(key: i32) -> i16;
         fn SystemParametersInfoW(action: u32, param: u32, data: *mut [i32; 4], flags: u32) -> i32;
         fn MapVirtualKeyW(code: u32, kind: u32) -> u32;
@@ -127,6 +128,7 @@ mod window {
 
     thread_local! {
         static PREVIOUS: Cell<isize> = const { Cell::new(0) };
+        static FOCUSED: Cell<bool> = const { Cell::new(false) };
         static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -136,7 +138,14 @@ mod window {
         let ours = procedure as Proc as usize as isize;
         // SAFETY: the window belongs to this thread and lives until the end of
         // the viewer. Every message is passed on to the previous procedure.
-        PREVIOUS.set(unsafe { SetWindowLongPtrW(handle, GWLP_WNDPROC, ours) });
+        unsafe {
+            PREVIOUS.set(SetWindowLongPtrW(handle, GWLP_WNDPROC, ours));
+            FOCUSED.set(GetFocus() == handle);
+        }
+    }
+
+    pub fn focused() -> bool {
+        FOCUSED.get()
     }
 
     pub fn events() -> Vec<Event> {
@@ -190,6 +199,8 @@ mod window {
                     events.push(Event::Key(code, down));
                 }
             }
+            // WM_SETFOCUS, WM_KILLFOCUS
+            0x007 | 0x008 => FOCUSED.set(message == 0x007),
             0x200 => {
                 if let Some(last @ Event::Move(..)) = events.last_mut() {
                     *last = position();

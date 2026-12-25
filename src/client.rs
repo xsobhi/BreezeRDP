@@ -5,15 +5,18 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use ironrdp_connector::{
     self as conn, ClientConnector, ClientConnectorState, ConnectorError, ConnectorErrorKind,
-    Credentials,
+    Credentials, Sequence as _,
 };
 use ironrdp_input::{Database, Operation};
 use ironrdp_pdu::{
+    Action,
     gcc::{ConnectionType, KeyboardType, RdpVersion},
     nego::SecurityProtocol,
     rdp::{
         capability_sets::{MajorPlatformType, RailSupportLevel, client_codecs_capabilities},
         client_info::{CompressionType, PerformanceFlags, TimezoneInfo},
+        finalization_messages::FontPdu,
+        headers::{ShareDataPdu, ShareDataPduType, decode_share_data, encode_share_data},
     },
 };
 use ironrdp_server::PixelFormat;
@@ -21,7 +24,7 @@ use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, DrawingOrdersConfig, image::DecodedImage,
 };
 use ironrdp_tokio::{self as rdp, FramedWrite, TokioFramed, reqwest::ReqwestNetworkClient};
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::{client::TlsStream, rustls::pki_types::ServerName};
 
@@ -79,7 +82,8 @@ fn config(opts: Options) -> Result<conn::Config> {
             password: opts.password,
         },
         domain: opts.domain,
-        client_build: 0,
+        // xrdp never resizes the session of a client older than build 420.
+        client_build: 18363,
         client_name: "BreezeRDP".into(),
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
@@ -157,6 +161,7 @@ pub struct Session {
     suppress: bool,
     socket: TokioFramed<TlsStream<TcpStream>>,
     stage: ActiveStage,
+    early: VecDeque<(Action, Vec<u8>)>,
     input: Database,
     pub image: DecodedImage,
 }
@@ -347,6 +352,55 @@ fn lengthen_license_key(pdu: &mut [u8]) {
     }
 }
 
+// xrdp draws and sends pointers as soon as it offers a new desktop size, before
+// the client has agreed. IronRDP's sequence drops or refuses those, so they
+// wait until the new desktop is there.
+fn comes_early(kind: Action, pdu: &[u8], io_channel: u16) -> bool {
+    if matches!(kind, Action::FastPath) {
+        return true;
+    }
+    let Ok(data) = ironrdp_pdu::mcs::decode_send_data_indication(pdu) else {
+        return false;
+    };
+    data.channel_id != io_channel
+        || decode_share_data(data).is_ok_and(|data| {
+            matches!(
+                data.pdu,
+                ShareDataPdu::Update(_)
+                    | ShareDataPdu::Pointer(_)
+                    | ShareDataPdu::Compressed { .. }
+            )
+        })
+}
+
+// The font map ends the exchange. xrdp may compress it, which IronRDP's sequence
+// refuses. Returns the plain one, always the same, and relabels the original as
+// a message the session only unpacks: later ones refer back to its bytes.
+fn compressed_font_map(pdu: &mut [u8]) -> Result<Option<Vec<u8>>> {
+    let data = ironrdp_pdu::mcs::decode_send_data_indication(pdu).and_then(decode_share_data);
+    let Ok(data) = data else { return Ok(None) };
+    let ShareDataPdu::Compressed {
+        pdu_type: ShareDataPduType::FontMap,
+        data: body,
+    } = data.pdu
+    else {
+        return Ok(None);
+    };
+    let kind = pdu.len() - body.len() - 4;
+    pdu[kind] = ShareDataPduType::BitmapCacheErrorPdu as u8;
+    let mut plain = ironrdp_core::WriteBuf::new();
+    encode_share_data(
+        data.initiator_id,
+        data.channel_id,
+        data.share_id,
+        ShareDataPdu::FontMap(FontPdu::default()),
+        &mut plain,
+    )?;
+    // Made as a client's message. A server's differs only in this byte.
+    plain.filled_mut()[7] = 0x68;
+    Ok(Some(plain.filled().to_vec()))
+}
+
 async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
     let name = options.host.clone();
     let address = trust::address(&name, options.port);
@@ -435,6 +489,7 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         suppress: result.suppress_output_support,
         socket,
         stage,
+        early: VecDeque::new(),
         image,
         input: Database::new(),
     })
@@ -483,8 +538,29 @@ impl Session {
                 ConnectionActivationState::Redirected { .. } => {
                     bail!("Automatic server redirection is disabled")
                 }
-                _ => {
+                _ if sequence.next_pdu_hint().is_none() => {
                     rdp::single_sequence_step(&mut self.socket, &mut sequence, &mut scratch).await?
+                }
+                _ => {
+                    let (kind, pdu) = self.socket.read_pdu().await?;
+                    let mut pdu = Vec::from(pdu);
+                    ensure!(self.early.len() < 4096, "Too much data while resizing");
+                    let pdu = match compressed_font_map(&mut pdu)? {
+                        Some(font_map) => {
+                            self.early.push_back((kind, pdu));
+                            font_map
+                        }
+                        None if comes_early(kind, &pdu, sequence.io_channel_id()) => {
+                            self.early.push_back((kind, pdu));
+                            continue;
+                        }
+                        None => pdu,
+                    };
+                    scratch.clear();
+                    let at = self.socket.last_read_at();
+                    if sequence.step(&pdu, at, &mut scratch)?.size().is_some() {
+                        self.socket.write_all(scratch.filled()).await?;
+                    }
                 }
             }
         }
@@ -492,8 +568,14 @@ impl Session {
 
     // Only the framed read may be cancelled by the viewer's event loop.
     pub async fn read(&mut self) -> Result<Vec<ActiveStageOutput>> {
-        let next = self.socket.read_pdu().await;
-        let (kind, payload) = next.context("The connection to the computer was lost.")?;
+        let (kind, payload) = match self.early.pop_front() {
+            Some(early) => early,
+            None => {
+                let next = self.socket.read_pdu().await;
+                let (kind, payload) = next.context("The connection to the computer was lost.")?;
+                (kind, payload.into())
+            }
+        };
         Ok(self
             .stage
             .process(&mut self.image, kind, &payload, self.socket.last_read_at())?)
@@ -645,7 +727,8 @@ mod tests {
             186364c42cf78f29d53fc5352234ffad3ae6e39506ae5582e3c8c7b4a847c85071742953896d \
             9ced70000000000000000008004800a8f431b9ab4be6b4f43989d6b1daf61eecb1f0543b5e3e \
             6a71b4f775c8162f2400dee982995f330ba9a694afcb11c3f2db0942682956580156db590369 \
-            db7d370000000000000000010000000e000e006d6963726f736f66742e636f6d00";
+            db7d370000000000000000010000000e000e006d6963726f736f66742e636f6d00"
+            .replace(" ", "");
         let byte = |i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
         let before: Vec<u8> = (0..hex.len()).step_by(2).map(byte).collect();
         let mut pdu = before.clone();
@@ -657,6 +740,44 @@ mod tests {
         let mut other = before[..40].to_vec();
         lengthen_license_key(&mut other);
         assert_eq!(other, before[..40]);
+    }
+
+    #[test]
+    fn drawing_waits_for_the_new_desktop() {
+        // MCS Send Data Indication on `channel` with one Share Data PDU.
+        let message = |channel: u8, kind: u8| {
+            let mut pdu = vec![3, 0, 0, 34, 2, 0xf0, 0x80, 0x68, 0, 6, 3, channel, 0x70, 20];
+            pdu.extend([
+                20, 0, 0x17, 0, 0xea, 3, 1, 0, 1, 0, 0, 1, 8, 0, kind, 0, 0, 0,
+            ]);
+            pdu.extend([0, 0]);
+            pdu
+        };
+        let early = |pdu: &[u8]| comes_early(Action::X224, pdu, 1003);
+        assert!(early(&message(0xeb, 0x02))); // update
+        assert!(early(&message(0xeb, 0x1b))); // pointer
+        assert!(early(&message(0xec, 0x1f))); // another channel
+        assert!(!early(&message(0xeb, 0x1f))); // synchronize
+        assert!(!early(b"junk"));
+        assert!(comes_early(Action::FastPath, &[], 1003));
+
+        // A compressed font map, as xrdp sends it.
+        let mut packed = vec![3, 0, 0, 40, 2, 0xf0, 0x80, 0x68, 0, 6, 3, 0xeb, 0x70, 26];
+        packed.extend([
+            26, 0, 0x17, 0, 0xea, 3, 1, 0, 1, 0, 0, 1, 26, 0, 0x28, 0xe1, 26, 0,
+        ]);
+        packed.extend([0, 0, 0, 0, 3, 0, 4, 0]);
+        let plain = compressed_font_map(&mut packed).unwrap().unwrap();
+        let read = |pdu: &[u8]| {
+            let data = ironrdp_pdu::mcs::decode_send_data_indication(pdu).unwrap();
+            decode_share_data(data).unwrap().pdu
+        };
+        assert!(matches!(read(&plain), ShareDataPdu::FontMap(_)));
+        assert!(matches!(
+            read(&packed),
+            ShareDataPdu::Compressed { pdu_type: ShareDataPduType::BitmapCacheErrorPdu, data } if data.len() == 8
+        ));
+        assert!(compressed_font_map(&mut packed).unwrap().is_none());
     }
 
     #[tokio::test]

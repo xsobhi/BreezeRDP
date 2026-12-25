@@ -400,7 +400,11 @@ async fn show(
                     } else { pending=None; }
                 }
                 let events=input.events(window);
-                if window.is_active() {
+                #[cfg(windows)]
+                let active=crate::native::focused();
+                #[cfg(not(windows))]
+                let active=window.is_active();
+                if active {
                     #[cfg(windows)]
                     if !focused {
                         let (scroll,num,caps)=crate::native::locks();
