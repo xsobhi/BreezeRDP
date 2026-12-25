@@ -2,6 +2,7 @@ mod auth;
 mod capture;
 mod client;
 mod clipboard;
+mod files;
 mod delta;
 mod desktop;
 mod diagnostics;

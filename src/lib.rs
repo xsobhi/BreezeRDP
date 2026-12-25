@@ -12,6 +12,7 @@ mod android;
 mod auth;
 mod client;
 mod clipboard;
+mod files;
 mod late;
 mod phone;
 mod profile;

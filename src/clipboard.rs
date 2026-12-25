@@ -7,7 +7,7 @@ use ironrdp_cliprdr::{
     backend::{ClipboardMessage, ClipboardMessageProxy, CliprdrBackend},
     pdu::{
         ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
-        FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
+        FileContentsResponse, FileDescriptor, FormatDataRequest, FormatDataResponse, LockDataId,
     },
 };
 use ironrdp_session::ActiveStage;
@@ -169,6 +169,11 @@ impl CliprdrBackend for Between {
     fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
         self.system.on_file_contents_response(response);
     }
+    // The answer to a paste of files comes here and not as data.
+    fn on_remote_file_list(&mut self, files: &[FileDescriptor], lock: Option<u32>) {
+        next(&self.channel.coming);
+        self.system.on_remote_file_list(files, lock);
+    }
     fn on_lock(&mut self, id: LockDataId) {
         self.system.on_lock(id);
     }
@@ -324,8 +329,23 @@ impl Clipboard {
                     notice = Some(TOO_SLOW);
                     continue;
                 }
-                // Files are not shared, and the channel says so.
-                _ => continue,
+                // Files (files.rs). A backend that offers none never asks.
+                ClipboardMessage::SendInitiateFileCopy(files) => {
+                    let packets = remote.initiate_file_copy(files);
+                    let between = remote.downcast_backend_mut::<Between>();
+                    if let Some(between) = between.filter(|_| packets.is_ok()) {
+                        between
+                            .lists
+                            .local(&[ClipboardFormat::new(ClipboardFormatId::CF_HDROP)]);
+                    }
+                    packets
+                }
+                ClipboardMessage::SendFileContentsRequest(request) => {
+                    remote.request_file_contents(request)
+                }
+                ClipboardMessage::SendFileContentsResponse(response) => {
+                    remote.submit_file_contents(response)
+                }
             };
             // Refused only while the channel is still starting.
             if let Ok(packets) = packets {
