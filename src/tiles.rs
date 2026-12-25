@@ -34,14 +34,13 @@ const ROUGH_TIME: f64 = 0.2;
 /// How long a scene still follows what changes in it, and when the rest of
 /// it is sent as small as possible.
 const FOLLOW: Duration = Duration::from_millis(100);
+/// Unchanged parts that are copied along to show a scene as one rectangle.
+const GAPS: usize = 40;
+/// A complete scene waits this long for another look.
+const LOOK: Duration = Duration::from_millis(16);
 const LATE: Duration = Duration::from_millis(250);
 /// Bytes per second until the line is measured.
 const UNMEASURED: f64 = 125_000.;
-/// Compressed text takes about this many bytes per run of colour.
-const RUN_BYTES: f64 = 1.5;
-/// Bytes for a rough tile, by quality.
-const COARSE_BYTES: f64 = 95.;
-const ROUGH_BYTES: f64 = 175.;
 /// Quiet time before the client keeps a copy of a tile.
 const KEEP: Duration = Duration::from_millis(1000);
 /// Tiles below this many runs of colour are cheaper to send than to keep.
@@ -97,9 +96,11 @@ pub enum Op {
     },
     /// Copy these parts of the visible surface to the hidden one.
     Stage(Vec<Rect>),
-    /// Copy these parts of the hidden surface to the visible one. `since` is
-    /// when the desktop changed.
+    /// Copy `gaps` of the visible surface to the hidden one, then `rects` of
+    /// the hidden surface to the visible one. `since` is when the desktop
+    /// changed.
     Show {
+        gaps: Vec<Rect>,
         rects: Vec<Rect>,
         since: Option<Instant>,
     },
@@ -145,6 +146,9 @@ struct Scene {
     since: Option<Instant>,
     /// Its tiles do not follow the desktop any more.
     frozen: bool,
+    /// The last look found nothing new in it. Programs draw in several steps,
+    /// and on a fast line the first one would be shown alone.
+    quiet: bool,
     quality: Quality,
 }
 
@@ -201,6 +205,8 @@ pub struct Canvas {
     pub rough: bool,
     /// The client has a second surface.
     pub stages: bool,
+    /// Compressed text takes about this many bytes per run of colour.
+    pub run_bytes: f64,
     scene: Option<Scene>,
     /// The desktop for tiles of a frozen scene.
     later: Vec<u32>,
@@ -242,6 +248,7 @@ impl Canvas {
             turn: 0,
             rough: true,
             stages: false,
+            run_bytes: 1.5,
             scene: None,
             later: Vec::new(),
             held: None,
@@ -411,6 +418,9 @@ impl Canvas {
         let mut touched: Vec<usize> = (0..self.tiles.len())
             .filter(|&i| self.tiles[i].touched)
             .collect();
+        if let Some(scene) = &mut self.scene {
+            scene.quiet = touched.is_empty();
+        }
         if touched.is_empty() {
             return Vec::new();
         }
@@ -543,6 +553,7 @@ impl Canvas {
                     started: at,
                     since: Some(self.held.take().unwrap_or(at)),
                     frozen: moving,
+                    quiet: false,
                     quality: Quality::Exact,
                 });
                 let dirty: Vec<usize> = (0..self.tiles.len())
@@ -613,8 +624,19 @@ impl Canvas {
         match (tile.dirty, tile.kind) {
             (None, _) => 0.,
             (_, Kind::Flat(_)) => 8.,
-            (_, Kind::Text { runs }) => 30. + runs as f64 * RUN_BYTES,
+            (_, Kind::Text { runs }) => 30. + runs as f64 * self.run_bytes,
             (Some(d), Kind::Photo) => (d.w * d.h) as f64 * PHOTO_BYTES,
+        }
+    }
+
+    /// Bytes for the whole tile when it is not exact. Measured on pages of
+    /// text and photos.
+    fn rough_cost(&self, i: usize, quality: Quality) -> f64 {
+        match (self.tiles[i].kind, quality) {
+            (Kind::Text { runs }, Quality::Coarse) => 30. + runs as f64 * 0.09,
+            (Kind::Text { runs }, _) => 80. + runs as f64 * 0.7,
+            (_, Quality::Coarse) => 100.,
+            _ => 240.,
         }
     }
 
@@ -629,12 +651,15 @@ impl Canvas {
         let exact = |left: &[usize]| left.iter().map(|&i| self.cost(i)).sum::<f64>();
         if exact(&left) > speed * EXACT_TIME {
             let kept = |i: usize| self.kept.by_key.contains_key(&self.key(self.tile_rect(i)));
-            left.retain(|&i| self.cost(i) > COARSE_BYTES && !(self.large(i) && kept(i)));
+            left.retain(|&i| {
+                self.cost(i) > self.rough_cost(i, Quality::Coarse) && !(self.large(i) && kept(i))
+            });
         }
+        let rough = |i: &usize| self.rough_cost(*i, Quality::Rough);
         // Never better than what is drawn already, or the end takes longest.
         let quality = if exact(&left) <= speed * EXACT_TIME {
             Quality::Exact
-        } else if left.len() as f64 * ROUGH_BYTES <= speed * ROUGH_TIME {
+        } else if left.iter().map(rough).sum::<f64>() <= speed * ROUGH_TIME {
             Quality::Rough
         } else {
             Quality::Coarse
@@ -688,7 +713,8 @@ impl Canvas {
     /// The scene, if it is complete.
     pub fn finish(&mut self) -> Option<Op> {
         let scene = self.scene?;
-        if self.tiles.iter().any(|t| t.staged && t.dirty.is_some()) {
+        let ready = scene.quiet || scene.frozen || scene.since.is_none();
+        if !ready || self.tiles.iter().any(|t| t.staged && t.dirty.is_some()) {
             return None;
         }
         let staged: Vec<usize> = (0..self.tiles.len())
@@ -698,10 +724,51 @@ impl Canvas {
             self.tiles[i].before = self.tiles[i].quality;
         }
         self.end_scene();
-        (!staged.is_empty()).then(|| Op::Show {
-            rects: self.areas(&staged),
+        if staged.is_empty() {
+            return None;
+        }
+        let (mut gaps, mut rects) = (Vec::new(), self.areas(&staged));
+        if rects.len() > 1 {
+            // Clients paint one part after the other, and that can be seen.
+            // What lies between them comes along, so that it is one part.
+            let col = |i: &usize| i % self.cols;
+            let left = staged.iter().map(col).min().unwrap_or(0);
+            let right = staged.iter().map(col).max().unwrap_or(0);
+            let (first, last) = (staged[0], staged[staged.len() - 1]);
+            let all: Vec<usize> = (first / self.cols..=last / self.cols)
+                .flat_map(|row| (left..=right).map(move |col| (row, col)))
+                .map(|(row, col)| row * self.cols + col)
+                .collect();
+            let between: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|i| staged.binary_search(i).is_err())
+                .collect();
+            let known = |&i: &usize| self.tiles[i].quality != Quality::Unknown;
+            let parts = self.areas(&between);
+            if parts.len() <= GAPS && between.iter().all(known) {
+                (gaps, rects) = (parts, self.areas(&all));
+            }
+        }
+        Some(Op::Show {
+            gaps,
+            rects,
             since: scene.since,
         })
+    }
+
+    /// The next picture of the scene that `made` does not know.
+    pub fn soon(&self, made: impl Fn(Rect, Quality) -> bool) -> Option<(Rect, Quality)> {
+        self.queue.iter().rev().find_map(|&i| {
+            let whole = self.tile_rect(i);
+            self.tiles[i].dirty?;
+            let quality = self.approximate(i)?;
+            (!made(whole, quality)).then_some((whole, quality))
+        })
+    }
+
+    pub fn changed(&self, r: Rect) -> Instant {
+        self.tiles[r.y / TILE * self.cols + r.x / TILE].changed
     }
 
     /// Whether this place is drawn on the hidden surface now.
@@ -942,6 +1009,9 @@ impl Canvas {
         if !spare {
             return Next::Nothing;
         }
+        if self.scene.is_some_and(|s| s.since.is_some()) {
+            return Next::Later(LOOK);
+        }
         self.improve(at, speed)
     }
 
@@ -1012,13 +1082,12 @@ impl Canvas {
     fn approximate(&self, i: usize) -> Option<Quality> {
         let tile = &self.tiles[i];
         let scene = self.scene.filter(|_| tile.staged)?;
-        let bytes = match scene.quality {
+        match scene.quality {
             Quality::Exact => return None,
-            Quality::Coarse => COARSE_BYTES,
             Quality::Fine if tile.kind != Kind::Photo => return None,
-            _ => ROUGH_BYTES,
-        };
-        (self.cost(i) > bytes).then_some(scene.quality)
+            _ => {}
+        }
+        (self.cost(i) > self.rough_cost(i, scene.quality)).then_some(scene.quality)
     }
 
     fn fill(&mut self, i: usize, dirty: Rect, color: u32) -> Op {
@@ -1141,6 +1210,7 @@ impl Canvas {
                     started: at,
                     since: None,
                     frozen: false,
+                    quiet: true,
                     quality: Quality::Fine,
                 });
                 return Ok(());
@@ -1264,8 +1334,14 @@ mod tests {
             }
         }
         fn apply(&mut self, canvas: &Canvas, op: Op) {
+            if let Op::Show { gaps, .. } = &op
+                && !gaps.is_empty()
+            {
+                self.apply(canvas, Op::Stage(gaps.clone()));
+            }
             if let Op::Stage(rects) | Op::Show { rects, .. } = &op {
                 let show = matches!(op, Op::Show { .. });
+                assert!(!show || rects.len() == 1, "{rects:?}");
                 for &r in rects {
                     if show {
                         std::mem::swap(&mut self.screen, &mut self.hidden);
@@ -1370,6 +1446,12 @@ mod tests {
             loop {
                 match self.canvas.next(self.at, Some(speed), spare) {
                     Next::Op(op) => self.client.apply(&self.canvas, op),
+                    _ if self.canvas.scene.is_some_and(|s| s.since.is_some()) => {
+                        self.at += LOOK;
+                        for op in self.canvas.settle(self.at, Some(speed)) {
+                            self.client.apply(&self.canvas, op);
+                        }
+                    }
                     other => return other,
                 }
             }
@@ -1551,10 +1633,18 @@ mod tests {
                     rig.client.apply(&rig.canvas, op);
                 }
                 let mut steps = 0;
-                while let Next::Op(op) = rig.canvas.next(rig.at, Some(speed), false) {
-                    assert!(old == rig.client.screen, "Shown before it is complete");
-                    rig.client.apply(&rig.canvas, op);
-                    steps += 1;
+                for look in [false, true] {
+                    if look {
+                        // It may have been half drawn, so one more look.
+                        assert!(old == rig.client.screen, "Shown too early");
+                        rig.at += LOOK;
+                        assert!(rig.canvas.settle(rig.at, Some(speed)).is_empty());
+                    }
+                    while let Next::Op(op) = rig.canvas.next(rig.at, Some(speed), false) {
+                        assert!(old == rig.client.screen, "Shown before it is complete");
+                        rig.client.apply(&rig.canvas, op);
+                        steps += 1;
+                    }
                 }
                 assert!(steps > 1 && is(&rig.client.screen, &new), "{steps}");
                 // Better pictures come in whole bands and never look worse.

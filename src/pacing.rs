@@ -1,6 +1,6 @@
 //! How much may be on its way to the client. Frames the client has confirmed
-//! give the speed of the line and its delay; no more is sent than the line
-//! holds plus a few milliseconds, so a key press never waits behind a picture.
+//! give the speed of the line and its delay; bytes leave as fast as the line
+//! takes them and hardly faster, so a key press never waits behind a picture.
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -11,6 +11,12 @@ const FIRST_WINDOW: f64 = 16_000.;
 /// How long the shortest delay seen stays valid. Then the line is left to
 /// drain for a moment, or a queue in it would pass for a longer line.
 const DELAY_AGE: Duration = Duration::from_secs(10);
+
+/// The speed is the best one seen for this many delays. Confirmations are late
+/// when the client or this machine is busy, which says nothing about the line.
+const MEMORY: u32 = 10;
+/// Unconfirmed bytes over what the line holds.
+const SLACK: f64 = 1.35;
 
 struct Flight {
     frame: u32,
@@ -32,7 +38,13 @@ pub struct Pacer {
     delivered_at: Instant,
     /// Bytes per second.
     speed: Option<f64>,
+    /// Recent measurements, falling.
+    samples: VecDeque<(Instant, f64)>,
+    /// Bytes that wait in front of the line, as far as we know.
+    backlog: f64,
+    counted: Instant,
     delay: Option<(Duration, Instant)>,
+    started: Instant,
     draining: bool,
     growing: bool,
     /// The client stopped confirming frames: go by the clock instead.
@@ -47,7 +59,11 @@ impl Pacer {
             delivered: 0,
             delivered_at: now,
             speed: None,
+            samples: VecDeque::new(),
+            backlog: 0.,
+            counted: now,
             delay: None,
+            started: now,
             draining: false,
             growing: true,
             blind: false,
@@ -60,13 +76,17 @@ impl Pacer {
             self.delivered_at = now;
         }
         self.inflight += bytes;
+        self.drain(now);
+        self.backlog += bytes as f64;
         self.flights.push_back(Flight {
             frame,
             bytes,
             sent: now,
             delivered: self.delivered,
             delivered_at: self.delivered_at,
-            spare: self.draining || (self.inflight as f64) < self.window(true) - 1500.,
+            spare: self.draining
+                || (self.inflight as f64) < self.window(true) - 1500.
+                    && (self.growing || self.backlog < self.margin(true) - 1500.),
             alone,
         });
     }
@@ -107,21 +127,21 @@ impl Pacer {
         }
         let seconds = (now - flight.delivered_at).as_secs_f64().max(0.001);
         let sample = (self.delivered - flight.delivered) as f64 / seconds;
-        match self.speed {
-            Some(speed) if sample < speed => {
-                if !flight.spare {
-                    self.growing &= sample > speed * 1.2;
-                    self.speed = Some(speed * 0.8 + sample * 0.2);
-                }
-            }
-            // A few bytes say nothing about speed, only that it is not lower.
-            None if flight.spare && flight.bytes < 2000 => {}
-            Some(speed) => {
-                self.growing &= flight.spare || sample > speed * 1.2;
-                self.speed = Some(sample);
-            }
-            None => self.speed = Some(sample),
+        let known = self.speed.unwrap_or(0.);
+        // Less than possible was sent: it is not lower than this.
+        if flight.spare && (sample < known || flight.bytes < 2000 && self.speed.is_none()) {
+            return;
         }
+        // Doubles until that brings nothing, and again when a probe does.
+        self.growing = if self.growing {
+            flight.spare || sample > known * 1.2
+        } else {
+            !flight.spare && sample > known * 1.15
+        };
+        let memory = (self.delay() * MEMORY).max(Duration::from_secs(1));
+        self.samples.retain(|s| s.1 > sample && now - s.0 < memory);
+        self.samples.push_back((now, sample));
+        self.speed = Some(self.samples[0].1);
     }
 
     pub fn speed(&self) -> Option<f64> {
@@ -132,16 +152,53 @@ impl Pacer {
         self.delay.map_or(Duration::from_millis(100), |d| d.0)
     }
 
+    fn drain(&mut self, now: Instant) {
+        let passed = now.saturating_duration_since(self.counted).as_secs_f64();
+        self.counted = self.counted.max(now);
+        // A little faster at times finds out when the line got faster, then
+        // slower to take the queue away again.
+        let delay = self.delay().as_secs_f64().max(0.01);
+        let phase = (now.saturating_duration_since(self.started).as_secs_f64() / delay) as u64 % 8;
+        let gain = [1.25, 0.75].get(phase as usize).unwrap_or(&1.);
+        let speed = self.speed.unwrap_or(f64::MAX);
+        self.backlog = (self.backlog - speed * gain * passed).max(0.);
+    }
+
+    /// Bytes that may wait in front of the line to keep it busy. Work for
+    /// idle moments takes no more than that needs.
+    fn margin(&self, urgent: bool) -> f64 {
+        let time = if urgent {
+            (self.delay().as_secs_f64() / 4.).max(0.02)
+        } else {
+            0.02
+        };
+        // Always enough for one frame.
+        self.speed.unwrap_or(0.) * time + 2000.
+    }
+
+    /// Bytes that may be unconfirmed.
     fn window(&self, urgent: bool) -> f64 {
         let Some(speed) = self.speed else {
             return FIRST_WINDOW;
         };
-        let delay = self.delay().as_secs_f64();
-        // The margin keeps the line busy and finds out when it got faster.
-        // Work for idle moments takes no more than that needs.
-        let margin = if urgent { (delay / 4.).max(0.02) } else { 0.02 };
-        let gain = if self.growing && urgent { 2. } else { 1. };
-        speed * (delay * gain + margin) + if urgent { 2000. } else { 1000. }
+        // More than the line holds, for confirmations that are late.
+        let gain = if self.growing && urgent { 2. } else { SLACK };
+        speed * self.delay().as_secs_f64() * gain + self.margin(urgent)
+    }
+
+    /// How long until more may leave, if no confirmation is needed for that.
+    pub fn pause(&self, urgent: bool) -> Option<Duration> {
+        if self.blind {
+            return Some(Duration::from_millis(5));
+        }
+        let over = self.backlog - self.margin(urgent) + 1500.;
+        let full = self.inflight as f64 + 1500. > self.window(urgent);
+        if self.growing || self.draining || full || over <= 0. {
+            return None;
+        }
+        Some(Duration::from_secs_f64(
+            (over / self.speed?).clamp(0.001, 1.),
+        ))
     }
 
     /// Bytes that may leave now, at most one frame's worth.
@@ -161,8 +218,12 @@ impl Pacer {
         if self.draining {
             return if self.flights.is_empty() { 2000 } else { 0 };
         }
+        self.drain(now);
         let window = self.window(urgent);
-        let room = window - self.inflight as f64;
+        let mut room = window - self.inflight as f64;
+        if !self.growing {
+            room = room.min(self.margin(urgent) - self.backlog);
+        }
         // A frame takes 30 ms of the line at most, so newer work gets a turn,
         // and there are always some on the way to be confirmed.
         let frame = self
@@ -214,6 +275,10 @@ mod tests {
                 total += bytes as f64;
             }
         }
+        println!(
+            "{speed} {delay}: {:.2} of the line, wait {longest:.3}",
+            total / speed / seconds
+        );
         (total, longest)
     }
 
@@ -226,6 +291,67 @@ mod tests {
                 let (bytes, wait) = drive(&mut pacer, now, speed, delay, 8., urgent);
                 assert!(bytes > speed * 8. * 0.8, "{speed}: only {bytes} bytes");
                 assert!(wait < 0.12, "{speed}: a key press waits {wait} s");
+            }
+        }
+    }
+
+    #[test]
+    fn late_confirmations_do_not_make_the_line_look_slow() {
+        for (speed, delay) in [(75_000., 0.1), (125_000., 0.08), (1_250_000., 0.05)] {
+            for (stall, late) in [(120, 0), (30, 60), (0, 40)] {
+                let start = Instant::now();
+                let mut pacer = Pacer::new(start);
+                let mut line: VecDeque<(u32, f64)> = VecDeque::new();
+                let (mut free, mut frame, mut total, mut wait) = (0f64, 0u32, 0f64, 0f64);
+                let (mut done, mut seed) = (0f64, 7u32);
+                for tick in 0..10_000u32 {
+                    let t = f64::from(tick) / 1000.;
+                    let now = start + Duration::from_secs_f64(t);
+                    // The client is away for a part of every 250 ms.
+                    let busy = tick % 250 < stall;
+                    while !busy && line.front().is_some_and(|f| f.1 <= t) {
+                        pacer.confirmed(line.pop_front().unwrap().0, now);
+                    }
+                    // And this machine for 40 ms of 170.
+                    while tick % 170 >= 40 {
+                        let bytes = pacer.room(true, now);
+                        if bytes == 0 {
+                            break;
+                        }
+                        frame += 1;
+                        if tick > 2000 {
+                            wait = wait.max(free - t);
+                        }
+                        free = free.max(t) + bytes as f64 / speed;
+                        pacer.sent(frame, bytes, now);
+                        // Each picture takes the client a while to draw.
+                        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                        let extra = f64::from((seed >> 16) % (late + 1)) / 1000.;
+                        done = done.max(free + delay + extra);
+                        line.push_back((frame, done));
+                        total += bytes as f64;
+                    }
+                }
+                let share = total / speed / 10.;
+                println!("{speed} {stall} {late}: {share:.2} of the line, wait {wait:.3}");
+                assert!(share > 0.45, "{speed}: only {share}");
+                assert!(wait < 0.2, "{speed}: a key press waits {wait} s");
+            }
+        }
+    }
+
+    #[test]
+    fn an_idle_line_lets_the_machine_sleep() {
+        for speed in [5_000., 20_000., 1_000_000.] {
+            let start = Instant::now();
+            let mut pacer = Pacer::new(start);
+            drive(&mut pacer, start, speed, 0.05, 4., true);
+            pacer.confirmed(u32::MAX / 4, start + Duration::from_secs(5));
+            pacer.growing = false;
+            for tick in 0..10 {
+                let now = start + Duration::from_secs(6) + Duration::from_millis(tick * 100);
+                assert!(pacer.room(false, now) > 0, "{speed}: nothing gets better");
+                assert_eq!(pacer.pause(false), None, "{speed}");
             }
         }
     }

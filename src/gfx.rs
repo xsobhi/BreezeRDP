@@ -40,6 +40,7 @@ use ironrdp_server::{
     GfxServerHandle, ServerEvent, ServerEventSender,
 };
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -111,12 +112,18 @@ impl Handler {
     }
 }
 
+/// 0xa0701 is 10.7.
+fn version(number: u32) -> String {
+    format!("{}.{}", number >> 16, number >> 8 & 0xff)
+}
+
 impl GraphicsPipelineHandler for Handler {
     fn capabilities_advertise(&mut self, offer: &CapabilitiesAdvertisePdu) {
-        *self.0.offered.lock().unwrap() = format!("offered {offer:?}");
+        let versions: Vec<String> = offer.0.iter().map(|c| version(c.version.0)).collect();
+        *self.0.offered.lock().unwrap() = format!("offered {}", versions.join(" "));
     }
     fn on_ready(&mut self, chosen: &CapabilitySet) {
-        *self.0.offered.lock().unwrap() += &format!(", using {chosen:?}");
+        *self.0.offered.lock().unwrap() += &format!(", using {}", version(chosen.version().0));
         self.tell(|news| news.opened += 1);
     }
     fn on_close(&mut self) {
@@ -206,6 +213,7 @@ impl Painter {
             ratio: 0.5,
             drawing: None,
             shown: Vec::new(),
+            ahead: HashMap::new(),
             totals: Totals::default(),
             display,
             handle,
@@ -370,6 +378,9 @@ struct Work {
     drawing: Option<f64>,
     /// Complete pictures of large changes that are not confirmed.
     shown: Vec<(u32, Instant)>,
+    /// Pictures made while the line was busy, with their place, quality and
+    /// the time of the last change they contain.
+    ahead: HashMap<(usize, usize), ([Vec<u8>; 3], Quality, Instant)>,
     totals: Totals,
     /// What compression leaves of the commands, for estimates.
     ratio: f64,
@@ -416,25 +427,25 @@ const ROUGH: [ComponentCodecQuant; 2] = [
 ];
 
 /// The same for a picture that is shown only until there is time for a better
-/// one: a full screen has to fit into a quarter of a second on a slow line.
+/// one: a full screen takes 13 to 31 KB, a quarter of a second on a slow line.
 const COARSE: [ComponentCodecQuant; 2] = [
     ComponentCodecQuant {
         ll3: 8,
-        hl3: 9,
-        lh3: 9,
-        hh3: 10,
-        hl2: 12,
-        lh2: 12,
-        hh2: 13,
+        hl3: 11,
+        lh3: 11,
+        hh3: 12,
+        hl2: 14,
+        lh2: 14,
+        hh2: 15,
         hl1: 15,
         lh1: 15,
         hh1: 15,
     },
     ComponentCodecQuant {
-        ll3: 9,
-        hl3: 12,
-        lh3: 12,
-        hh3: 13,
+        ll3: 10,
+        hl3: 13,
+        lh3: 13,
+        hh3: 15,
         hl2: 15,
         lh2: 15,
         hh2: 15,
@@ -675,8 +686,16 @@ impl Work {
             }
             let room = self.pacer.room(true, now);
             if room == 0 {
-                let clock = self.pacer.blind.then_some(Duration::from_millis(5));
-                self.link.wake.wait(clock);
+                if let Some((rect, quality)) = canvas.soon(|r, quality| {
+                    let made = self.ahead.get(&(r.x, r.y));
+                    made.is_some_and(|m| m.1 == quality && m.2 == canvas.changed(r))
+                }) {
+                    let picture = picture(&canvas, rect, quality)?;
+                    let made = (picture, quality, canvas.changed(rect));
+                    self.ahead.insert((rect.x, rect.y), made);
+                    continue;
+                }
+                self.link.wake.wait(self.pacer.pause(true));
                 continue;
             }
             let mut batch = Batch::default();
@@ -697,6 +716,7 @@ impl Work {
                     (Some(line), Some(drawing)) => Some(1. / (1. / line + 1. / drawing)),
                     _ => line,
                 };
+                canvas.run_bytes = 4. * self.ratio;
                 for command in canvas.settle(now, speed) {
                     self.encode(&mut batch, &mut canvas, command)?;
                 }
@@ -728,6 +748,7 @@ impl Work {
             let sent = self.flush(&mut batch)?;
             if !sent {
                 let polled = matches!(feed, Feed::Frames(_)) || self.pacer.blind;
+                let pace = self.pacer.pause(false);
                 let later = match rest {
                     Next::Later(time) => Some(time),
                     _ => None,
@@ -735,7 +756,7 @@ impl Work {
                 let poll = polled.then_some(Duration::from_millis(20));
                 self.link
                     .wake
-                    .wait([poll, later].into_iter().flatten().min());
+                    .wait([poll, later, pace].into_iter().flatten().min());
             }
         }
         Ok(())
@@ -758,6 +779,10 @@ impl Work {
         // Cache size over the size of a tile. FreeRDP has 4096 slots at most.
         let slots = if able.small_cache { SLOTS } else { 4000 };
         let rough = able.remotefx_progressive;
+        *self.link.offered.lock().unwrap() += &format!(
+            " (progressive {rough}, H.264 {}, small cache {})",
+            able.avc420, able.small_cache
+        );
         drop(server);
         let mut canvas = Canvas::new(size.width.into(), size.height.into(), slots);
         canvas.rough = rough;
@@ -845,8 +870,15 @@ impl Work {
             }
             batch.target = id;
             batch.pictures = true;
-            let picture = picture(canvas, rect, quality)?;
-            batch.size += picture.iter().map(Vec::len).sum::<usize>() + 32;
+            let ready = self
+                .ahead
+                .remove(&(rect.x, rect.y))
+                .filter(|(_, made, at)| *made == quality && *at == canvas.changed(rect));
+            let picture = match ready {
+                Some((picture, ..)) => picture,
+                None => picture(canvas, rect, quality)?,
+            };
+            batch.size += picture.iter().map(Vec::len).sum::<usize>() + 5;
             batch.photos.push((picture, rect, quality));
             return Ok(());
         }
@@ -876,9 +908,11 @@ impl Work {
         };
         let sent = match op {
             Op::Stage(rects) => between(id, hidden, rects)?,
-            Op::Show { rects, since } => {
+            Op::Show { gaps, rects, since } => {
+                between(id, hidden, gaps)?;
                 between(hidden, id, rects)?;
                 batch.since = since;
+                self.ahead.clear();
                 true
             }
             Op::Photo { .. } => unreachable!(),
@@ -891,8 +925,7 @@ impl Work {
             }
             Op::Exact(r) => {
                 let data = planar(canvas, r)?;
-                // Saves a third and costs time that only a slow line has.
-                let slow = self.pacer.speed().is_none_or(|s| s < 1_000_000.);
+                let slow = self.slow();
                 self.queue(batch, slow, |s| {
                     s.try_send_planar_region(id, data, edges(r), time).ok()
                 })?
@@ -924,6 +957,12 @@ impl Work {
         Ok(())
     }
 
+    /// Compression of pictures saves a third and costs time that only a slow
+    /// line has.
+    fn slow(&self) -> bool {
+        self.pacer.speed().is_none_or(|s| s < 1_000_000.)
+    }
+
     fn photos(&mut self, batch: &mut Batch) -> Result<()> {
         if batch.photos.is_empty() {
             return Ok(());
@@ -945,7 +984,9 @@ impl Work {
             tiles.drain(..count);
             let size = batch.size;
             let id = batch.target;
-            let sent = self.queue(batch, false, |s| {
+            // The headers of the tiles are a third of a rough picture.
+            let slow = self.slow();
+            let sent = self.queue(batch, slow, |s| {
                 s.send_remotefx_progressive_frame(id, 0, data, time)
             })?;
             ensure!(sent, CLOSED);
