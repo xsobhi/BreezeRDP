@@ -904,14 +904,31 @@ impl Session {
         self.stage.reliable_udp_dvc_tunnel_in_use()
     }
 
+    /// Whether the viewer's window has the focus.
+    pub fn focus(&mut self, focused: bool) {
+        if let Some(clipboard) = &mut self.clipboard {
+            clipboard.focus(focused);
+        }
+    }
+
+    pub fn stop_files(&mut self) {
+        if let Some(clipboard) = &mut self.clipboard {
+            clipboard.stop_files(&mut self.stage);
+        }
+    }
+
     /// Pass on what the clipboards want from each other. Returns something to
     /// tell the person, if any.
-    pub async fn clipboard(&mut self) -> Result<Option<&'static str>> {
+    pub async fn clipboard(&mut self) -> Result<Option<String>> {
         let Some(clipboard) = &mut self.clipboard else {
             return Ok(None);
         };
         let notice = clipboard.collect(&mut self.stage)?;
-        if let Some(part) = clipboard.queue().part() {
+        // As long as the line takes it at once, 170 Mbit/s at most.
+        for _ in 0..16 {
+            let Some(part) = clipboard.queue().part() else {
+                break;
+            };
             let (length, start) = (part.len(), std::time::Instant::now());
             self.socket.write_all(part).await?;
             clipboard.queue().wrote(length, start.elapsed());

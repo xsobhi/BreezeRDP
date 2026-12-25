@@ -6,6 +6,9 @@ mod damage;
 mod delta;
 mod desktop;
 mod diagnostics;
+// The viewer on Windows needs only the names. The rest is for other systems.
+#[allow(dead_code)]
+mod files;
 mod flow;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -26,6 +29,9 @@ mod sound;
 mod surface;
 #[cfg(test)]
 mod tests;
+mod transfer;
+#[cfg(test)]
+mod transfer_tests;
 mod trust;
 mod udp;
 mod viewer;

@@ -372,6 +372,7 @@ async fn look(
     let mut last_window = window.get_size();
     let mut pending = resumed.then(Instant::now);
     let mut focused = false;
+    let _ = orders.send(Order::Focus(false));
     let mut told = None;
     let mut events = Vec::new();
     let mut sent = Instant::now();
@@ -413,7 +414,14 @@ async fn look(
             if focused && !active || changed {
                 let _ = orders.send(Order::Release);
             }
+            if focused != active {
+                let _ = orders.send(Order::Focus(active));
+            }
             focused = active;
+            #[cfg(windows)]
+            if crate::native::STOP_FILES.take() {
+                let _ = orders.send(Order::StopFiles);
+            }
         }
 
         let size = window.get_size();

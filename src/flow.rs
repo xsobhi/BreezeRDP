@@ -23,6 +23,11 @@ pub enum Order {
     #[cfg(windows)]
     Locks(bool, bool, bool),
     Resize(u32, u32),
+    /// The window got or lost the focus.
+    Focus(bool),
+    /// No more of the files that are under way.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    StopFiles,
 }
 
 /// What piled up while the line was busy: of several positions of the pointer in a
@@ -51,6 +56,14 @@ pub async fn run(
     (result, session.over_udp())
 }
 
+async fn clipboard(session: &mut Session, shared: &Shared) -> Result<()> {
+    if let Some(notice) = session.clipboard().await? {
+        shared.frame().notice = Some(notice);
+        shared.ring();
+    }
+    Ok(())
+}
+
 async fn pass(
     session: &mut Session,
     shared: &Shared,
@@ -71,10 +84,7 @@ async fn pass(
                     Some(order)
                 }
                 _ = tick.tick() => {
-                    if let Some(notice) = session.clipboard().await? {
-                        shared.frame().notice = Some(notice);
-                        shared.ring();
-                    }
+                    clipboard(session, shared).await?;
                     // The server may not be ready for a new size yet.
                     if let Some((width, height, since)) = size
                         && (since.elapsed() > Duration::from_secs(5)
@@ -102,6 +112,8 @@ async fn pass(
                     if anew {
                         shared.update(&session.image, &[]);
                     }
+                    // The next part of a file is not to wait for the clock.
+                    clipboard(session, shared).await?;
                     None
                 }
             },
@@ -121,6 +133,8 @@ async fn pass(
             Some(Order::Release) => session.send(None).await?,
             #[cfg(windows)]
             Some(Order::Locks(scroll, num, caps)) => session.locks(scroll, num, caps).await?,
+            Some(Order::Focus(focused)) => session.focus(focused),
+            Some(Order::StopFiles) => session.stop_files(),
             Some(Order::Resize(width, height)) => size = Some((width, height, Instant::now())),
             None => {}
         }

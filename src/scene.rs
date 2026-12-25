@@ -19,7 +19,7 @@ pub struct Frame {
     pixels: Vec<u8>,
     dirty: Damage,
     /// Something to tell the person.
-    pub notice: Option<&'static str>,
+    pub notice: Option<String>,
 }
 
 #[derive(Default)]
