@@ -4,7 +4,7 @@
 Uses a throwaway home, its own X displays and a loopback port. Needs Xvfb,
 xfreerdp3, ImageMagick, xdotool and GTK 3 for Python. Usage: session.py BREEZERDP [-- desktop]
 """
-import os, re, shutil, signal, subprocess, sys, tempfile, time
+import array, math, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
 # The host lists every display of this user and looks at them. Real ones have
 # no place in a test: run it as `unshare -m` with an empty /tmp, for example.
@@ -78,10 +78,10 @@ def same(size, off=0):
     return all(x == y or off and max(abs(p - q) for p, q in zip(x, y)) <= off for x, y in rows)
 
 
-def client(password, *more, size=(1280, 800), log="client"):
+def client(password, *more, size=(1280, 800), log="client", **extra):
     return start(
         "xfreerdp3", f"/v:127.0.0.1:{PORT}", "/u:tester", f"/p:{password}", "/cert:ignore", f"/size:{size[0]}x{size[1]}",
-        "/log-level:WARN", "+clipboard", "-decorations", "/window-position:0x0", "-grab-keyboard", *more, log=log, DISPLAY=VIEW,
+        "/log-level:WARN", "+clipboard", "-decorations", "/window-position:0x0", "-grab-keyboard", *more, log=log, DISPLAY=VIEW, **extra,
     )
 
 
@@ -313,8 +313,72 @@ else:
     print("ok  no page when there is one desktop")
 
 
+def sound():
+    """What plays on a sound server of our own reaches the client's, and silence costs nothing."""
+    bus = {"DBUS_SESSION_BUS_ADDRESS": f"unix:path={ROOT}/run/bus"}
+    start("dbus-daemon", "--session", "--nofork", "--address=" + bus["DBUS_SESSION_BUS_ADDRESS"], log="bus")
+    for program in ("pipewire", "wireplumber", "pipewire-pulse"):
+        time.sleep(1)
+        start(program, log=program, **bus)
+
+    def pactl(*args):
+        return subprocess.run(["pactl", *args], env=env, capture_output=True, text=True)
+
+    until("the sound server runs", lambda: pactl("info").returncode == 0)
+    for sink in ("viewer", "desk"):
+        pactl("load-module", "module-null-sink", f"sink_name={sink}")
+    pactl("set-default-sink", "desk")
+
+    def heard(seconds=2):
+        """Loudness and pitch of the left channel at the client."""
+        rec = subprocess.Popen(["parec", "--raw", "--format=s16le", "--rate=48000", "--channels=2", "--device=viewer.monitor"],
+                               env=env, stdout=subprocess.PIPE)
+        left = array.array("h", rec.stdout.read(48000 * 4 * seconds))[::2]
+        rec.kill()
+        ups = sum(a < 0 <= b for a, b in zip(left, left[1:]))
+        return max(map(abs, left)), ups / seconds
+
+    def sent():
+        out = subprocess.run(["ss", "-tinH", f"sport = :{PORT}"], capture_output=True, text=True).stdout
+        return sum(map(int, re.findall(r"bytes_acked:(\d+)", out)))
+
+    made = subprocess.run([BIN, "session", "setup", "--generate", "--no-start", "--user", "tester", "--bind", f"127.0.0.1:{PORT}"],
+                          env=env, capture_output=True, text=True, check=True).stdout
+    password = re.search(r"only now: (\S+)", made)[1]
+    start("Xvfb", VIEW, "-screen", "0", "2560x1600x24", "-nolisten", "tcp", "-noreset", log="view")
+    start(BIN, "session", "desktop", "--", *DESKTOP, log="desktop")
+    until("the desktop starts", lambda: os.path.exists(ROOT + "/run/breezerdp/display"))
+    tone = array.array("h", (int(9000 * math.sin(i // 2 * 440 * math.tau / 48000)) for i in range(48000 * 2 * 8))).tobytes()
+    # FreeRDP as packaged plays Opus but not ADPCM.
+    door = start(BIN, "session", "host", "--bind", f"127.0.0.1:{PORT}", log="host")
+    until("the host listens", lambda: "Ready on" in log("host"))
+    a = client(password, "/gfx", "/sound:sys:pulse", log="sound", PULSE_SINK="viewer")
+    until("the picture is there", lambda: same((1280, 800)), 40)
+    time.sleep(4)
+    before = sent()
+    time.sleep(5)
+    quiet = (sent() - before) * 8 / 5000
+    play = subprocess.Popen(["pacat", "--raw", "--format=s16le", "--rate=48000", "--channels=2", "--device=desk"], env=env, stdin=subprocess.PIPE)
+    threading.Thread(target=lambda: (play.stdin.write(tone), play.stdin.close()), daemon=True).start()
+    time.sleep(2)
+    before = sent()
+    loud, pitch = heard(4)
+    rate = (sent() - before) * 8 / 4000
+    assert 7000 < loud < 11000 and abs(pitch - 440) < 3, f"loudness {loud}, pitch {pitch}"
+    play.wait(20)
+    time.sleep(2)
+    assert heard(1)[0] < 50, "it ends"
+    print(f"ok  a tone arrives, {rate:.0f} kbit/s; {quiet:.1f} kbit/s in silence")
+    assert rate < 130 and quiet < 5
+    stop(a)
+    time.sleep(1)
+    recorders = subprocess.run(["pgrep", "-u", str(os.getuid()), "-P", str(door.pid)], capture_output=True, text=True).stdout
+    assert not recorders, "nothing records without a client"
+    stop(door)
+
+
 try:
-    (displays if os.environ.get("ONLY") == "displays" else main)()
+    {"displays": displays, "sound": sound}.get(os.environ.get("ONLY"), main)()
     print("All session checks passed.")
 finally:
     for p in reversed(running):

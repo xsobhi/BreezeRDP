@@ -68,6 +68,9 @@ pub enum Action {
         /// Keyboard layouts like "us,ara", by default the client's
         #[arg(long, value_parser = layouts)]
         keyboard: Option<String>,
+        /// Keep the sound here
+        #[arg(long)]
+        no_sound: bool,
         /// Only write the files, start nothing
         #[arg(long)]
         no_start: bool,
@@ -88,6 +91,8 @@ pub enum Action {
         bind: SocketAddr,
         #[arg(long, value_parser = layouts)]
         keyboard: Option<String>,
+        #[arg(long)]
+        no_sound: bool,
     },
 }
 
@@ -111,11 +116,16 @@ pub fn run(action: Action) -> Result<()> {
             user,
             generate,
             keyboard,
+            no_sound,
             no_start,
             desktop,
-        } => setup(bind, user, generate, keyboard, no_start, desktop),
+        } => setup(bind, user, generate, keyboard, no_sound, no_start, desktop),
         Action::Desktop { command } => desktop(command),
-        Action::Host { bind, keyboard } => {
+        Action::Host {
+            bind,
+            keyboard,
+            no_sound,
+        } => {
             // Every display is opened with its cookie from this file.
             // SAFETY: no other thread runs yet.
             unsafe {
@@ -126,7 +136,7 @@ pub fn run(action: Action) -> Result<()> {
                 .worker_threads(2)
                 .enable_all()
                 .build()?
-                .block_on(Box::pin(host(bind, keyboard)))
+                .block_on(Box::pin(host(bind, keyboard, !no_sound)))
         }
     }
 }
@@ -210,6 +220,7 @@ fn setup(
     user: Option<String>,
     generate: bool,
     keyboard: Option<String>,
+    no_sound: bool,
     no_start: bool,
     desktop: Vec<String>,
 ) -> Result<()> {
@@ -264,6 +275,9 @@ fn setup(
     host.push(&bind_text);
     if let Some(keyboard) = &keyboard {
         host.extend(["--keyboard", keyboard]);
+    }
+    if no_sound {
+        host.push("--no-sound");
     }
     let mut inner = vec![program, "session", "desktop"];
     if !desktop.is_empty() {
@@ -704,7 +718,7 @@ fn set(stream: &TcpStream, level: i32, option: i32, value: i32) -> std::io::Resu
     }
 }
 
-async fn host(bind: SocketAddr, keyboard: Option<String>) -> Result<()> {
+async fn host(bind: SocketAddr, keyboard: Option<String>, sound: bool) -> Result<()> {
     ensure!(
         local_address(bind.ip()),
         "Choose a private LAN, VPN or loopback address."
@@ -720,12 +734,14 @@ async fn host(bind: SocketAddr, keyboard: Option<String>) -> Result<()> {
     let layout = Layout::session(FIRST_SIZE);
     let graphics = crate::gfx::Graphics::default();
     let clipboard = crate::clip::Clipboard::default();
+    let sound = sound.then(crate::sound::Sound::default);
     let wake = graphics.wake.clone();
     let seat = Seat::new(
         runtime()?,
         keyboard,
         layout.clone(),
         clipboard.clone(),
+        sound.clone(),
         wake,
     );
     let listener = TcpListener::bind(bind)
@@ -756,6 +772,7 @@ async fn host(bind: SocketAddr, keyboard: Option<String>) -> Result<()> {
         .with_display_handler(display)
         .with_gfx_factory(Some(Box::new(graphics)))
         .with_cliprdr_factory(Some(Box::new(clipboard)))
+        .with_sound_factory(sound.map(|s| Box::new(s) as _))
         .with_connection_handler(Some(Box::new(door)))
         .with_connection_policy(ConnectionPolicy::Preempt)
         .with_honor_client_desktop_size(Some(x11::LARGEST))

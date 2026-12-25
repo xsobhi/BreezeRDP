@@ -21,6 +21,8 @@ mod page;
 mod seat;
 #[cfg(target_os = "linux")]
 mod session;
+#[cfg(target_os = "linux")]
+mod sound;
 #[cfg(test)]
 mod tests;
 mod tiles;

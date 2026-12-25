@@ -8,7 +8,9 @@ use crate::{
     input::Controller,
     layout::{Layout, Place},
     page::Page,
-    session, x11,
+    session,
+    sound::Sound,
+    x11,
 };
 use anyhow::{Context, Result};
 use ironrdp_server::{
@@ -57,6 +59,8 @@ pub struct Seat {
     keyboard: Option<String>,
     layout: Layout,
     clipboard: Clipboard,
+    /// None when it is switched off.
+    sound: Option<Sound>,
     wake: Arc<Wake>,
     state: Mutex<State>,
     page: Mutex<Page>,
@@ -68,6 +72,7 @@ impl Seat {
         keyboard: Option<String>,
         layout: Layout,
         clipboard: Clipboard,
+        sound: Option<Sound>,
         wake: Arc<Wake>,
     ) -> Arc<Self> {
         let last = std::fs::read_to_string(folder.join("last")).ok();
@@ -77,6 +82,7 @@ impl Seat {
             keyboard,
             layout,
             clipboard,
+            sound,
             wake,
             state: Mutex::new(State {
                 turn: 0,
@@ -130,6 +136,13 @@ impl Seat {
         state.turn += 1;
         self.layout.put(Place::Page);
         self.clipboard.reset();
+        self.listen(false);
+    }
+
+    fn listen(&self, here: bool) {
+        if let Some(sound) = &self.sound {
+            sound.at(here);
+        }
     }
 
     pub fn rescale(&self, scale: u32) {
@@ -146,6 +159,7 @@ impl Seat {
         state.turn += 1;
         self.layout.put(Place::Page);
         self.clipboard.at(None);
+        self.listen(false);
         self.page.lock().unwrap().open(note);
         self.wake.set();
         let (seat, turn) = (self.clone(), state.turn);
@@ -202,6 +216,7 @@ impl Seat {
         }
         println!("At display {name}");
         self.clipboard.at(Some(&name));
+        self.listen(true);
         state.at = Some(number);
         state.turn += 1;
         self.page.lock().unwrap().last = Some(number);
