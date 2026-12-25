@@ -66,4 +66,5 @@
     <string name="offered">Paste on the computer (Ctrl+V)</string>
     <string name="send_nothing">These files could not be opened.</string>
     <string name="send_waits">Connect to a computer, then paste there.</string>
+    <string name="type_password">Type the password</string>
 </resources>

@@ -4,6 +4,9 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Typeface
+import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
+import android.os.CancellationSignal
 import android.text.InputType
 import android.view.View
 import android.widget.CheckBox
@@ -11,6 +14,7 @@ import android.widget.EditText
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.annotation.TargetApi
 
 /** What the desktop screen needs. Kept in memory only: never in an Intent or saved state. */
 class Target(val computer: Computer, val password: String) {
@@ -24,11 +28,41 @@ class Connect(private val activity: Activity, private val computers: Computers, 
     private val trusted = activity.filesDir.resolve("trusted.txt").path
 
     fun start() {
-        val kept = computer.sealed.takeIf { it.isNotEmpty() }?.let(Vault::open)
-        if (kept != null) look(kept) else ask()
+        val sealed = computer.sealed
+        if (Build.VERSION.SDK_INT >= 28 && Vault.locked(sealed)) return unlock(sealed)
+        val kept = sealed.takeIf { it.isNotEmpty() }?.let(Vault::open) ?: return ask()
+        // Saved before the phone had a fingerprint, or before this version.
+        computer.sealed = Vault.seal(kept)
+        look(kept)
     }
 
-    private fun ask() = activity.run {
+    // The saved password, after the finger or face. Anything else: type it.
+    @TargetApi(28)
+    private fun unlock(sealed: String) {
+        val cipher = Vault.unlocker() ?: return ask()
+        BiometricPrompt.Builder(activity)
+            .setTitle(activity.getString(R.string.password_for, computer.title))
+            .setNegativeButton(activity.getString(R.string.type_password), activity.mainExecutor) { _, _ -> ask() }
+            .build()
+            .authenticate(
+                BiometricPrompt.CryptoObject(cipher), CancellationSignal(), activity.mainExecutor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        val password = result.cryptoObject.cipher?.let { Vault.unlocked(it, sealed) }
+                        if (password != null) look(password) else ask()
+                    }
+
+                    // Too many tries, or no sensor now. Leaving the prompt stays left.
+                    override fun onAuthenticationError(code: Int, words: CharSequence) {
+                        if (code != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED &&
+                            code != BiometricPrompt.BIOMETRIC_ERROR_CANCELED
+                        ) ask()
+                    }
+                },
+            )
+    }
+
+    private fun ask(): Unit = activity.run {
         val password = EditText(this).apply {
             setHint(R.string.password)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -51,6 +85,7 @@ class Connect(private val activity: Activity, private val computers: Computers, 
             .setNegativeButton(R.string.cancel, null)
             .show()
             .also { password.requestFocus() }
+        Unit
     }
 
     // Looks without signing in. The password waits here until trust is settled.

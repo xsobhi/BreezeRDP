@@ -220,4 +220,15 @@ class ScreensTest {
         desktop()
         assertTrue("send a.txt" in FakeNative.sent)
     }
+
+    // No keystore here, as after a fingerprint was added: the key is void.
+    @Test fun aLockedPasswordWithoutItsKeyIsAskedAgain() {
+        val app = RuntimeEnvironment.getApplication()
+        Computers(app).save(Computer(host = "pc.example", user = "alex", sealed = "b:AAAA"))
+        val list = Robolectric.buildActivity(ComputersActivity::class.java).setup().get()
+        idle()
+        all(list.window.decorView).filterIsInstance<TextView>().first { it.text == "pc.example" }.let { (it.parent as View).performClick() }
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        assertEquals(1, all(dialog.window!!.decorView).filterIsInstance<android.widget.EditText>().size)
+    }
 }
