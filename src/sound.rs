@@ -5,9 +5,12 @@
 // the build; widen the dependency when a viewer for them is wanted.
 use ironrdp_connector::ClientConnector;
 use ironrdp_dvc::DrdynvcClient;
+use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr};
 use ironrdp_rdpsnd::client::{Clock, Rdpsnd, RdpsndClientHandler, RdpsndDvcState};
 use std::time::Instant;
 
+// One of the three is left after the choice of the system.
+#[allow(clippy::needless_return)]
 fn speaker() -> Option<Box<dyn RdpsndClientHandler>> {
     #[cfg(all(windows, not(test)))]
     {
@@ -36,6 +39,9 @@ pub const HERE: bool = cfg!(any(windows, test));
 /// The way of xrdp, of our host and of old Windows.
 pub fn attach(machine: &mut ClientConnector) {
     if let Some(speaker) = speaker() {
+        // Windows may want the channel for devices before it opens this one, so
+        // FreeRDP always joins both. It announces no drive, printer or other device.
+        machine.attach_static_channel(Rdpdr::new(Box::new(NoopRdpdrBackend), "BreezeRDP".into()));
         machine.attach_static_channel(Rdpsnd::new(speaker).with_clock(clock()));
     }
 }

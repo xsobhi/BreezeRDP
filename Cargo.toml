@@ -26,6 +26,7 @@ ironrdp-dvc = "0.11"
 ironrdp-displaycontrol = "0.12"
 ironrdp-egfx = "0.6"
 ironrdp-pdu = "0.12"
+ironrdp-rdpdr = "0.10"
 ironrdp-rdpeudp = "0.1"
 ironrdp-rdpsnd = "0.12"
 ironrdp-rdpeudp-tokio = { version = "0.4", features = ["rustls-ring"] }
