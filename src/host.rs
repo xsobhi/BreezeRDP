@@ -122,12 +122,14 @@ pub async fn connection(
     let started = display.started.clone();
     let bytes = display.bytes.clone();
     let metrics = display.metrics.clone();
+    let graphics = Box::new(display.graphics.clone());
     let socket = Meter(stream, display.bytes.clone());
     let mut server = RdpServer::builder()
         .with_addr(addr)
         .with_hybrid(identity.tls.clone(), identity.key.clone())
         .with_input_handler(input)
         .with_display_handler(display)
+        .with_gfx_factory(Some(graphics))
         .build();
     server.set_credentials(Some(Credentials {
         username: "breeze".to_string(),
@@ -233,6 +235,7 @@ pub async fn serve(
                 metrics: Arc::default(),
                 started: Arc::default(),
                 refresh: Arc::default(),
+                graphics: Default::default(),
             };
             // Each connection owns a fresh input device, capture receiver and framebuffer.
             // Dropping the server also releases held keys on an abrupt disconnect.

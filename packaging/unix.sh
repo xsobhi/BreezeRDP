@@ -66,7 +66,7 @@ Architecture: $arch
 Section: net
 Priority: optional
 Depends: $deps, libx11-6, libxcursor1, libxkbcommon0
-Suggests: xvfb, xauth, dbus-daemon, xfce4
+Suggests: xvfb, xauth, dbus-daemon, x11-xserver-utils, x11-xkb-utils, xfce4
 Description: Interactive RDP host and desktop viewer
  Shares an active desktop with one authenticated viewer over a private network.
 EOF

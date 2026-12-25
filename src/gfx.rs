@@ -1,0 +1,894 @@
+//! The graphics pipeline (MS-RDPEGFX): one thread per connection reads what
+//! changed, lets `tiles` pick the cheapest way to show it and `pacing` say how
+//! much the line can take. While the line is busy nothing is read, so what is
+//! sent next is always the newest state.
+use crate::{
+    capture::{self, Display, Snapshot, Source},
+    delta::Rect,
+    pacing::Pacer,
+    tiles::{Canvas, Next, Op, TILE},
+};
+use anyhow::{Context, Result, bail, ensure};
+use ironrdp_core::{Encode, EncodeResult, WriteCursor, encode_vec};
+use ironrdp_egfx::{
+    pdu::{
+        CacheImportOfferPdu, CapabilitiesAdvertisePdu, CapabilitySet, Color, EndFramePdu, GfxPdu,
+        Point, StartFramePdu, Timestamp,
+    },
+    server::GraphicsPipelineHandler,
+};
+use ironrdp_graphics::{
+    clearcodec::ClearCodecEncoder,
+    progressive::{COEFFICIENTS_PER_COMPONENT, encode_first_pass, rgba_to_ycbcr},
+    rdp6::{BgrAChannels, BitmapStreamEncoder},
+    zgfx::{CompressionMode, Compressor, compress_and_wrap_egfx, wrap_uncompressed_recorded},
+};
+use ironrdp_pdu::{
+    codecs::rfx::{
+        RfxRectangle,
+        progressive::{
+            ComponentCodecQuant, FLAG_DWT_REDUCE_EXTRAPOLATE, ProgressiveBlock,
+            ProgressiveContextPdu, ProgressiveFrameBeginPdu, ProgressiveFrameEndPdu,
+            ProgressiveRegion, ProgressiveSyncPdu, ProgressiveTile, TileSimple,
+            encode_progressive_stream,
+        },
+    },
+    geometry::ExclusiveRectangle,
+};
+use ironrdp_server::{
+    DesktopSize, DisplayContext, DisplayUpdate, EgfxServerMessage, GfxContext, GfxServerFactory,
+    GfxServerHandle, ServerEvent, ServerEventSender,
+};
+use std::{
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc::UnboundedSender, watch};
+
+/// Shortest time between two looks at the desktop.
+const FRAME: Duration = Duration::from_millis(16);
+/// A client offers the tiles it kept right after the pipeline opens.
+const OFFER: Duration = Duration::from_secs(3);
+
+/// Wakes the one thread that draws. Reasons are read from their own state, so
+/// a wake that comes twice costs one extra look.
+#[derive(Default)]
+pub struct Wake(Mutex<bool>, Condvar);
+
+impl Wake {
+    pub fn set(&self) {
+        *self.0.lock().unwrap() = true;
+        self.1.notify_one();
+    }
+
+    pub fn wait(&self, limit: Option<Duration>) {
+        let mut set = self.0.lock().unwrap();
+        while !*set {
+            match limit {
+                Some(limit) => {
+                    set = self.1.wait_timeout(set, limit).unwrap().0;
+                    break;
+                }
+                None => set = self.1.wait(set).unwrap(),
+            }
+        }
+        *set = false;
+    }
+}
+
+/// Bitmap cache slots every client has.
+const SLOTS: usize = 1000;
+
+/// What the connection tells the thread that draws.
+#[derive(Default)]
+struct News {
+    /// Counts how often the client opened the pipeline.
+    opened: u32,
+    confirmed: Vec<(u32, bool, Instant)>,
+    /// Tiles the client kept from an earlier connection, and their slots.
+    offer: Option<Vec<(u64, u16)>>,
+}
+
+#[derive(Default)]
+struct Link {
+    wake: Arc<Wake>,
+    news: Mutex<News>,
+}
+
+struct Handler(Arc<Link>);
+
+impl Handler {
+    fn tell(&self, change: impl FnOnce(&mut News)) {
+        change(&mut self.0.news.lock().unwrap());
+        self.0.wake.set();
+    }
+}
+
+impl GraphicsPipelineHandler for Handler {
+    fn capabilities_advertise(&mut self, _: &CapabilitiesAdvertisePdu) {}
+    fn on_ready(&mut self, _: &CapabilitySet) {
+        self.tell(|news| news.opened += 1);
+    }
+    fn on_frame_ack(&mut self, frame: u32, queue: u32, _: u32) {
+        let at = Instant::now();
+        self.tell(|news| news.confirmed.push((frame, queue == u32::MAX, at)));
+    }
+    /// `pacing` decides, by bytes.
+    fn max_frames_in_flight(&self) -> u32 {
+        0
+    }
+    fn on_cache_import_offer(&mut self, offer: &CacheImportOfferPdu) -> Vec<u16> {
+        let mut slots = Vec::new();
+        self.tell(|news| {
+            // From the last slot down: the first ones may be in use already.
+            let count = offer.cache_entries.len().min(SLOTS / 4 * 3);
+            slots = (0..count).map(|i| (SLOTS - i) as u16).collect();
+            let keys = offer.cache_entries.iter().map(|e| e.cache_key);
+            news.offer = Some(keys.zip(slots.iter().copied()).collect());
+        });
+        slots
+    }
+}
+
+/// Makes a pipeline for each connection and hands it to the display.
+#[derive(Clone, Default)]
+pub struct Graphics {
+    sender: Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>,
+    link: Arc<Mutex<Arc<Link>>>,
+    pub wake: Arc<Wake>,
+}
+
+impl Graphics {
+    pub fn send(&self, event: ServerEvent) {
+        if let Some(sender) = &*self.sender.lock().unwrap() {
+            let _ = sender.send(event);
+        }
+    }
+}
+
+impl ServerEventSender for Graphics {
+    fn set_sender(&mut self, sender: UnboundedSender<ServerEvent>) {
+        *self.sender.lock().unwrap() = Some(sender);
+    }
+}
+
+impl GfxServerFactory for Graphics {
+    fn build_gfx_handler(&self, _: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
+        let link = Arc::new(Link {
+            wake: self.wake.clone(),
+            news: Mutex::default(),
+        });
+        *self.link.lock().unwrap() = link.clone();
+        Box::new(Handler(link))
+    }
+}
+
+/// The running thread. Dropping this ends it and waits, so that nothing it
+/// drew can reach the next connection.
+pub struct Painter {
+    link: Arc<Link>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Painter {
+    pub fn start(
+        display: Display,
+        handle: GfxServerHandle,
+        ctx: DisplayContext,
+        out: UnboundedSender<DisplayUpdate>,
+    ) -> Result<Self> {
+        let link = display.graphics.link.lock().unwrap().clone();
+        let sender = display.graphics.sender.lock().unwrap().clone();
+        let stop = Arc::<AtomicBool>::default();
+        let work = Work {
+            sender: sender.context("The server has no event channel")?,
+            started: Instant::now(),
+            pacer: Pacer::new(Instant::now()),
+            text: ClearCodecEncoder::new(),
+            compressor: None,
+            settled: None,
+            surface: 0,
+            ratio: 0.5,
+            display,
+            handle,
+            ctx,
+            out,
+            link: link.clone(),
+            stop: stop.clone(),
+        };
+        let thread = std::thread::Builder::new()
+            .name("graphics".into())
+            .spawn(move || {
+                if let Err(e) = work.run() {
+                    eprintln!("Desktop sharing stopped: {e:#}");
+                }
+            })?;
+        Ok(Self {
+            link,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn opened(&self) -> bool {
+        self.link.news.lock().unwrap().opened > 0
+    }
+}
+
+impl Drop for Painter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.link.wake.set();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Where the pixels come from.
+enum Feed {
+    #[cfg(target_os = "linux")]
+    Screen(crate::x11::Screen, crate::x11::Pointers),
+    Frames(watch::Receiver<Snapshot>),
+}
+
+impl Feed {
+    /// Bring the canvas up to date. False if the screen has another size now.
+    fn read(&mut self, canvas: &mut Canvas, at: Instant) -> Result<bool> {
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            w: canvas.width,
+            h: canvas.height,
+        };
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Screen(screen, _) => {
+                let Some(changes) = screen.changes()? else {
+                    return Ok(false);
+                };
+                let real = Rect {
+                    w: screen.width,
+                    h: screen.height,
+                    ..whole
+                };
+                if real == whole {
+                    for r in changes {
+                        if let Some(pixels) = screen.read(r)? {
+                            canvas.update(r, pixels, at);
+                        }
+                    }
+                } else if !changes.is_empty()
+                    && let Some(pixels) = screen.read(real)?
+                {
+                    // A shared desktop shown smaller than it is.
+                    let mut small = Vec::with_capacity(whole.w * whole.h);
+                    for y in 0..whole.h {
+                        let row = &pixels[y * real.h / whole.h * real.w..][..real.w];
+                        small.extend((0..whole.w).map(|x| row[x * real.w / whole.w]));
+                    }
+                    canvas.update(whole, &small, at);
+                }
+            }
+            Self::Frames(frames) => {
+                if frames.has_changed().context("The desktop capture ended")? {
+                    let frame = frames.borrow_and_update().clone();
+                    if frame.len() == whole.w * whole.h * 4 {
+                        let pixel = |p: &[u8; 4]| u32::from_be_bytes([255, p[0], p[1], p[2]]);
+                        let pixels: Vec<u32> = frame.as_chunks::<4>().0.iter().map(pixel).collect();
+                        canvas.update(whole, &pixels, at);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// An already encoded message.
+struct Packed(Vec<u8>);
+impl Encode for Packed {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        dst.write_slice(&self.0);
+        Ok(())
+    }
+    fn name(&self) -> &'static str {
+        "graphics"
+    }
+    fn size(&self) -> usize {
+        self.0.len()
+    }
+}
+impl ironrdp_dvc::DvcEncode for Packed {}
+
+/// Commands that the client shows at once, as one frame.
+#[derive(Default)]
+struct Batch {
+    /// Command bytes, and whether they are worth compressing.
+    parts: Vec<(Vec<u8>, bool)>,
+    frame: Option<u32>,
+    size: usize,
+    photos: Vec<([Vec<u8>; 3], Rect, bool)>,
+}
+
+impl Batch {
+    fn is_empty(&self) -> bool {
+        self.parts.is_empty() && self.photos.is_empty()
+    }
+}
+
+struct Work {
+    display: Display,
+    handle: GfxServerHandle,
+    ctx: DisplayContext,
+    sender: UnboundedSender<ServerEvent>,
+    out: UnboundedSender<DisplayUpdate>,
+    link: Arc<Link>,
+    stop: Arc<AtomicBool>,
+    started: Instant,
+    pacer: Pacer,
+    text: ClearCodecEncoder,
+    compressor: Option<Compressor>,
+    /// When the client will not answer out of turn any more.
+    settled: Option<Instant>,
+    surface: u16,
+    /// What compression leaves of the commands, for estimates.
+    ratio: f64,
+}
+
+const SCALE: ComponentCodecQuant = ComponentCodecQuant {
+    ll3: 6,
+    hl3: 6,
+    lh3: 6,
+    hh3: 6,
+    hl2: 7,
+    lh2: 7,
+    hh2: 8,
+    hl1: 8,
+    lh1: 8,
+    hh1: 9,
+};
+/// Brightness and colour of a rough picture; colour matters less to the eye.
+const ROUGH: [ComponentCodecQuant; 2] = [
+    ComponentCodecQuant {
+        ll3: 7,
+        hl3: 8,
+        lh3: 8,
+        hh3: 9,
+        hl2: 9,
+        lh2: 9,
+        hh2: 10,
+        hl1: 11,
+        lh1: 11,
+        hh1: 12,
+    },
+    ComponentCodecQuant {
+        ll3: 7,
+        hl3: 9,
+        lh3: 9,
+        hh3: 10,
+        hl2: 11,
+        lh2: 11,
+        hh2: 12,
+        hl1: 13,
+        lh1: 13,
+        hh1: 13,
+    },
+];
+
+fn edges(r: Rect) -> ExclusiveRectangle {
+    ExclusiveRectangle {
+        left: r.x as u16,
+        top: r.y as u16,
+        right: (r.x + r.w) as u16,
+        bottom: (r.y + r.h) as u16,
+    }
+}
+
+fn bytes(pixels: &[u32]) -> Vec<u8> {
+    pixels.iter().flat_map(|p| p.to_le_bytes()).collect()
+}
+
+/// One tile as three compressed planes.
+fn picture(canvas: &Canvas, r: Rect, fine: bool) -> Result<[Vec<u8>; 3]> {
+    // Beyond the edge of the screen the last pixel goes on.
+    let pixels = canvas.pixels(r);
+    let mut rgba = Vec::with_capacity(TILE * TILE * 4);
+    for y in 0..TILE {
+        let row = &pixels[y.min(r.h - 1) * r.w..][..r.w];
+        for x in 0..TILE {
+            let [_, red, green, blue] = row[x.min(r.w - 1)].to_be_bytes();
+            rgba.extend([red, green, blue, 255]);
+        }
+    }
+    let mut planes = [[0i16; COEFFICIENTS_PER_COMPONENT]; 3];
+    let [y, cb, cr] = &mut planes;
+    rgba_to_ycbcr(&rgba, y, cb, cr);
+    let mut out = [const { Vec::new() }; 3];
+    for (i, (plane, out)) in planes.iter_mut().zip(&mut out).enumerate() {
+        let quant = if fine { &SCALE } else { &ROUGH[i.min(1)] };
+        let mut data = vec![0; 16 * 1024];
+        let len = encode_first_pass(
+            plane,
+            &mut data,
+            quant,
+            &ComponentCodecQuant::LOSSLESS,
+            true,
+        )
+        .map_err(|e| anyhow::anyhow!("Picture: {e}"))?;
+        data.truncate(len);
+        *out = data;
+    }
+    Ok(out)
+}
+
+/// Pictures of tiles that are all rough or all fine.
+fn pictures(tiles: &[([Vec<u8>; 3], Rect, bool)], frame: u32) -> Result<Vec<u8>> {
+    let fine = tiles[0].2;
+    let region = ProgressiveRegion {
+        tile_size: TILE as u8,
+        rects: tiles
+            .iter()
+            .map(|(_, r, _)| RfxRectangle {
+                x: r.x as u16,
+                y: r.y as u16,
+                width: r.w as u16,
+                height: r.h as u16,
+            })
+            .collect(),
+        quant_vals: if fine { vec![SCALE; 2] } else { ROUGH.to_vec() },
+        quant_prog_vals: Vec::new(),
+        flags: FLAG_DWT_REDUCE_EXTRAPOLATE,
+        tiles: tiles
+            .iter()
+            .map(|(planes, r, _)| {
+                ProgressiveTile::Simple(TileSimple {
+                    quant_idx_y: 0,
+                    quant_idx_cb: 1,
+                    quant_idx_cr: 1,
+                    x_idx: (r.x / TILE) as u16,
+                    y_idx: (r.y / TILE) as u16,
+                    flags: 0,
+                    y_data: &planes[0],
+                    cb_data: &planes[1],
+                    cr_data: &planes[2],
+                    tail_data: &[],
+                })
+            })
+            .collect(),
+    };
+    encode_progressive_stream(&[
+        ProgressiveBlock::Sync(ProgressiveSyncPdu),
+        ProgressiveBlock::Context(ProgressiveContextPdu {
+            context_id: 0,
+            tile_size: TILE as u16,
+            flags: 0,
+        }),
+        ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
+            frame_index: frame,
+            region_count: 1,
+        }),
+        ProgressiveBlock::Region(region),
+        ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
+    ])
+    .map_err(|e| anyhow::anyhow!("Pictures: {e}"))
+}
+
+/// Exact pixels without assuming anything about them.
+fn planar(canvas: &Canvas, r: Rect) -> Result<Vec<u8>> {
+    let source = bytes(&canvas.pixels(r));
+    let mut best = Vec::new();
+    for rle in [true, false] {
+        let mut data = vec![0; source.len() + 1024];
+        // Compressing noise can overflow; then the plain form is smaller.
+        if let Ok(len) = BitmapStreamEncoder::new(r.w, r.h)
+            .encode_bitmap::<BgrAChannels>(&source, &mut data, rle)
+        {
+            data.truncate(len);
+            if best.is_empty() || data.len() < best.len() {
+                best = data;
+            }
+        }
+    }
+    ensure!(!best.is_empty(), "Planar encoder failed");
+    Ok(best)
+}
+
+impl Work {
+    fn feed(&self) -> Result<Feed> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.display.source, Source::Desktop)
+            && let Some(screen) = capture::screen(&self.display.layout, &self.link.wake)?
+        {
+            let ctx = &self.ctx;
+            let pointers = crate::x11::Pointers::new(ctx.pointer_cache_size, ctx.max_pointer_size);
+            return Ok(Feed::Screen(screen, pointers));
+        }
+        let pace = 1000 / u64::from(self.display.profile.fps());
+        let mut frames = self.display.frames(Arc::new(pace.into()))?;
+        frames.mark_changed();
+        Ok(Feed::Frames(frames))
+    }
+
+    fn run(mut self) -> Result<()> {
+        while !self.stop.load(Ordering::Acquire) && self.link.news.lock().unwrap().opened == 0 {
+            self.link.wake.wait(None);
+        }
+        let mut feed = self.feed()?;
+        let layout = self.display.layout.clone();
+        let mut canvas = Canvas::new(0, 0, 0);
+        let (mut opened, mut looked, mut busy) = (0, None::<Instant>, Duration::ZERO);
+        let mut hidden = None::<Instant>;
+        while !self.stop.load(Ordering::Acquire) {
+            let news = {
+                let mut news = self.link.news.lock().unwrap();
+                let opened = news.opened;
+                let fresh = News {
+                    opened,
+                    ..News::default()
+                };
+                std::mem::replace(&mut *news, fresh)
+            };
+            for (frame, blind, at) in news.confirmed {
+                self.pacer.blind = blind;
+                self.pacer.confirmed(frame, at);
+            }
+            if opened != news.opened {
+                opened = news.opened;
+                self.pacer = Pacer::new(Instant::now());
+                self.text = ClearCodecEncoder::new();
+                self.compressor = None;
+                self.settled = Some(Instant::now() + OFFER);
+                canvas = self.open(layout.current())?;
+                self.reread(&mut feed)?;
+            }
+            if let Some(kept) = news.offer {
+                canvas.remember(kept);
+                self.settled = Some(Instant::now());
+            }
+            if let Some(size) = layout.apply() {
+                self.resize(&mut canvas, size)?;
+                self.reread(&mut feed)?;
+            }
+            let now = Instant::now();
+            // Some clients flip this while they connect.
+            if self.ctx.display_suppressed.load(Ordering::Relaxed) {
+                if now - *hidden.get_or_insert(now) >= Duration::from_secs(1) {
+                    self.link.wake.wait(Some(Duration::from_millis(200)));
+                    continue;
+                }
+            } else {
+                hidden = None;
+            }
+            if self.display.refresh.swap(false, Ordering::AcqRel) {
+                canvas.forget();
+            }
+            #[cfg(target_os = "linux")]
+            if let Feed::Screen(screen, pointers) = &mut feed
+                && let Some(cursor) = screen.cursor()?
+            {
+                let _ = self.out.send(pointers.show(cursor));
+            }
+            // Leave time to the desktop itself, but never so much that it shows.
+            let pause = FRAME.max((busy * 2).min(Duration::from_millis(60)));
+            if let Some(next) = looked.map(|at| at + pause)
+                && now < next
+            {
+                std::thread::sleep(next - now);
+                continue;
+            }
+            let room = self.pacer.room(true, now);
+            if room == 0 {
+                let clock = self.pacer.blind.then_some(Duration::from_millis(5));
+                self.link.wake.wait(clock);
+                continue;
+            }
+            looked = Some(now);
+            if !feed.read(&mut canvas, now)? {
+                #[cfg(target_os = "linux")]
+                if let Feed::Screen(screen, _) = &feed {
+                    layout.moved(screen.width, screen.height)?;
+                }
+                continue;
+            }
+            let mut batch = Batch::default();
+            for copy in canvas.settle(now) {
+                self.encode(&mut batch, &mut canvas, copy)?;
+            }
+            let speed = self.pacer.speed();
+            while batch.size < room
+                && let Next::Op(op) = canvas.next(now, speed, false)
+            {
+                self.encode(&mut batch, &mut canvas, op)?;
+            }
+            // Improvements wait until the line is nearly empty.
+            let mut rest = Next::Nothing;
+            if batch.is_empty() {
+                let room = self.pacer.room(false, now);
+                while batch.size < room {
+                    match canvas.next(now, speed, true) {
+                        Next::Op(op) => self.encode(&mut batch, &mut canvas, op)?,
+                        other => {
+                            rest = other;
+                            break;
+                        }
+                    }
+                }
+            }
+            let sent = self.flush(&mut batch)?;
+            busy = now.elapsed();
+            if !sent {
+                let polled = matches!(feed, Feed::Frames(_)) || self.pacer.blind;
+                let later = match rest {
+                    Next::Later(time) => Some(time),
+                    _ => None,
+                };
+                let poll = polled.then_some(Duration::from_millis(20));
+                self.link
+                    .wake
+                    .wait([poll, later].into_iter().flatten().min());
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything has to be looked at again, in the size the client has now.
+    fn reread(&self, feed: &mut Feed) -> Result<()> {
+        match feed {
+            #[cfg(target_os = "linux")]
+            Feed::Screen(screen, _) => screen.whole = true,
+            Feed::Frames(_) => *feed = self.feed()?,
+        }
+        Ok(())
+    }
+
+    /// A pipeline the client just opened has no surface and an empty cache.
+    fn open(&mut self, size: DesktopSize) -> Result<Canvas> {
+        let server = self.handle.lock().unwrap();
+        let able = server.codec_capabilities();
+        // Cache size over the size of a tile. FreeRDP has 4096 slots at most.
+        let slots = if able.small_cache { SLOTS } else { 4000 };
+        let rough = able.remotefx_progressive;
+        drop(server);
+        let mut canvas = Canvas::new(size.width.into(), size.height.into(), slots);
+        canvas.rough = rough;
+        self.resize(&mut canvas, size)?;
+        Ok(canvas)
+    }
+
+    fn resize(&mut self, canvas: &mut Canvas, size: DesktopSize) -> Result<()> {
+        canvas.resized(size.width.into(), size.height.into());
+        {
+            let mut server = self.handle.lock().unwrap();
+            server.resize(size.width, size.height);
+            self.surface = server
+                .create_surface(size.width, size.height)
+                .context("The client closed the graphics pipeline")?;
+            server.map_surface_to_output(self.surface, 0, 0);
+        }
+        let mut batch = Batch::default();
+        self.collect(&mut batch, None, true)?;
+        self.flush(&mut batch)?;
+        let _ = self.out.send(DisplayUpdate::GraphicsResize(size));
+        Ok(())
+    }
+
+    /// Take the commands just queued. All of a batch becomes one frame.
+    fn collect(&mut self, batch: &mut Batch, frame: Option<u32>, pack: bool) -> Result<()> {
+        const START: u16 = 0x0b;
+        const END: u16 = 0x0c;
+        let messages = self.handle.lock().unwrap().drain_output();
+        for message in messages {
+            let wrapped = encode_vec(message.as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+            // Two bytes say that one uncompressed piece follows.
+            ensure!(
+                wrapped.starts_with(&[0xe0, 0x04]),
+                "Graphics command too large"
+            );
+            let command = &wrapped[2..];
+            if [START, END].contains(&u16::from_le_bytes([command[0], command[1]])) {
+                continue;
+            }
+            let ratio = if pack { self.ratio } else { 1. };
+            batch.size += (command.len() as f64 * ratio) as usize + 1;
+            match batch.parts.last_mut() {
+                Some((bytes, same)) if *same == pack => bytes.extend(command),
+                _ => batch.parts.push((command.to_vec(), pack)),
+            }
+        }
+        if frame.is_some() {
+            batch.frame = frame;
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self, batch: &mut Batch, canvas: &mut Canvas, op: Op) -> Result<()> {
+        if let Op::Photo { rect, fine } = op {
+            if batch.photos.first().is_some_and(|p| p.2 != fine) {
+                self.photos(batch)?;
+            }
+            let picture = picture(canvas, rect, fine)?;
+            batch.size += picture.iter().map(Vec::len).sum::<usize>() + 32;
+            batch.photos.push((picture, rect, fine));
+            return Ok(());
+        }
+        let time = self.started.elapsed().as_millis() as u32;
+        let point = |x: usize, y: usize| Point {
+            x: x as u16,
+            y: y as u16,
+        };
+        let id = self.surface;
+        let (frame, pack) = match op {
+            Op::Photo { .. } => unreachable!(),
+            Op::Text(r) => {
+                let data = self
+                    .text
+                    .encode(&bytes(&canvas.pixels(r)), r.w as u16, r.h as u16);
+                let mut server = self.handle.lock().unwrap();
+                (server.send_clearcodec_frame(id, edges(r), data, time), true)
+            }
+            Op::Exact(r) => {
+                let data = planar(canvas, r)?;
+                let mut server = self.handle.lock().unwrap();
+                (
+                    server.try_send_planar_region(id, data, edges(r), time).ok(),
+                    false,
+                )
+            }
+            Op::Fill { color, rects } => {
+                let [xa, r, g, b] = color.to_be_bytes();
+                let rects = rects.into_iter().map(edges).collect();
+                let mut server = self.handle.lock().unwrap();
+                (
+                    server
+                        .try_send_solid_fill(id, Color { b, g, r, xa }, rects, time)
+                        .ok(),
+                    true,
+                )
+            }
+            Op::Copy { from, x, y } => {
+                let mut server = self.handle.lock().unwrap();
+                let to = vec![point(x, y)];
+                (
+                    server
+                        .try_send_surface_to_surface(id, edges(from), id, to, time)
+                        .ok(),
+                    true,
+                )
+            }
+            Op::Paste { slot, x, y } => {
+                let mut server = self.handle.lock().unwrap();
+                (
+                    server
+                        .try_send_cache_to_surface(slot, id, vec![point(x, y)], time)
+                        .ok(),
+                    true,
+                )
+            }
+            Op::Keep { slot, key, rect } => {
+                let mut server = self.handle.lock().unwrap();
+                (
+                    server
+                        .try_send_surface_to_cache(id, edges(rect), slot, key, time)
+                        .ok(),
+                    true,
+                )
+            }
+        };
+        if frame.is_none() {
+            // The client opened the pipeline again meanwhile, or lost a tile.
+            canvas.forget();
+        }
+        self.collect(batch, frame, pack)
+    }
+
+    fn photos(&mut self, batch: &mut Batch) -> Result<()> {
+        if batch.photos.is_empty() {
+            return Ok(());
+        }
+        let time = self.started.elapsed().as_millis() as u32;
+        // One command stays below the 64 KB of a compressed piece.
+        let mut tiles = std::mem::take(&mut batch.photos);
+        while !tiles.is_empty() {
+            let mut size = 0;
+            let count = tiles
+                .iter()
+                .take_while(|(planes, ..)| {
+                    size += planes.iter().map(Vec::len).sum::<usize>() + 32;
+                    size < 60_000
+                })
+                .count()
+                .max(1);
+            let data = pictures(&tiles[..count], time)?;
+            tiles.drain(..count);
+            let size = batch.size;
+            let frame = self.handle.lock().unwrap().send_remotefx_progressive_frame(
+                self.surface,
+                0,
+                data,
+                time,
+            );
+            self.collect(batch, frame, false)?;
+            // Counted when the tile was encoded.
+            batch.size = size;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, batch: &mut Batch) -> Result<bool> {
+        self.photos(batch)?;
+        if batch.parts.is_empty() {
+            return Ok(false);
+        }
+        if let Some(frame_id) = batch.frame {
+            let ms = self.started.elapsed().as_millis() as u64;
+            let start = GfxPdu::StartFrame(StartFramePdu {
+                timestamp: Timestamp {
+                    milliseconds: (ms % 1000) as u16,
+                    seconds: (ms / 1000 % 60) as u8,
+                    minutes: (ms / 60_000 % 60) as u8,
+                    hours: (ms / 3_600_000 % 24) as u16,
+                },
+                frame_id,
+            });
+            let end = GfxPdu::EndFrame(EndFramePdu { frame_id });
+            let encode = |pdu| encode_vec(&pdu).map_err(|e| anyhow::anyhow!("{e}"));
+            batch.parts[0].0.splice(0..0, encode(start)?);
+            batch.parts.last_mut().unwrap().0.extend(encode(end)?);
+        }
+        // Answers of the pipeline itself enter the client's history at a time
+        // we do not know. Until they are over nothing refers to the past.
+        if self.settled.is_some_and(|at| at <= Instant::now()) {
+            self.settled = None;
+            self.compressor = None;
+        }
+        if self.settled.is_some() {
+            self.compressor = None;
+        }
+        let compressor = self.compressor.get_or_insert_with(Compressor::new);
+        let mut total = 0;
+        let mut messages: Vec<ironrdp_dvc::DvcMessage> = Vec::new();
+        for (bytes, pack) in std::mem::take(&mut batch.parts) {
+            let packed = if pack {
+                compress_and_wrap_egfx(&bytes, compressor, CompressionMode::Auto)
+                    .map_err(|e| anyhow::anyhow!("Compression: {e}"))?
+            } else {
+                wrap_uncompressed_recorded(&bytes, compressor)
+            };
+            if pack && bytes.len() > 500 {
+                let ratio = packed.len() as f64 / bytes.len() as f64;
+                self.ratio = self.ratio * 0.8 + ratio * 0.2;
+            }
+            // Headers for each piece of 1590 bytes.
+            total += packed.len() + packed.len().div_ceil(1590) * 30;
+            messages.push(Box::new(Packed(packed)));
+        }
+        let now = Instant::now();
+        let channel = {
+            let mut server = self.handle.lock().unwrap();
+            // Only the last command of a frame is ever confirmed.
+            server.expire_frames(now - Duration::from_secs(60).min(now - self.started));
+            server.channel_id()
+        };
+        let Some(channel) = channel else {
+            bail!("The client closed the graphics pipeline");
+        };
+        if let Some(frame) = batch.frame {
+            self.pacer.sent(frame, total, now);
+        }
+        let flags = ironrdp_svc::ChannelFlags::SHOW_PROTOCOL;
+        let messages = ironrdp_dvc::encode_dvc_messages(channel, messages, flags)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        // Without a receiver the connection is over and so is this thread.
+        let _ = self
+            .sender
+            .send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
+                messages,
+            }));
+        Ok(true)
+    }
+}

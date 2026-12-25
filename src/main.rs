@@ -4,14 +4,21 @@ mod client;
 mod delta;
 mod desktop;
 mod diagnostics;
+mod gfx;
 mod host;
 mod input;
 mod layout;
 #[cfg(any(windows, test))]
 mod native;
+mod pacing;
+#[cfg(target_os = "linux")]
+mod session;
 #[cfg(test)]
 mod tests;
+mod tiles;
 mod viewer;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -46,6 +53,10 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         profile: Profile,
     },
+    /// A desktop of its own on this computer that stays when you disconnect
+    #[cfg(target_os = "linux")]
+    #[command(subcommand)]
+    Session(session::Action),
     /// Open a desktop viewer. Uses OS trust unless you specify a certificate pin
     Connect {
         /// DNS name or IP address
@@ -107,6 +118,10 @@ fn main() -> Result<()> {
     if matches!(command, Command::Gui) {
         return desktop::run();
     }
+    #[cfg(target_os = "linux")]
+    if let Command::Session(action) = command {
+        return session::run(action);
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -114,6 +129,8 @@ fn main() -> Result<()> {
         .build()?;
     match command {
         Command::Gui => unreachable!(),
+        #[cfg(target_os = "linux")]
+        Command::Session(_) => unreachable!(),
         #[cfg(windows)]
         Command::Mstsc(client) => client.launch(),
         Command::Check { roundtrip: false } => capture::check(),

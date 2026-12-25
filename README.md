@@ -2,7 +2,7 @@
 
 A small RDP host and desktop viewer for working over a limited connection. One Rust binary can share the primary monitor of a signed-in user, open a resizable viewer, or check local screen capture.
 
-By default the host mirrors the current desktop. Linux also has an optional virtual desktop launcher. Anyone at the host can see the same screen. The host has no separate login session, lock-screen access, background service or unattended startup. Use it with a trusted peer over a private network or VPN.
+By default the host mirrors the current desktop. Linux also has an optional virtual desktop launcher. Anyone at the host can see the same screen. Apart from [a Linux desktop that stays](#a-linux-desktop-that-stays), the host has no separate login session, lock-screen access, background service or unattended startup. Use it with a trusted peer over a private network or VPN.
 
 ## Try it on two computers
 
@@ -63,7 +63,27 @@ The server compares pixels and encodes RDP updates on the CPU. The normal Window
 
 The MSI installs the standard executable. To build the software capture variant from source, run `cargo build --release --locked --no-default-features`. Both versions need an unlocked graphical desktop. Neither can create a Windows login session. To connect to an existing Windows RDP service, use the viewer instructions below.
 
-## Running a separate desktop on Linux
+## A Linux desktop that stays
+
+`breezerdp session` gives one ordinary user a desktop on a server, like Remote Desktop Services on Windows. The desktop starts with the computer and keeps running when you disconnect. Signing in again, from the same or another computer, picks up where you were and closes the older connection. Any RDP client that supports Network Level Authentication can sign in.
+
+```sh
+sudo apt install xvfb dbus-daemon x11-xserver-utils x11-xkb-utils lxqt   # or xfce4
+breezerdp session setup --bind 192.168.1.25:3390
+loginctl enable-linger   # start with the computer, without anyone signed in
+```
+
+`setup` asks for a sign-in password, or makes one up with `--generate`, and keeps it with the certificate in `~/.config/breezerdp`, readable only by you. It prints the certificate fingerprint, which stays the same from then on. Run `setup` again to change the password or the address. The desktop and its programs keep running.
+
+- The desktop is `~/.xsession` if you have one, otherwise LXQt or Xfce. To choose another, append `--` and the command.
+- The screen takes the size of the client's window, up to 5120×2880. Programs started after that use its scale.
+- The keyboard layout follows the client. `--keyboard us,ara` sets fixed layouts, switched with Alt+Shift.
+- After five wrong passwords in a row, sign-in closes for a minute, then for longer each time.
+- Two user services do the work: `breezerdp-desktop` holds the desktop, `breezerdp-host` lets you in. `systemctl --user restart breezerdp-host` leaves the desktop alone. `systemctl --user disable --now breezerdp-host breezerdp-desktop` ends both. Save your work first.
+
+Clients that open the RDP graphics pipeline get only what changed: fills, moved areas, tiles they already have and exact text. Photos arrive as a rough picture first and become exact when the line is free. Other clients get compressed bitmaps.
+
+## Running a temporary desktop on Linux
 
 On Ubuntu 24.04, install the `.deb` and the optional desktop packages. Start the session from an ordinary user terminal on the host. A terminal over SSH works too. Replace the bind address with the host's private address.
 
@@ -145,7 +165,7 @@ Windows capture requires a connected desktop. If `check` reports a solid-color f
 
 One primary display and one viewer are supported. Restart the host after changing display topology. Common physical keys use the host keyboard layout. International input, shortcuts reserved by the OS, multi-monitor coordinates and high-DPI scaling need more testing.
 
-No UDP transport, AVC/H.264 graphics pipeline, audio, clipboard, printer or drive redirection is implemented. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
+No UDP transport, H.264 video, audio, clipboard, printer or drive redirection is implemented. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
 
 ## Project components
 

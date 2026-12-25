@@ -29,6 +29,7 @@ async fn run() -> Result<()> {
         metrics: Arc::default(),
         started: Arc::default(),
         refresh: Arc::default(),
+        graphics: Default::default(),
     };
     let bytes = display.bytes.clone();
     let identity = auth::identity()?;

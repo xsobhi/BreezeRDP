@@ -37,12 +37,22 @@ fn provider() -> Arc<crypto::CryptoProvider> {
 }
 
 pub fn identity() -> Result<Identity> {
+    let (cert, private) = certificate()?;
+    kept_identity(cert, private)
+}
+
+/// A new self-signed certificate and its private key, both DER.
+pub fn certificate() -> Result<(Vec<u8>, Vec<u8>)> {
     let names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     let pair = rcgen::generate_simple_self_signed(names)?;
-    let cert = pair.cert.der().clone();
+    Ok((pair.cert.der().to_vec(), pair.signing_key.serialize_der()))
+}
+
+pub fn kept_identity(cert: Vec<u8>, private: Vec<u8>) -> Result<Identity> {
+    let cert = CertificateDer::from(cert);
     let key = public_key(&cert)?;
     let pin = Sha256::digest(&cert).into();
-    let private = PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
+    let private = PrivatePkcs8KeyDer::from(private);
     let config = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()

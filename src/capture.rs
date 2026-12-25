@@ -1,4 +1,8 @@
-use crate::{Profile, delta::Damage};
+use crate::{
+    Profile,
+    delta::Damage,
+    gfx::{Graphics, Painter},
+};
 use anyhow::{Context, Result, ensure};
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_server::{
@@ -10,7 +14,11 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{
+    Notify,
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    watch,
+};
 use xcap::{
     Monitor,
     image::{RgbaImage, imageops},
@@ -165,7 +173,7 @@ fn sample(image: RgbaImage, size: DesktopSize) -> Vec<u8> {
     }
 }
 
-type Snapshot = Arc<Vec<u8>>;
+pub type Snapshot = Arc<Vec<u8>>;
 
 #[derive(Clone)]
 pub enum Source {
@@ -184,6 +192,136 @@ pub struct Display {
     pub metrics: Arc<std::sync::OnceLock<ironrdp_server::autodetect::AutoDetectHandles>>,
     pub started: Arc<Notify>,
     pub refresh: Arc<AtomicBool>,
+    pub graphics: Graphics,
+}
+
+impl Display {
+    /// Whole pictures of the desktop in the size the client has now.
+    pub fn frames(&self, delay: Arc<AtomicU64>) -> Result<watch::Receiver<Snapshot>> {
+        let size = self.layout.current();
+        match &self.source {
+            Source::Desktop => {
+                let (tx, rx) = watch::channel(Arc::default());
+                std::thread::Builder::new()
+                    .name("capture".into())
+                    .spawn(move || {
+                        if let Err(e) = capture_loop(size, tx, delay) {
+                            eprintln!("Capture stopped: {e:#}");
+                        }
+                    })?;
+                Ok(rx)
+            }
+            #[cfg(test)]
+            Source::Test(rx, _) => Ok(rx.clone()),
+        }
+    }
+
+    /// The same for a client without the graphics pipeline, with the pointer.
+    fn pictures(
+        &self,
+        delay: Arc<AtomicU64>,
+        _ctx: &DisplayContext,
+        _out: UnboundedSender<DisplayUpdate>,
+    ) -> Result<watch::Receiver<Snapshot>> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.source, Source::Desktop) {
+            let wake = Arc::default();
+            if let Some(screen) = screen(&self.layout, &wake)? {
+                let (tx, rx) = watch::channel(Arc::default());
+                let layout = self.layout.clone();
+                let pointers =
+                    crate::x11::Pointers::new(_ctx.pointer_cache_size, _ctx.max_pointer_size);
+                std::thread::Builder::new()
+                    .name("capture".into())
+                    .spawn(move || {
+                        if let Err(e) =
+                            watch_x11(screen, &wake, &layout, tx, &delay, pointers, _out)
+                        {
+                            eprintln!("Capture stopped: {e:#}");
+                        }
+                    })?;
+                return Ok(rx);
+            }
+        }
+        self.frames(delay)
+    }
+}
+
+/// The X screen, if it can be read directly and is what we share.
+#[cfg(target_os = "linux")]
+pub fn screen(
+    layout: &crate::layout::Layout,
+    wake: &Arc<crate::gfx::Wake>,
+) -> Result<Option<crate::x11::Screen>> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"));
+    if wayland && !layout.own() {
+        return Ok(None);
+    }
+    let screen = crate::x11::Screen::open(wake.clone())?;
+    if !layout.own() {
+        // The X screen spans all monitors, only the primary one is shared.
+        let m = primary()?;
+        if (m.width()? as usize, m.height()? as usize) != (screen.width, screen.height) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(screen))
+}
+
+#[cfg(target_os = "linux")]
+fn watch_x11(
+    mut screen: crate::x11::Screen,
+    wake: &crate::gfx::Wake,
+    layout: &crate::layout::Layout,
+    tx: watch::Sender<Snapshot>,
+    delay: &AtomicU64,
+    mut pointers: crate::x11::Pointers,
+    out: UnboundedSender<DisplayUpdate>,
+) -> Result<()> {
+    let size = layout.current();
+    let (w, h) = (usize::from(size.width), usize::from(size.height));
+    while !tx.is_closed() {
+        let ms = delay.load(Ordering::Relaxed);
+        if ms == 0 {
+            std::thread::sleep(Duration::from_millis(60));
+            continue;
+        }
+        if let Some(cursor) = screen.cursor()? {
+            let _ = out.send(pointers.show(cursor));
+        }
+        let (sw, sh) = (screen.width, screen.height);
+        match screen.changes()? {
+            None => layout.moved(screen.width, screen.height)?,
+            Some(changes) if changes.is_empty() => {
+                wake.wait(Some(Duration::from_millis(500)));
+                continue;
+            }
+            // The client learns the new size first.
+            Some(_) if layout.own() && (sw, sh) != (w, h) => layout.moved(sw, sh)?,
+            Some(_) => {
+                let all = crate::delta::Rect {
+                    x: 0,
+                    y: 0,
+                    w: sw,
+                    h: sh,
+                };
+                if let Some(pixels) = screen.read(all)? {
+                    let mut frame = Vec::with_capacity(w * h * 4);
+                    for y in 0..h {
+                        let row = &pixels[y * sh / h * sw..][..sw];
+                        for x in 0..w {
+                            let [_, r, g, b] = row[x * sw / w].to_be_bytes();
+                            frame.extend([r, g, b, 255]);
+                        }
+                    }
+                    tx.send_replace(Arc::new(frame));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    Ok(())
 }
 
 fn capture_loop(
@@ -251,55 +389,91 @@ impl RdpServerDisplay for Display {
         if layout.monitors().len() == 1 {
             let (w, h) = layout.desktop_size();
             self.layout.request(w, h);
+            #[cfg(target_os = "linux")]
+            if let Some(scale) = layout.monitors()[0].desktop_scale_factor() {
+                crate::session::rescale(&self.layout, scale);
+            }
+            self.graphics.wake.set();
         }
+    }
+    async fn request_initial_size(&mut self, client: DesktopSize) -> DesktopSize {
+        if self.layout.own() {
+            self.layout
+                .request(client.width.into(), client.height.into());
+            self.layout.apply();
+        }
+        self.layout.current()
     }
     fn request_redraw(&mut self, _: InclusiveRectangle) {
         self.refresh.store(true, Ordering::Release);
+        self.graphics.wake.set();
     }
     async fn updates(
         &mut self,
         ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        let delay = Arc::new(AtomicU64::new(1000 / u64::from(self.profile.fps())));
         let size = self.layout.current();
-        let mut frames = match &self.source {
-            Source::Desktop => {
-                let (tx, rx) = watch::channel(Arc::new(Vec::new()));
-                let interval = delay.clone();
-                std::thread::Builder::new()
-                    .name("capture".into())
-                    .spawn(move || {
-                        if let Err(e) = capture_loop(size, tx, interval) {
-                            eprintln!("Capture stopped: {e:#}");
-                        }
-                    })
-                    .map_err(|e| ServerError::io("Capture thread", e))?;
-                rx
-            }
-            #[cfg(test)]
-            Source::Test(rx, _) => rx.clone(),
-        };
-        frames.mark_changed();
-        let now = Instant::now();
-        let previous_bytes = self.bytes.load(Ordering::Relaxed);
         let _ = self.metrics.set(ctx.autodetect.clone());
         self.started.notify_one();
         eprintln!(
             "Authenticated viewer connected, sharing {} x {}.",
             size.width, size.height
         );
-        Ok(Box::new(Updates {
+        let failed = |e: anyhow::Error| ServerError::reason("Desktop capture", format!("{e:#}"));
+        let Some(handle) = ctx.gfx_handle.clone() else {
+            return Ok(Box::new(Updates::new(self.clone(), ctx).map_err(failed)?));
+        };
+        let (tx, out) = unbounded_channel();
+        let painter = Painter::start(self.clone(), handle, ctx.clone(), tx).map_err(failed)?;
+        Ok(Box::new(Pipeline {
+            painter: Some(painter),
+            out,
+            fallback: None,
+            deadline: Instant::now() + Duration::from_secs(5),
             display: self.clone(),
-            delay,
             ctx,
-            frames,
-            damage: Damage::new(size.width, size.height),
-            suppressed: None,
-            previous_bytes,
-            next: now,
-            resize_after: now + Duration::from_millis(350),
-            first: true,
         }))
+    }
+}
+
+/// The desktop goes through the graphics pipeline, which has its own thread.
+struct Pipeline {
+    painter: Option<Painter>,
+    out: UnboundedReceiver<DisplayUpdate>,
+    /// For a client that announced the pipeline but never opens it.
+    fallback: Option<Updates>,
+    deadline: Instant,
+    display: Display,
+    ctx: DisplayContext,
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplayUpdates for Pipeline {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+        while self.painter.as_ref().is_some_and(|p| !p.opened()) {
+            tokio::select! {
+                update = self.out.recv() => return Ok(update),
+                _ = tokio::time::sleep_until(self.deadline.into()) => {
+                    if self.painter.as_ref().is_some_and(|p| !p.opened()) {
+                        self.painter = None;
+                    }
+                }
+            }
+        }
+        if self.painter.is_some() {
+            return Ok(self.out.recv().await);
+        }
+        if self.fallback.is_none() {
+            let updates = Updates::new(self.display.clone(), self.ctx.clone());
+            self.fallback = match updates {
+                Ok(updates) => Some(updates),
+                Err(e) => {
+                    eprintln!("Desktop capture: {e:#}");
+                    return Ok(None);
+                }
+            };
+        }
+        self.fallback.as_mut().unwrap().next_update().await
     }
 }
 
@@ -314,6 +488,33 @@ struct Updates {
     next: Instant,
     resize_after: Instant,
     first: bool,
+    pointer: UnboundedReceiver<DisplayUpdate>,
+    probe: Instant,
+}
+
+impl Updates {
+    fn new(display: Display, ctx: DisplayContext) -> Result<Self> {
+        let delay = Arc::new(AtomicU64::new(1000 / u64::from(display.profile.fps())));
+        let size = display.layout.current();
+        let (out, pointer) = unbounded_channel();
+        let mut frames = display.pictures(delay.clone(), &ctx, out)?;
+        frames.mark_changed();
+        let now = Instant::now();
+        Ok(Self {
+            previous_bytes: display.bytes.load(Ordering::Relaxed),
+            display,
+            delay,
+            ctx,
+            frames,
+            damage: Damage::new(size.width, size.height),
+            suppressed: None,
+            next: now,
+            resize_after: now + Duration::from_millis(350),
+            first: true,
+            pointer,
+            probe: now,
+        })
+    }
 }
 
 struct Budget {
@@ -364,6 +565,15 @@ impl RdpServerDisplayUpdates for Updates {
             // None explicitly to disconnect instead of spinning on a dead source.
             if self.frames.has_changed().is_err() {
                 return Ok(None);
+            }
+            if let Ok(pointer) = self.pointer.try_recv() {
+                return Ok(Some(pointer));
+            }
+            // A session has no loop of its own that measures the line.
+            if self.display.layout.own() && Instant::now() >= self.probe {
+                self.probe = Instant::now() + Duration::from_secs(1);
+                let probe = ironrdp_server::ServerEvent::AutoDetectRttRequest;
+                self.display.graphics.send(probe);
             }
             if Instant::now() >= self.resize_after
                 && let Some(size) = self.display.layout.apply()

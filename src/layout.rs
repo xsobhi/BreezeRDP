@@ -1,28 +1,66 @@
 //! One rendition per session. A client resizing its viewer never changes the
 //! physical monitor, and cannot ask the host to exceed the selected profile.
+//! The virtual screen of `breezerdp session` does take the size asked for.
+use anyhow::{Result, ensure};
 use ironrdp_server::DesktopSize;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct Layout {
     limit: DesktopSize,
+    /// The screen is ours to resize.
+    own: bool,
     sizes: Arc<Mutex<Sizes>>,
 }
 
 struct Sizes {
     current: DesktopSize,
     pending: Option<DesktopSize>,
+    /// Percent.
+    scale: u32,
 }
 
 impl Layout {
     pub fn new(limit: DesktopSize) -> Self {
         Self {
             limit,
+            own: false,
             sizes: Arc::new(Mutex::new(Sizes {
                 current: limit,
                 pending: None,
+                scale: 100,
             })),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn session(now: DesktopSize) -> Self {
+        Self {
+            own: true,
+            ..Self::new(now)
+        }
+    }
+
+    pub fn own(&self) -> bool {
+        self.own
+    }
+
+    /// The new scale in percent, if it changed.
+    #[cfg(target_os = "linux")]
+    pub fn rescale(&self, scale: u32) -> Option<u32> {
+        let mut state = self.sizes.lock().unwrap();
+        let known = (100..=500).contains(&scale) && self.own && state.scale != scale;
+        known.then(|| {
+            state.scale = scale;
+            scale
+        })
+    }
+
+    /// The screen has another size without us.
+    pub fn moved(&self, width: usize, height: usize) -> Result<()> {
+        ensure!(self.own, "Monitor changed. Restart sharing.");
+        self.request(width as u32, height as u32);
+        Ok(())
     }
 
     pub fn current(&self) -> DesktopSize {
@@ -33,9 +71,13 @@ impl Layout {
         if !(200..=8192).contains(&width) || !(200..=8192).contains(&height) {
             return;
         }
-        let (w, h) = (u32::from(self.limit.width), u32::from(self.limit.height));
-        let width = width.min(w).min(height * w / h) & !3;
-        let height = (width * h / w) & !1;
+        let (width, height) = if self.own {
+            (width, height)
+        } else {
+            let (w, h) = (u32::from(self.limit.width), u32::from(self.limit.height));
+            let width = width.min(w).min(height * w / h) & !3;
+            (width, (width * h / w) & !1)
+        };
         if width < 200 || height < 200 {
             return;
         }
@@ -51,7 +93,21 @@ impl Layout {
     // Only switch the input mapping when the encoder is also switching.
     pub fn apply(&self) -> Option<DesktopSize> {
         let mut state = self.sizes.lock().unwrap();
-        let size = state.pending.take()?;
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+        let mut size = state.pending.take()?;
+        #[cfg(target_os = "linux")]
+        if self.own {
+            match crate::x11::resize(size, state.scale) {
+                Ok(got) => size = got,
+                Err(e) => {
+                    eprintln!("The desktop keeps its size: {e:#}");
+                    return None;
+                }
+            }
+            if (size.width, size.height) == (state.current.width, state.current.height) {
+                return None;
+            }
+        }
         state.current = size;
         Some(size)
     }

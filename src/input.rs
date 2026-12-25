@@ -118,7 +118,53 @@ pub fn scan(key: Key) -> Option<u16> {
     KEYS.iter().find(|row| row.0 == key).map(|row| row.1)
 }
 
+// Keys the viewer cannot see but Windows' own client sends, for Linux:
+// RDP Set 1 and evdev.
+#[cfg(target_os = "linux")]
+const MORE: &[(u16, u16)] = &[
+    (0x54, 99),
+    (0x56, 86),
+    (0x59, 117),
+    (0x64, 183),
+    (0x65, 184),
+    (0x66, 185),
+    (0x67, 186),
+    (0x68, 187),
+    (0x69, 188),
+    (0x6a, 189),
+    (0x6b, 190),
+    (0x6c, 191),
+    (0x6d, 192),
+    (0x6e, 193),
+    (0x70, 93),
+    (0x73, 89),
+    (0x76, 194),
+    (0x79, 92),
+    (0x7b, 94),
+    (0x7d, 124),
+    (0x7e, 121),
+    (0xe010, 165),
+    (0xe019, 163),
+    (0xe020, 113),
+    (0xe021, 140),
+    (0xe022, 164),
+    (0xe024, 166),
+    (0xe02e, 114),
+    (0xe030, 115),
+    (0xe032, 172),
+    (0xe037, 99),
+    (0xe046, 119),
+    (0xe05d, 127),
+    (0xe06c, 155),
+    (PAUSE, 119),
+];
+const PAUSE: u16 = 0xe11d;
+
 fn native(scan: u16) -> Option<u16> {
+    #[cfg(target_os = "linux")]
+    if let Some((_, key)) = MORE.iter().find(|row| row.0 == scan) {
+        return Some(key + 8);
+    }
     let row = KEYS.iter().find(|row| row.1 == scan)?;
     Some(if cfg!(windows) {
         row.1
@@ -134,6 +180,9 @@ pub struct Controller {
     remote: Layout,
     local: (i32, i32),
     held: Vec<Button>,
+    keys: Vec<u16>,
+    /// Pause arrives as two keys, the second of which looks like Num Lock.
+    pause: bool,
     wheel: [i32; 2],
 }
 
@@ -160,20 +209,65 @@ impl Controller {
             remote,
             local,
             held: Vec::new(),
+            keys: Vec::new(),
+            pause: false,
             wheel: [0; 2],
         })
     }
-    fn key(&mut self, code: u8, extended: bool, direction: Direction) {
-        let s = u16::from(code) | if extended { 0xe000 } else { 0 };
-        if let (Some(d), Some(k)) = (&mut self.device, native(s)) {
+    fn key(&mut self, scan: u16, direction: Direction) {
+        if scan == 0x45 && std::mem::take(&mut self.pause) {
+            return;
+        }
+        self.pause = scan == PAUSE;
+        if let (Some(d), Some(k)) = (&mut self.device, native(scan)) {
+            self.keys.retain(|key| *key != k);
+            if direction == Press {
+                self.keys.push(k);
+            }
             let _ = d.raw(k, direction);
+        }
+    }
+    /// The client is gone or starts afresh: nothing may stay pressed.
+    pub fn release(&mut self) {
+        self.pause = false;
+        self.wheel = [0; 2];
+        if let Some(d) = &mut self.device {
+            for key in self.keys.drain(..) {
+                let _ = d.raw(key, Release);
+            }
+            for button in self.held.drain(..) {
+                let _ = d.button(button, Release);
+            }
+        }
+    }
+    /// Make Caps Lock and Num Lock what they are at the client.
+    #[cfg(target_os = "linux")]
+    fn lock(&mut self, flags: ironrdp_pdu::input::fast_path::SynchronizeFlags) {
+        use ironrdp_pdu::input::fast_path::SynchronizeFlags as Flags;
+        if !self.remote.own() {
+            return;
+        }
+        let Ok((caps, num)) = crate::x11::locks() else {
+            return;
+        };
+        for (on, flag, scan) in [(caps, Flags::CAPS_LOCK, 58), (num, Flags::NUM_LOCK, 69)] {
+            if on != flags.contains(flag) {
+                self.key(scan, Press);
+                self.key(scan, Release);
+            }
         }
     }
     fn position(&mut self, x: u16, y: u16) {
         if let Some(d) = &mut self.device {
             let remote = self.remote.current();
-            let x = scale(x, remote.width, self.local.0);
-            let y = scale(y, remote.height, self.local.1);
+            // The screen of a session always has the size the client sees.
+            let local = if self.remote.own() {
+                (remote.width.into(), remote.height.into())
+            } else {
+                self.local
+            };
+            let x = scale(x, remote.width, local.0);
+            let y = scale(y, remote.height, local.1);
             let _ = d.move_mouse(x, y, Coordinate::Abs);
         }
     }
@@ -190,6 +284,10 @@ impl Controller {
     }
 }
 
+fn set1(code: u8, extended: bool, extended1: bool) -> u16 {
+    u16::from(code) | u16::from(extended) * 0xe000 | u16::from(extended1) * 0xe100
+}
+
 fn scale(value: u16, remote: u16, local: i32) -> i32 {
     let span = i64::from(remote.saturating_sub(1)).max(1);
     ((i64::from(value).min(span) * i64::from(local - 1) + span / 2) / span) as i32
@@ -197,11 +295,7 @@ fn scale(value: u16, remote: u16, local: i32) -> i32 {
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        if let Some(d) = &mut self.device {
-            for button in self.held.drain(..) {
-                let _ = d.button(button, Release);
-            }
-        }
+        self.release();
     }
 }
 impl RdpServerInputHandler for Controller {
@@ -210,13 +304,18 @@ impl RdpServerInputHandler for Controller {
             KeyboardEvent::Pressed {
                 code,
                 extended,
-                extended1: false,
-            } => self.key(code, extended, Press),
+                extended1,
+            } => self.key(set1(code, extended, extended1), Press),
             KeyboardEvent::Released {
                 code,
                 extended,
-                extended1: false,
-            } => self.key(code, extended, Release),
+                extended1,
+            } => self.key(set1(code, extended, extended1), Release),
+            KeyboardEvent::Synchronize(_flags) => {
+                self.release();
+                #[cfg(target_os = "linux")]
+                self.lock(_flags);
+            }
             KeyboardEvent::UnicodePressed(unit) => {
                 if let (Some(d), Some(c)) = (&mut self.device, char::from_u32(u32::from(unit))) {
                     let _ = d.key(enigo::Key::Unicode(c), Direction::Click);
@@ -274,5 +373,14 @@ fn mapping() {
         assert_eq!(scan(k), Some(s));
         assert!(native(s).is_some());
         assert_eq!(KEYS.iter().filter(|row| row.1 == s).count(), 1);
+        #[cfg(target_os = "linux")]
+        assert!(MORE.iter().all(|row| row.0 != s));
+    }
+    #[cfg(target_os = "linux")]
+    for (scan, key) in [
+        (set1(0x37, true, false), 107),
+        (set1(0x5b, true, false), 133),
+    ] {
+        assert_eq!(native(scan), Some(key), "Print and Super");
     }
 }

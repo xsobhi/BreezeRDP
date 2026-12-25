@@ -158,6 +158,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
         metrics: Arc::default(),
         started: Arc::default(),
         refresh: Arc::default(),
+        graphics: Default::default(),
     };
     let bytes = display.bytes.clone();
     let metrics = display.metrics.clone();
