@@ -260,14 +260,10 @@ fn interrupted(error: &anyhow::Error) -> bool {
 
 pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Result<()> {
     let profile = options.profile;
-    let retry = if reconnect {
-        let secret = Zeroizing::new(std::mem::take(&mut options.password));
-        let template = options.clone();
-        options.password = secret.to_string();
-        Some((template, secret))
-    } else {
-        None
-    };
+    // Kept for the whole session: a lost UDP channel means signing in again.
+    let secret = Zeroizing::new(std::mem::take(&mut options.password));
+    let mut template = options.clone();
+    options.password = secret.to_string();
     let mut session = client::connect(options).await?;
     let mut window = Window::new(
         "BreezeRDP",
@@ -296,12 +292,13 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
-        let Some((template, secret)) = &retry else {
-            return Err(failure);
-        };
-        if !window.is_open() || !interrupted(&failure) || attempts >= 3 {
+        let lost_udp = template.udp && failure.is::<crate::udp::Lost>();
+        let again = lost_udp || reconnect && interrupted(&failure);
+        if !window.is_open() || !again || attempts >= 3 {
             return Err(failure);
         }
+        // A line that loses UDP once gets TCP alone from here on.
+        template.udp &= !lost_udp;
         drop(session);
         loop {
             attempts += 1;

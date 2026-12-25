@@ -140,6 +140,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
         } else {
             password.clone()
         },
+        udp: false,
     };
     let (keys, mut events) = mpsc::unbounded_channel();
     let (frames, rx) = watch::channel(Arc::new(test_frame::<WIDTH, HEIGHT>()));

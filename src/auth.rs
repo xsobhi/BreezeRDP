@@ -31,6 +31,8 @@ pub struct Identity {
     pub tls: TlsAcceptor,
     pub key: Vec<u8>,
     pub pin: [u8; 32],
+    #[cfg(test)]
+    pub leaf: Vec<u8>,
 }
 
 // Keep a single explicit TLS provider across all three desktop targets.
@@ -39,12 +41,19 @@ fn provider() -> Arc<crypto::CryptoProvider> {
     Arc::new(crypto::ring::default_provider())
 }
 
+/// For the TLS inside the UDP channel, which takes the provider of the process.
+pub fn use_ring() {
+    let _ = Arc::unwrap_or_clone(provider()).install_default();
+}
+
 pub fn identity() -> Result<Identity> {
     let names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     let pair = rcgen::generate_simple_self_signed(names)?;
     let cert = pair.cert.der().clone();
     let key = public_key(&cert)?;
     let pin = Sha256::digest(&cert).into();
+    #[cfg(test)]
+    let leaf = cert.to_vec();
     let private = PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
     let config = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
@@ -54,6 +63,8 @@ pub fn identity() -> Result<Identity> {
         tls: TlsAcceptor::from(Arc::new(config)),
         key,
         pin,
+        #[cfg(test)]
+        leaf,
     })
 }
 

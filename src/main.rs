@@ -16,6 +16,7 @@ mod native;
 #[cfg(test)]
 mod tests;
 mod trust;
+mod udp;
 mod viewer;
 
 use anyhow::{Result, ensure};
@@ -123,7 +124,11 @@ fn main() -> Result<()> {
         Command::Gui => unreachable!(),
         #[cfg(windows)]
         Command::Mstsc(client) => client.launch(),
-        Command::Check { roundtrip: false } => capture::check(),
+        Command::Check { roundtrip: false } => {
+            let h264 = client::h264().map_or("not on this computer", |_| "yes");
+            println!("H.264 for viewing: {h264}");
+            capture::check()
+        }
         Command::Check { roundtrip: true } => rt.block_on(Box::pin(diagnostics::roundtrip())),
         Command::Host {
             bind,
@@ -197,6 +202,7 @@ fn main() -> Result<()> {
                 pin,
                 profile,
                 password,
+                udp: true,
             };
             rt.block_on(Box::pin(viewer::open(options, fixed_size, reconnect)))
         }

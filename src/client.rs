@@ -1,12 +1,15 @@
 use crate::{
     Profile, auth,
     trust::{self, Seen, Store},
+    udp,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ironrdp_connector::{
     self as conn, ClientConnector, ClientConnectorState, ConnectorError, ConnectorErrorKind,
     Credentials, Sequence as _,
+    credssp::{CredsspAuth, CredsspSequence},
 };
+use ironrdp_dvc::{DvcMessageBatch, pdu::SoftSyncTunnelType};
 use ironrdp_egfx::{
     client::{GraphicsPipelineClient, GraphicsPipelineHandler},
     decode::H264Decoder,
@@ -15,15 +18,17 @@ use ironrdp_egfx::{
 use ironrdp_input::{Database, Operation};
 use ironrdp_pdu::{
     Action,
-    gcc::{ConnectionType, KeyboardType, RdpVersion},
+    gcc::{ConnectionType, KeyboardType, MultiTransportFlags, RdpVersion},
     nego::SecurityProtocol,
     rdp::{
         capability_sets::{MajorPlatformType, RailSupportLevel, client_codecs_capabilities},
         client_info::{CompressionType, PerformanceFlags, TimezoneInfo},
         finalization_messages::FontPdu,
         headers::{ShareDataPdu, ShareDataPduType, decode_share_data, encode_share_data},
+        multitransport::MultitransportResponsePdu,
     },
 };
+use ironrdp_rdpeudp_tokio::TunnelMessage;
 use ironrdp_server::PixelFormat;
 use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, DrawingOrdersConfig, image::DecodedImage,
@@ -42,6 +47,8 @@ pub struct Options {
     pub pin: Option<[u8; 32]>,
     pub profile: Profile,
     pub password: String,
+    /// Offer the computer to send the desktop over UDP.
+    pub udp: bool,
 }
 
 fn first_size(profile: Profile) -> conn::DesktopSize {
@@ -194,7 +201,10 @@ fn config(opts: Options) -> Result<conn::Config> {
         compression_type: Some(CompressionType::Rdp61),
         enable_server_pointer: false,
         pointer_software_rendering: false,
-        multitransport_flags: None,
+        multitransport_flags: opts.udp.then_some(
+            MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR
+                | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+        ),
         support_dyn_vc_gfx_protocol: true,
         rdp_version: RdpVersion::V5_PLUS,
     })
@@ -231,6 +241,9 @@ pub struct Session {
     socket: TokioFramed<TlsStream<TcpStream>>,
     stage: ActiveStage,
     early: VecDeque<(Action, Vec<u8>)>,
+    udp: udp::Channel,
+    /// Answers on their way out over UDP.
+    replies: Vec<TunnelMessage>,
     input: Database,
     pub image: DecodedImage,
 }
@@ -339,6 +352,7 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
             pin: None,
             profile: Profile::Slow,
             password: String::new(),
+            udp: false,
         };
         let none = async { Ok(ironrdp_dvc::DrdynvcClient::new()) };
         let (tcp, _, _, nla) = negotiate(options, none).await?;
@@ -360,18 +374,39 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
         .context("The computer did not answer in time.")?
 }
 
-/// `connect_finalize` without CredSSP, and with a look at the license request.
-async fn finalize_tls(
+/// `connect_finalize` with a look at the license request, and with UDP opened
+/// on the side: its answer goes out later, from the running session.
+async fn finalize(
     mut machine: ClientConnector,
     socket: &mut TokioFramed<TlsStream<TcpStream>>,
+    name: String,
+    leaf: Vec<u8>,
+    channel: &mut udp::Channel,
 ) -> conn::ConnectorResult<conn::ConnectionOutcome> {
     use conn::{MultitransportResult, Sequence, custom_err};
-    use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
     let mut buf = ironrdp_core::WriteBuf::new();
+    if machine.should_perform_credssp() {
+        let key = auth::public_key(&leaf.as_slice().into())
+            .map_err(|e| conn::reason_err!("certificate", "{e}"))?;
+        let (credssp, request) =
+            CredsspSequence::init_for_connector(&machine, name.into(), key, CredsspAuth::Ntlm)?;
+        let mut network = ReqwestNetworkClient::new();
+        let done =
+            rdp::perform_credssp_with_context(socket, &mut network, &mut buf, credssp, request);
+        machine.complete_credssp(done.await?)?;
+    }
     loop {
-        if machine.should_perform_multitransport() {
-            let no = MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT);
-            rdp::complete_multitransport(&mut machine, socket, no).await?;
+        if let Some(request) = machine.multitransport_request().cloned() {
+            let peer = socket.get_inner().0.get_ref().0.peer_addr();
+            if machine.multitransport_soft_sync_negotiated() == Some(true)
+                && peer.is_ok_and(|peer| channel.start(request, peer, leaf.clone()))
+            {
+                buf.clear();
+                machine.complete_multitransport(MultitransportResult::Success, &mut buf)?;
+            } else {
+                let no = MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT);
+                rdp::complete_multitransport(&mut machine, socket, no).await?;
+            }
             continue;
         }
         let licensing = matches!(
@@ -510,24 +545,13 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
             };
             anyhow::Error::new(e).context(words)
         })?;
-    let key = auth::public_key(leaf(&tls)?)?;
+    let certificate = leaf(&tls)?.to_vec();
     let mut socket = TokioFramed::new(tls);
     // The certificate is verified. Only from here on may the password go out.
-    let upgraded = rdp::mark_as_upgraded(start, &mut machine);
-    let outcome = if nla {
-        rdp::connect_finalize(
-            upgraded,
-            machine,
-            &mut socket,
-            &mut ReqwestNetworkClient::new(),
-            name.into(),
-            key,
-            None,
-        )
-        .await
-    } else {
-        Box::pin(finalize_tls(machine, &mut socket)).await
-    };
+    rdp::mark_as_upgraded(start, &mut machine);
+    let mut udp = udp::Channel::new();
+    let outcome = finalize(machine, &mut socket, name, certificate, &mut udp);
+    let outcome = Box::pin(outcome).await;
     let result = outcome
         .and_then(conn::ConnectionOutcome::into_connected)
         .map_err(|e| logon_error(e, nla))?;
@@ -554,6 +578,9 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
             .drawing_orders_color_depth
             .map(|color_depth| DrawingOrdersConfig { color_depth }),
     );
+    if udp.opening() {
+        stage.expect_reliable_udp_dvc_tunnel()?;
+    }
     Ok(Session {
         activation: result.activation_factory,
         refresh: result.refresh_rect_support,
@@ -561,6 +588,8 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         socket,
         stage,
         early: VecDeque::new(),
+        udp,
+        replies: Vec::new(),
         image,
         input: Database::new(),
     })
@@ -642,22 +671,106 @@ impl Session {
         }
     }
 
-    // Only the framed read may be cancelled by the viewer's event loop.
+    // Only the waiting part may be cancelled by the viewer's event loop.
     pub async fn read(&mut self) -> Result<Vec<ActiveStageOutput>> {
+        if self.stage.reliable_udp_dvc_tunnel_in_use()
+            && let Some(held) = self.udp.held.take()
+        {
+            return self.desktop_data(&held);
+        }
         let (kind, payload) = match self.early.pop_front() {
             Some(early) => early,
-            None => {
-                let next = self.socket.read_pdu().await;
-                let (kind, payload) = next.context("The connection to the computer was lost.")?;
-                (kind, payload.into())
-            }
+            None => tokio::select! {
+                next = self.socket.read_pdu() => {
+                    let (kind, payload) = next.context("The connection to the computer was lost.")?;
+                    (kind, payload.into())
+                }
+                event = self.udp.next() => return self.side_channel(event),
+            },
         };
         Ok(self
             .stage
             .process(&mut self.image, kind, &payload, self.socket.last_read_at())?)
     }
 
+    fn side_channel(&mut self, event: udp::Event) -> Result<Vec<ActiveStageOutput>> {
+        match event {
+            udp::Event::Answer(id, works) => {
+                let answer = if works {
+                    MultitransportResponsePdu::success(id)
+                } else {
+                    MultitransportResponsePdu::abort(id)
+                };
+                let answer = self.stage.encode_multitransport_response(&answer)?;
+                let moved = self.stage.settle_reliable_udp_dvc_tunnel(works)?;
+                Ok([Some(answer), moved]
+                    .into_iter()
+                    .flatten()
+                    .map(ActiveStageOutput::ResponseFrame)
+                    .collect())
+            }
+            udp::Event::Data(data, reply) => {
+                self.replies.extend(reply);
+                if data.is_empty() {
+                    Ok(Vec::new())
+                } else if self.stage.reliable_udp_dvc_tunnel_in_use() {
+                    self.desktop_data(&data)
+                } else {
+                    self.udp.held = Some(data);
+                    Ok(Vec::new())
+                }
+            }
+            udp::Event::Closed if self.stage.reliable_udp_dvc_tunnel_in_use() => {
+                Err(udp::Lost.into())
+            }
+            udp::Event::Closed => {
+                self.stage.disable_reliable_udp_dvc_tunnel()?;
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn desktop_data(&mut self, data: &[u8]) -> Result<Vec<ActiveStageOutput>> {
+        let udp = SoftSyncTunnelType::RELIABLE_UDP;
+        let (batch, outputs) = self
+            .stage
+            .process_dvc_tunnel(&mut self.image, udp, data)
+            .context(udp::Lost)?;
+        for message in batch.into_messages() {
+            self.replies.push(message.encode_unframed_pdu()?.into());
+        }
+        Ok(outputs)
+    }
+
+    async fn send_replies(&mut self) -> Result<()> {
+        if self.replies.is_empty() {
+            return Ok(());
+        }
+        let sender = self.udp.sender().context(udp::Lost)?;
+        for message in self.replies.drain(..) {
+            sender.send_message(message).await.context(udp::Lost)?;
+        }
+        Ok(())
+    }
+
+    // Channels the server moved to UDP must be answered there.
+    async fn send_channel(&mut self, batch: DvcMessageBatch) -> Result<()> {
+        if self
+            .stage
+            .dvc_tunnel_for_channel(batch.channel_id())
+            .is_some()
+        {
+            for message in batch.into_messages() {
+                self.replies.push(message.encode_unframed_pdu()?.into());
+            }
+            return self.send_replies().await;
+        }
+        let packet = self.stage.encode_dvc_messages(batch.into_messages())?;
+        Ok(self.socket.write_all(&packet).await?)
+    }
+
     pub async fn outputs(&mut self, outputs: Vec<ActiveStageOutput>) -> Result<bool> {
+        self.send_replies().await?;
         let mut changed = false;
         for output in outputs {
             match output {
@@ -711,11 +824,16 @@ impl Session {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn over_udp(&self) -> bool {
+        self.stage.reliable_udp_dvc_tunnel_in_use()
+    }
+
     pub async fn resize(&mut self, width: u32, height: u32) -> Result<bool> {
-        let Some(packet) = self.stage.encode_resize(width, height, None, None) else {
+        let Some(batch) = self.stage.prepare_resize(width, height, None, None) else {
             return Ok(false);
         };
-        self.socket.write_all(&packet?).await?;
+        self.send_channel(batch?).await?;
         Ok(true)
     }
 
@@ -783,6 +901,7 @@ mod tests {
             pin: None,
             profile: Profile::Slow,
             password: "secret".into(),
+            udp: true,
         };
         let list = Store::load(store.path().into());
         let (result, (_, sent)) = tokio::join!(
