@@ -266,6 +266,7 @@ fn options(port: u16, own: &auth::Identity, udp: bool) -> client::Options {
         profile: Profile::Slow,
         password: "secret".into(),
         udp,
+        clipboard: false,
     }
 }
 

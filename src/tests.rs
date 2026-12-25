@@ -133,6 +133,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
         port,
         user: "breeze".into(),
         domain: None,
+        clipboard: false,
         pin: Some(if case == Case::WrongPin { [0; 32] } else { pin }),
         profile,
         password: if case == Case::WrongPassword {

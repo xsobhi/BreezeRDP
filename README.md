@@ -112,7 +112,11 @@ breezerdp connect workstation.example.net --user alice --domain EXAMPLE
 
 **Pins.** `--pin` followed by the 64 hex digits of the server's SHA-256 fingerprint accepts exactly that certificate and asks nothing. With `--pin`, the default port is 3390 and the default user is `breeze`, as in an invitation.
 
-**Saved computers** keep a name, address, port, user and profile, never the password. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
+**Clipboard.** On Windows and Linux, text and pictures can be copied in both directions. As in Microsoft's client, copying only announces what there is, and the content is sent when the other computer pastes. If both hold something when you connect, the copy on your own computer wins. One item can have up to 16 MB towards the server. Untick **Share clipboard**, or use `--no-clipboard`, to keep the two apart. Files are not shared, nor are pictures that a Linux program offers only as PNG when the server is xrdp 0.9. That xrdp also cannot take emoji: they arrive there as `�`, and the viewer says so.
+
+**Full screen (Windows).** Double-click the title bar, use the maximize button, or press F11 or Ctrl+Alt+Break. The desktop then covers the monitor the window is on. With the `native` profile it has that monitor's exact size, the others scale it up. A bar at the top edge shows the computer's name with buttons to pin, minimize, restore and close. It slides away after a few seconds and comes back when the pointer rests at the top edge. Drag it sideways if it is in the way. In full screen the Windows key, Alt+Tab, Alt+Esc and Ctrl+Esc go to the remote computer, and so does F11. Ctrl+Alt+Break always leaves. Ctrl+Alt+End sends Ctrl+Alt+Del.
+
+**Saved computers** keep a name, address, port, user, profile and the clipboard choice, never the password. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
 
 Automatic redirects to another server are disabled.
 
@@ -161,7 +165,7 @@ Windows capture requires a connected desktop. If `check` reports a solid-color f
 
 One primary display and one viewer are supported. Restart the host after changing display topology. Common physical keys use the host keyboard layout. International input, shortcuts reserved by the OS, multi-monitor coordinates and high-DPI scaling need more testing.
 
-Audio, clipboard, printer and drive redirection are not implemented. The picture cache is not kept between sessions. The host does not offer UDP or H.264. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
+Audio, file clipboard, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard, UDP or H.264. The picture cache is not kept between sessions. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
 
 ## Project components
 
