@@ -2,10 +2,10 @@ mod auth;
 mod capture;
 mod client;
 mod clipboard;
-mod files;
 mod delta;
 mod desktop;
 mod diagnostics;
+mod files;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod fullscreen;

@@ -3,6 +3,7 @@ package io.github.xsobhi.breezerdp
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 
 /**
  * One connection of the core. Used from the main thread; only the thread that
@@ -14,6 +15,9 @@ class Session(target: Target, trusted: String, private val listener: Listener) {
         fun changed()
         fun reconnecting(attempt: Int)
         fun copied(text: String)
+        fun files(list: List<Pair<String, Long?>>)
+        fun saving(percent: Int)
+        fun saved(whole: Boolean)
         fun closed(why: String)
     }
 
@@ -50,6 +54,9 @@ class Session(target: Target, trusted: String, private val listener: Listener) {
             }
             "reconnecting" -> listener.reconnecting(rest.toInt())
             "clipboard" -> Native.takeClipboard(handle).let { if (it.isNotEmpty()) listener.copied(it) }
+            "files" -> listener.files(Native.remoteFiles(handle).toList().chunked(2) { it[0] to it[1].toLongOrNull() })
+            "saving" -> listener.saving(rest.toInt())
+            "saved" -> listener.saved(rest == "1")
             "closed" -> {
                 Native.free(handle)
                 handle = 0
@@ -78,6 +85,18 @@ class Session(target: Target, trusted: String, private val listener: Listener) {
 
     fun clipboard(text: String) {
         if (handle != 0L) Native.setClipboard(handle, text)
+    }
+
+    /** The core takes the files over and closes them. */
+    fun send(files: List<Picked>): Boolean {
+        if (handle == 0L || files.isEmpty()) return false
+        return Native.sendFiles(handle, files.map { it.name }.toTypedArray(), files.map { it.file.detachFd() }.toIntArray())
+    }
+
+    /** Takes [out] over too; the result comes as [Listener.saved]. */
+    fun save(index: Int, out: ParcelFileDescriptor): Boolean {
+        if (handle == 0L) return false.also { out.close() }
+        return Native.saveFile(handle, index, out.detachFd())
     }
 
     fun reconnect() {

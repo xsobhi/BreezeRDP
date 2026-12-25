@@ -1,13 +1,13 @@
 //! JNI for `io.github.xsobhi.breezerdp.Native`: thin calls into `session.rs`.
 //! A handle is a boxed value that Kotlin frees once.
-use crate::{Desktop, Event, Input, Options, Profile, Question, readable};
+use crate::{Desktop, Event, Input, News, Options, Profile, Question, readable};
 use crate::{Doubt, accept, probe};
 use jni::{
     JNIEnv,
-    objects::{JClass, JObject, JObjectArray, JString},
+    objects::{JClass, JIntArray, JObject, JObjectArray, JString},
     sys::{JNIEnv as RawEnv, jboolean, jint, jlong, jobject},
 };
-use std::{ffi::c_void, path::PathBuf, time::Duration};
+use std::{ffi::c_void, fs::File, os::fd::FromRawFd, path::PathBuf, time::Duration};
 
 #[repr(C)]
 #[derive(Default)]
@@ -136,6 +136,9 @@ export!(Java_io_github_xsobhi_breezerdp_Native_event(env, handle: jlong, wait: j
         Some(Event::Changed) => "changed".into(),
         Some(Event::Reconnecting(n)) => format!("reconnecting {n}"),
         Some(Event::Clipboard) => "clipboard".into(),
+        Some(Event::Files(News::Files)) => "files".into(),
+        Some(Event::Files(News::Percent(n))) => format!("saving {n}"),
+        Some(Event::Files(News::Saved(whole))) => format!("saved {}", u8::from(whole)),
         Some(Event::Closed(why)) => format!("closed {why}"),
     };
     java(&mut env, &words)
@@ -220,6 +223,45 @@ export!(Java_io_github_xsobhi_breezerdp_Native_setClipboard(env, handle: jlong, 
 export!(Java_io_github_xsobhi_breezerdp_Native_takeClipboard(env, handle: jlong) -> JString<'a> {
     let copied = unsafe { desktop(handle) }.take_clipboard().unwrap_or_default();
     java(&mut env, &copied)
+});
+
+// The descriptors are the core's from here on: it closes them.
+export!(Java_io_github_xsobhi_breezerdp_Native_sendFiles(env, handle: jlong, names: JObjectArray<'a>, fds: JIntArray<'a>) -> jboolean {
+    let count = env.get_array_length(&fds).unwrap_or(0).max(0);
+    let mut numbers = vec![0; count as usize];
+    if env.get_int_array_region(&fds, 0, &mut numbers).is_err() {
+        return 0;
+    }
+    let mut files = Vec::new();
+    for (i, fd) in (0..).zip(numbers) {
+        // SAFETY: Kotlin detached each descriptor for this call, once.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let name = env.get_object_array_element(&names, i).map(JString::from);
+        let name = name.map(|n| text(&mut env, &n)).unwrap_or_default();
+        files.push((name, file));
+    }
+    u8::from(unsafe { desktop(handle) }.send_files(files))
+});
+
+// Name and size (empty if unknown) in turn.
+export!(Java_io_github_xsobhi_breezerdp_Native_remoteFiles(env, handle: jlong) -> JObjectArray<'a> {
+    let files = unsafe { desktop(handle) }.remote_files();
+    let Ok(array) = env.new_object_array((files.len() * 2) as i32, "java/lang/String", JObject::null()) else {
+        return JObjectArray::default();
+    };
+    for (i, (name, size)) in (0..).zip(files) {
+        let name = java(&mut env, &name);
+        let size = java(&mut env, &size.map_or(String::new(), |s| s.to_string()));
+        let _ = env.set_object_array_element(&array, i * 2, name);
+        let _ = env.set_object_array_element(&array, i * 2 + 1, size);
+    }
+    array
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_saveFile(env, handle: jlong, index: jint, fd: jint) -> jboolean {
+    // SAFETY: Kotlin detached the descriptor for this call.
+    let out = unsafe { File::from_raw_fd(fd) };
+    u8::from(unsafe { desktop(handle) }.save_file(index.max(0) as usize, out))
 });
 
 /// Where the core failed, for the person to photograph. The message is left

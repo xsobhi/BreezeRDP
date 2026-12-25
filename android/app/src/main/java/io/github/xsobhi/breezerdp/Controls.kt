@@ -43,7 +43,7 @@ fun bar(context: Context, buttons: List<Button>): View = context.run {
     val narrow = resources.configuration.screenWidthDp < 640
     // All in sight on any phone: two rows where one would not fit.
     val items = GridLayout(this).apply {
-        columnCount = if (narrow) 4 else buttons.size
+        columnCount = if (narrow) 5 else buttons.size
         buttons.forEach {
             it.textSize = 11f
             it.maxLines = 1

@@ -942,6 +942,13 @@ impl Session {
         Ok(notice)
     }
 
+    /// Parts of a large paste or of a file still wait to be written.
+    pub fn clipboard_waits(&mut self) -> bool {
+        self.clipboard
+            .as_mut()
+            .is_some_and(|c| c.queue().part().is_some())
+    }
+
     pub async fn resize(&mut self, width: u32, height: u32) -> Result<bool> {
         self.resize_scaled(width, height, None).await
     }

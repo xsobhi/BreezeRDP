@@ -60,6 +60,16 @@ fn main() -> anyhow::Result<()> {
             "copy" => desktop.set_clipboard(rest.into()),
             "resize" => desktop.resize(n() as u32, n() as u32, n() as u32),
             "reconnect" => desktop.reconnect(),
+            "send" => {
+                let file = std::fs::File::open(rest)?;
+                println!("offered: {}", desktop.send_files(vec![(rest.into(), file)]));
+            }
+            "files" => println!("files: {:?}", desktop.remote_files()),
+            "fetch" => {
+                let (index, path) = rest.split_once(' ').unwrap_or_default();
+                let out = std::fs::File::create(path)?;
+                println!("fetching: {}", desktop.save_file(index.parse()?, out));
+            }
             "sleep" => std::thread::sleep(Duration::from_millis(n() as u64)),
             // Raw RGB behind a PPM header, to compare with the server's screen.
             "save" => desktop.frame(|f| {

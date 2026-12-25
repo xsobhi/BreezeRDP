@@ -25,6 +25,7 @@ mod udp;
 
 pub use auth::Certificate;
 pub use client::Options;
+pub use phone::News;
 pub use profile::Profile;
 pub use session::{Desktop, Event, Frame, Input, accept, probe};
 pub use trust::{Doubt, Question, readable};

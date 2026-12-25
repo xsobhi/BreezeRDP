@@ -2,7 +2,7 @@
 //! pixels come out. The Android app and `examples/drive.rs` use this.
 use crate::{
     client::{self, Options, Session, interrupted, lost_udp},
-    phone::Phone,
+    phone::{News, Phone},
     trust::{self, Question, Store},
 };
 use anyhow::{Result, anyhow};
@@ -10,6 +10,7 @@ use ironrdp_input::{MouseButton, MousePosition, Operation, Scancode, WheelRotati
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_session::{ActiveStageOutput, image::DecodedImage};
 use std::{
+    fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::Duration,
@@ -48,6 +49,8 @@ pub enum Event {
     Reconnecting(u32),
     /// The computer copied text: [`Desktop::take_clipboard`].
     Clipboard,
+    /// Files: a new list, progress or the end of a save.
+    Files(News),
     /// The end. Empty when this side asked for it.
     Closed(String),
 }
@@ -165,6 +168,18 @@ impl Desktop {
 
     pub fn take_clipboard(&self) -> Option<String> {
         self.phone.take()
+    }
+
+    pub fn send_files(&self, files: Vec<(String, File)>) -> bool {
+        self.phone.send_files(files)
+    }
+
+    pub fn remote_files(&self) -> Vec<(String, Option<u64>)> {
+        self.phone.remote_files()
+    }
+
+    pub fn save_file(&self, index: usize, out: File) -> bool {
+        self.phone.save(index, out)
     }
 
     /// Waits up to `wait` for the next event.
@@ -364,6 +379,13 @@ impl Worker {
                         self.send(Event::Clipboard);
                     }
                     self.told = self.phone.arrived();
+                    for news in self.phone.news() {
+                        self.send(Event::Files(news));
+                    }
+                    // A file goes out in small parts: no pause while some wait.
+                    if session.clipboard_waits() {
+                        clipboard.reset_after(Duration::from_millis(2));
+                    }
                 }
                 _ = sleep_until(due), if retry.is_some() => {
                     let (w, h, s) = self.size.ok_or_else(|| anyhow!("No size"))?;

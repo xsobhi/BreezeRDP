@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -25,6 +26,7 @@ import org.robolectric.annotation.ConscryptMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowParcelFileDescriptor
 import java.io.File
 
 /** The core, pretended: the screens run without the Rust library. */
@@ -61,13 +63,25 @@ class FakeNative {
     @Implementation fun reconnect(handle: Long) {}
     @Implementation fun setClipboard(handle: Long, copied: String) {}
     @Implementation fun takeClipboard(handle: Long) = ""
+    @Implementation fun sendFiles(handle: Long, names: Array<String>, fds: IntArray): Boolean {
+        sent += "send ${names.joinToString()}"
+        return true
+    }
+    @Implementation fun remoteFiles(handle: Long) = arrayOf("report.pdf", "1200", "photo.jpg", "")
+    @Implementation fun saveFile(handle: Long, index: Int, fd: Int): Boolean { sent += "save $index"; return false }
     @Implementation fun close(handle: Long) { sent += "close" }
     @Implementation fun free(handle: Long) {}
 }
 
+// The real detachFd needs internals that the desktop's Java does not have.
+@Implements(ParcelFileDescriptor::class)
+class FakeDescriptor : ShadowParcelFileDescriptor() {
+    @Implementation fun detachFd() = 7
+}
+
 @RunWith(RobolectricTestRunner::class)
 @ConscryptMode(ConscryptMode.Mode.OFF)
-@Config(sdk = [34], shadows = [FakeNative::class], qualifiers = "w360dp-h780dp-xxhdpi")
+@Config(sdk = [34], shadows = [FakeNative::class, FakeDescriptor::class], qualifiers = "w360dp-h780dp-xxhdpi")
 class ScreensTest {
     private val shots = System.getProperty("breeze.shots")
 
@@ -184,5 +198,26 @@ class ScreensTest {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
         idle()
         assertEquals("", Computers(app).all().single().sealed)
+    }
+
+    // Android 9: files go into the app's own folder, which Robolectric has.
+    @Test @Config(sdk = [28]) fun copiedFilesAreShownAndNothingHalfSavedStays() {
+        val activity = desktop()
+        synchronized(FakeNative.sent) { FakeNative.events.add("files") }
+        idle()
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        assertTrue(all(dialog.window!!.decorView).filterIsInstance<TextView>().any { "report.pdf" in it.text })
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        idle()
+        // The fake refuses the save: the file that was begun is removed.
+        assertTrue("save 0" in FakeNative.sent)
+        assertEquals(0, activity.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)!!.list()!!.size)
+    }
+
+    @Test fun sharedFilesGoToTheSession() {
+        val file = File.createTempFile("share", null).apply { deleteOnExit() }
+        Shared.keep(listOf(Picked("a.txt", ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY))))
+        desktop()
+        assertTrue("send a.txt" in FakeNative.sent)
     }
 }

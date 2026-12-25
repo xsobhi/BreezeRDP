@@ -19,6 +19,9 @@ object Native {
     external fun reconnect(handle: Long)
     external fun setClipboard(handle: Long, copied: String)
     external fun takeClipboard(handle: Long): String
+    external fun sendFiles(handle: Long, names: Array<String>, fds: IntArray): Boolean
+    external fun remoteFiles(handle: Long): Array<String>
+    external fun saveFile(handle: Long, index: Int, fd: Int): Boolean
     external fun close(handle: Long)
     external fun free(handle: Long)
 }

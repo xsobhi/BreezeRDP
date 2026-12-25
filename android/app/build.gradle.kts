@@ -45,6 +45,8 @@ android {
         unitTests.isIncludeAndroidResources = true
         // -Pbreeze.shots=<folder> draws the screens there (needs an x86_64 JVM, see ScreensTest).
         unitTests.all { test ->
+            // Robolectric reads file descriptor numbers.
+            test.jvmArgs("--add-opens", "java.base/java.io=ALL-UNNAMED")
             providers.gradleProperty("breeze.shots").orNull?.let {
                 test.systemProperty("breeze.shots", it)
                 test.systemProperty("robolectric.graphicsMode", "NATIVE")

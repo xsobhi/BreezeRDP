@@ -28,6 +28,11 @@ class PhoneClipboard(private val activity: Activity, private val send: (String) 
         item.text?.let { if (it.length <= LIMIT) send(it.toString()) }
     }
 
+    /** What is on the phone's clipboard now must not replace what was just sent. */
+    fun skip() {
+        seen = manager.primaryClipDescription?.timestamp ?: seen
+    }
+
     fun put(text: String) {
         // Too large for Android's clipboard throws: then nothing is copied.
         runCatching { manager.setPrimaryClip(ClipData.newPlainText("BreezeRDP", text)) }

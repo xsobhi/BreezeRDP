@@ -21,6 +21,8 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import android.text.format.Formatter
 
 class DesktopActivity : Activity(), Session.Listener {
     private lateinit var computer: Computer
@@ -30,6 +32,10 @@ class DesktopActivity : Activity(), Session.Listener {
     private lateinit var bar: View
     private lateinit var status: TextView
     private var session: Session? = null
+    private lateinit var progress: TextView
+    private lateinit var saver: Saver
+    private var offered = emptyList<Pair<String, Long?>>()
+    private var question: AlertDialog? = null
     private lateinit var clipboard: PhoneClipboard
     private var keyboard = false
     private var turned = 0
@@ -50,10 +56,12 @@ class DesktopActivity : Activity(), Session.Listener {
         actionBar?.hide()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         build()
+        saver = Saver(this, { i, file -> session?.save(i, file) ?: false.also { file.close() } }, ::showProgress, ::savedAll)
         clipboard = PhoneClipboard(this) { session?.clipboard(it) }
         KeepAlive.disconnect = { session?.close(); finish() }
         session = Session(target, filesDir.resolve("trusted.txt").path, this)
         view.session = session
+        open = true
         applySize()
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networks)
     }
@@ -80,14 +88,22 @@ class DesktopActivity : Activity(), Session.Listener {
                 item(R.string.actual) { view.transform.actual(view.transform.toDeskX(view.width / 2f), view.transform.toDeskY(view.height / 2f)); view.invalidate() },
                 item(R.string.keys) { keys.visibility = if (keys.visibility == View.VISIBLE) View.GONE else View.VISIBLE },
                 item(R.string.paste) { paste() },
+                item(R.string.files) { files() },
                 item(R.string.size) { chooseSize(this, computer, ::applySize) },
                 item(R.string.disconnect) { session?.close(); finish() },
             ),
         )
+        progress = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xCC000000.toInt())
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            visibility = View.GONE
+        }
         val screen = FrameLayout(this).apply {
             addView(view)
             addView(field, FrameLayout.LayoutParams(1, 1))
             addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+            addView(progress, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
             addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(8), dp(8), dp(8), 0) })
         }
         val root = LinearLayout(this).apply {
@@ -135,6 +151,65 @@ class DesktopActivity : Activity(), Session.Listener {
         if (clip.itemCount > 0) typing.insert(clip.getItemAt(0).coerceToText(this).toString().take(10_000))
     }
 
+    // What the computer copied, and the way to send it something.
+    private fun files() {
+        if (offered.isEmpty()) return pick()
+        question?.dismiss()
+        val names = offered.take(8).joinToString("\n") { (name, size) ->
+            if (size == null) name else "$name · ${Formatter.formatShortFileSize(this, size)}"
+        }
+        question = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.files_there, offered.size))
+            .setMessage(if (offered.size > 8) "$names\n…" else names)
+            .setPositiveButton(R.string.save_downloads) { _, _ -> saver.start(offered.map { it.first }) }
+            .setNeutralButton(R.string.send_files) { _, _ -> pick() }
+            .setNegativeButton(R.string.not_now, null)
+            .show()
+    }
+
+    private fun pick() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        runCatching { startActivityForResult(intent, PICK) }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        if (request != PICK || result != RESULT_OK || data == null) return
+        val clip = data.clipData
+        val uris = if (clip == null) listOfNotNull(data.data) else List(clip.itemCount) { clip.getItemAt(it).uri }
+        Thread {
+            val files = openFiles(uris)
+            runOnUiThread {
+                if (files.isEmpty()) toast(getString(R.string.send_nothing)) else send(files)
+            }
+        }.start()
+    }
+
+    private fun send(files: List<Picked>) {
+        clipboard.skip()
+        if (session?.send(files) == true) toast(getString(R.string.offered)) else files.forEach { it.file.close() }
+    }
+
+    private fun toast(words: String) = Toast.makeText(this, words, Toast.LENGTH_LONG).show()
+
+    private fun showProgress(words: String?) {
+        progress.text = words
+        progress.visibility = if (words == null) View.GONE else View.VISIBLE
+    }
+
+    private fun savedAll(saved: Int, of: Int) =
+        toast(if (saved == 0) getString(R.string.save_failed) else getString(R.string.saved_files, saved, of))
+
+    override fun files(list: List<Pair<String, Long?>>) {
+        offered = list
+        if (!saver.busy && !isFinishing) files()
+    }
+
+    override fun saving(percent: Int) = saver.percent(percent)
+
+    override fun saved(whole: Boolean) = saver.result(whole)
+
     private fun applySize() {
         val (w, h) = desktopSize(this, computer)
         session?.resize(w, h, computer.scale)
@@ -178,6 +253,7 @@ class DesktopActivity : Activity(), Session.Listener {
     }
 
     override fun closed(why: String) {
+        saver.stop()
         if (why.isEmpty() || isFinishing) return finish()
         AlertDialog.Builder(this)
             .setTitle(R.string.ended)
@@ -190,6 +266,7 @@ class DesktopActivity : Activity(), Session.Listener {
     override fun onResume() {
         super.onResume()
         if (::clipboard.isInitialized) clipboard.start()
+        if (session != null) Shared.take().let { if (it.isNotEmpty()) send(it) }
     }
 
     override fun onPause() {
@@ -222,12 +299,22 @@ class DesktopActivity : Activity(), Session.Listener {
 
     override fun onDestroy() {
         later.removeCallbacks(giveUp)
+        question?.dismiss()
         if (session != null) {
+            saver.stop()
+            open = false
             KeepAlive.disconnect = null
             stopService(Intent(this, KeepAlive::class.java))
         }
         if (session != null) getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networks)
         session?.close()
         super.onDestroy()
+    }
+
+    companion object {
+        /** A session is on screen or in the background. */
+        var open = false
+            private set
+        private const val PICK = 1
     }
 }
