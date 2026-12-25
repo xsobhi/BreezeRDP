@@ -64,6 +64,18 @@ class TransformAndKeysTest {
         assertTrue(!sticky.active)
     }
 
+    @Test fun aPortInTheAddressIsSplitOff() {
+        assertEquals("pc.example" to "3390", splitAddress(" pc.example:3390 "))
+        assertEquals("fd00::1" to "3390", splitAddress("[fd00::1]:3390"))
+        assertEquals("fd00::1" to null, splitAddress("[fd00::1]"))
+        assertEquals("fd00::1" to null, splitAddress("fd00::1"))
+        assertEquals("10.0.0.2" to null, splitAddress("10.0.0.2"))
+        assertEquals("pc" to "99999", splitAddress("pc:99999"))
+        assertEquals(null, portNumber("99999"))
+        assertEquals(null, portNumber(""))
+        assertEquals(3390, portNumber("3390"))
+    }
+
     @Test fun textEdits() {
         assertEquals(Edit(0, "ب"), textEdit("مرح", "مرحب"))
         assertEquals(Edit(1, ""), textEdit("مرحبا", "مرحب"))

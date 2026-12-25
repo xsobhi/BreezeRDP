@@ -3,6 +3,7 @@ package io.github.xsobhi.breezerdp
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipboardManager
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -29,6 +30,7 @@ class DesktopActivity : Activity(), Session.Listener {
     private lateinit var bar: View
     private lateinit var status: TextView
     private var session: Session? = null
+    private lateinit var clipboard: PhoneClipboard
     private var keyboard = false
     private var turned = 0
     private val sticky = Sticky { code, down -> session?.key(code, down) }
@@ -48,6 +50,8 @@ class DesktopActivity : Activity(), Session.Listener {
         actionBar?.hide()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         build()
+        clipboard = PhoneClipboard(this) { session?.clipboard(it) }
+        KeepAlive.disconnect = { session?.close(); finish() }
         session = Session(target, filesDir.resolve("trusted.txt").path, this)
         view.session = session
         applySize()
@@ -183,19 +187,45 @@ class DesktopActivity : Activity(), Session.Listener {
             .show()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::clipboard.isInitialized) clipboard.start()
+    }
+
+    override fun onPause() {
+        if (::clipboard.isInitialized) clipboard.stop()
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(focused: Boolean) {
+        super.onWindowFocusChanged(focused)
+        if (focused && ::clipboard.isInitialized) clipboard.offer()
+    }
+
+    override fun copied(text: String) = clipboard.put(text)
+
     override fun onStart() {
         super.onStart()
+        stopService(Intent(this, KeepAlive::class.java))
         later.removeCallbacks(giveUp)
     }
 
     override fun onStop() {
         super.onStop()
         session?.releaseAll()
+        // Refused by the system in rare states: the timer below still holds.
+        if (session != null && !isFinishing) {
+            runCatching { startForegroundService(Intent(this, KeepAlive::class.java)) }
+        }
         later.postDelayed(giveUp, 10 * 60 * 1000)
     }
 
     override fun onDestroy() {
         later.removeCallbacks(giveUp)
+        if (session != null) {
+            KeepAlive.disconnect = null
+            stopService(Intent(this, KeepAlive::class.java))
+        }
         if (session != null) getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networks)
         session?.close()
         super.onDestroy()

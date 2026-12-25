@@ -16,6 +16,7 @@
     <string-array name="profiles"><item>Slow</item><item>Balanced</item><item>Fast</item></string-array>
     <string name="save">Save</string>
     <string name="cancel">Cancel</string>
+    <string name="need_port">Enter a port from 1 to 65535.</string>
     <string name="need_address">Enter the computer and the user name.</string>
     <string name="password">Password</string>
     <string name="password_for">Password for %1$s</string>
@@ -50,4 +51,8 @@
     <string name="unfold_bar">Open the bar</string>
     <string name="desktop">Remote desktop</string>
     <string name="locked">%1$s locked</string>
+    <string name="connection">Connection</string>
+    <string name="still_connected">Still connected</string>
+    <string name="closes_later">The connection closes after 10 minutes in the background.</string>
+    <string name="crashed">BreezeRDP stopped last time</string>
 </resources>

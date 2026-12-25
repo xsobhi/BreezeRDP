@@ -13,6 +13,7 @@ class Session(target: Target, trusted: String, private val listener: Listener) {
         fun picture(bitmap: Bitmap)
         fun changed()
         fun reconnecting(attempt: Int)
+        fun copied(text: String)
         fun closed(why: String)
     }
 
@@ -48,6 +49,7 @@ class Session(target: Target, trusted: String, private val listener: Listener) {
                 if (Native.draw(handle, it, false)) listener.changed()
             }
             "reconnecting" -> listener.reconnecting(rest.toInt())
+            "clipboard" -> Native.takeClipboard(handle).let { if (it.isNotEmpty()) listener.copied(it) }
             "closed" -> {
                 Native.free(handle)
                 handle = 0
@@ -72,6 +74,10 @@ class Session(target: Target, trusted: String, private val listener: Listener) {
 
     fun resize(width: Int, height: Int, scale: Int) {
         if (handle != 0L) Native.resize(handle, width, height, scale)
+    }
+
+    fun clipboard(text: String) {
+        if (handle != 0L) Native.setClipboard(handle, text)
     }
 
     fun reconnect() {

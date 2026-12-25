@@ -46,8 +46,16 @@ class Computers(context: Context) {
                 o.getString("id"), o.getString("name"), o.getString("host"), o.getInt("port"), o.getString("user"),
                 o.getInt("profile"), o.getInt("size"), o.getInt("scale"), o.getBoolean("trackpad"),
                 o.getLong("used"), o.getString("sealed"),
-            )
+            ).also(::repair)
         }
+    }
+
+    // Saved by 0.1.0 with the port still in the address.
+    private fun repair(computer: Computer) {
+        val (host, typed) = splitAddress(computer.host)
+        val port = typed?.let(::portNumber) ?: return
+        computer.host = host
+        if (computer.port == 3389) computer.port = port
     }
 
     fun save(computer: Computer) {

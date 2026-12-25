@@ -31,20 +31,33 @@ fun edit(activity: Activity, computers: Computers, computer: Computer, done: () 
         contentDescription = getString(R.string.profile)
         minimumHeight = dp(48)
     }
+    // The hint is gone once a field is filled: the port keeps its name in sight.
+    port.id = View.generateViewId()
+    val portLabel = TextView(this).apply { setText(R.string.port); labelFor = port.id }
     val label = TextView(this).apply { setText(R.string.profile) }
-    val view = ScrollView(this).apply { addView(column(name, host, port, user, label, line, padding = 20)) }
+    val view = ScrollView(this).apply { addView(column(name, host, portLabel, port, user, label, line, padding = 20)) }
     val dialog = AlertDialog.Builder(this)
         .setView(view)
         .setPositiveButton(R.string.save, null)
         .setNegativeButton(R.string.cancel, null)
         .show()
     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-        val address = host.text.toString().trim()
+        val (address, typed) = splitAddress(host.text.toString())
+        // A port written after the address wins over a port field left as it was.
+        if (typed != null && (port.text.isBlank() || port.text.toString() == computer.port.toString())) {
+            host.setText(address)
+            port.setText(typed)
+        }
         if (address.isEmpty() || user.text.isBlank()) {
             Toast.makeText(this, R.string.need_address, Toast.LENGTH_SHORT).show()
             return@setOnClickListener
         }
-        val number = port.text.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: 3389
+        val number = portNumber(port.text.toString())
+        if (number == null) {
+            port.error = getString(R.string.need_port)
+            port.requestFocus()
+            return@setOnClickListener
+        }
         // A kept password belongs to this account on this computer only.
         if (address != computer.host || number != computer.port || user.text.toString().trim() != computer.user) {
             computer.sealed = ""

@@ -59,6 +59,8 @@ class FakeNative {
     @Implementation fun type(handle: Long, typed: String, keys: Boolean) { sent += "type $typed $keys" }
     @Implementation fun resize(handle: Long, width: Int, height: Int, scale: Int) { sent += "resize $width $height $scale" }
     @Implementation fun reconnect(handle: Long) {}
+    @Implementation fun setClipboard(handle: Long, copied: String) {}
+    @Implementation fun takeClipboard(handle: Long) = ""
     @Implementation fun close(handle: Long) { sent += "close" }
     @Implementation fun free(handle: Long) {}
 }
@@ -156,6 +158,19 @@ class ScreensTest {
         field.text.delete(field.text.length - 1, field.text.length)
         field.text.append("\n")
         assertEquals(listOf("type مرح false", "type با false", "3 14 1", "3 14 0", "3 28 1", "3 28 0"), FakeNative.sent)
+    }
+
+    @Test fun crashReportHasNoMessages() {
+        val text = crashText(RuntimeException("alex at pc.example", IllegalStateException("secret")))
+        assertTrue("IllegalStateException" in text && "ScreensTest" in text)
+        assertTrue("pc.example" !in text && "secret" !in text)
+    }
+
+    @Test fun anAddressSavedWithItsPortIsRepaired() {
+        val app = RuntimeEnvironment.getApplication()
+        Computers(app).save(Computer(host = "pc.example:3390", user = "alex"))
+        val saved = Computers(app).all().single()
+        assertEquals("pc.example" to 3390, saved.host to saved.port)
     }
 
     @Test fun passwordIsNotKeptUnlessTicked() {

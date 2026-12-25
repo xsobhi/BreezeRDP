@@ -2,7 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
+        android:name=".App"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/extraction"
         android:icon="@drawable/icon"
@@ -23,5 +27,9 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
             android:exported="false"
             android:windowSoftInputMode="adjustResize|stateHidden" />
+        <service
+            android:name=".KeepAlive"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

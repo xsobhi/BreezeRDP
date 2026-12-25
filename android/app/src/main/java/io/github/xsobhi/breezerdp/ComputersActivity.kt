@@ -20,6 +20,10 @@ class ComputersActivity : Activity() {
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
         computers = Computers(this)
+        // For the notice that a connection stays open in the background.
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0)
+        }
         list = ListView(this)
         empty = TextView(this).apply {
             setText(R.string.empty)
@@ -38,6 +42,7 @@ class ComputersActivity : Activity() {
     override fun onResume() {
         super.onResume()
         show()
+        showLastCrash()
     }
 
     fun show() {

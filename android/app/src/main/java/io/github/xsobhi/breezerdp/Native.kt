@@ -17,6 +17,8 @@ object Native {
     external fun type(handle: Long, typed: String, keys: Boolean)
     external fun resize(handle: Long, width: Int, height: Int, scale: Int)
     external fun reconnect(handle: Long)
+    external fun setClipboard(handle: Long, copied: String)
+    external fun takeClipboard(handle: Long): String
     external fun close(handle: Long)
     external fun free(handle: Long)
 }

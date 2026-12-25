@@ -124,7 +124,7 @@ The viewer and host have been tested together, and the viewer signed in to a pri
 
 ## Android
 
-The app in `android/` (Android 8 or newer, arm64) uses the same connection core. It signs in, shows the desktop, and offers touch and trackpad pointers, zoom, the phone keyboard and a key row. Clipboard sync, sound and staying connected in the background are not there yet; Paste types the phone's clipboard. xrdp older than 0.10.2 ignores Unicode input, so only Latin characters can be typed there.
+The app in `android/` (Android 8 or newer, arm64) uses the same connection core. It signs in, shows the desktop, and offers touch and trackpad pointers, zoom, the phone keyboard and a key row. Text is shared with the phone's clipboard, sound plays unless the line is Slow, and in the background the connection stays open for 10 minutes with a notification. xrdp older than 0.10.2 ignores Unicode input, so only Latin characters can be typed there.
 
 ```sh
 cargo rustc --release --lib --crate-type cdylib --target aarch64-linux-android  # with the NDK as linker
