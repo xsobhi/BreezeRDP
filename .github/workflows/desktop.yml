@@ -1,8 +1,6 @@
 name: Desktop
 on:
-  push:
-  pull_request:
-  workflow_dispatch:
+  workflow_dispatch: # by hand, for a release
 
 permissions:
   contents: read
