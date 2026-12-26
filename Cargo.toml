@@ -66,3 +66,8 @@ debug = 0
 strip = true
 lto = true
 codegen-units = 1
+
+# IronRDP's 0.1.2 with what real Windows needs for UDP version 3; every change
+# is marked "BreezeRDP" there. Goes when IronRDP has it.
+[patch.crates-io]
+ironrdp-rdpeudp = { path = "vendor/ironrdp-rdpeudp" }

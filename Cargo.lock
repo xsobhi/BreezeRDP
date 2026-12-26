@@ -2666,8 +2666,6 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpeudp"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e1263a7f555e070fcce80b0e0bbb4f7bd05a94e8f295e8ed8f94fb65673e9af"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core",
