@@ -38,6 +38,8 @@ mod transfer;
 mod transfer_tests;
 mod trust;
 mod udp;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod update;
 mod vault;
 mod viewer;
 

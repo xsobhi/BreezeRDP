@@ -146,6 +146,8 @@ Get a packaged build from [Releases](https://github.com/xsobhi/BreezeRDP/release
 | macOS | Open the `.pkg` for the matching architecture. It installs `/Applications/BreezeRDP.app` and `/usr/local/bin/breezerdp`. macOS may block unsigned packages. You can also build from source. |
 | Ubuntu 24.04 x64 | In the extracted directory, run `sudo apt install ./breezerdp_*_amd64.deb` to install `/usr/bin/breezerdp` and its dependencies. |
 
+**Updates (Windows).** **Check for updates** beside the version number asks GitHub for the latest release. It never asks by itself. A new version is offered only if it is newer and its description is signed with the project's own key, and nothing is downloaded before you choose **Install**. The installer must match that description exactly. Then BreezeRDP closes and Windows asks for permission. A copy from the ZIP gets a link to the download page instead.
+
 Run the installed command as your normal desktop user. The installers do not start a host or change firewall settings. For portable use on macOS and Linux, restore execute permission with `chmod +x breezerdp`.
 
 ## Building
@@ -164,7 +166,7 @@ cargo test --locked --release
 cargo build --locked --release
 ```
 
-The executable is in `target/release`. To package a release locally, run `bash packaging/unix.sh` on Ubuntu (requires `dpkg-dev`) or macOS, or `./packaging/windows.ps1` in PowerShell with WiX Toolset 3.14 on Windows x64. Packages are written to `package/`.
+The executable is in `target/release`. To package a release locally, run `bash packaging/unix.sh` on Ubuntu (requires `dpkg-dev`) or macOS, or `./packaging/windows.ps1` in PowerShell with WiX Toolset 3.14 on Windows x64. Packages are written to `package/`. `windows.ps1` signs the program and the installer if `-Certificate` names the thumbprint of a code signing certificate. `packaging/sign-update.sh` writes `update.txt` and `update.sig`, which belong in the release beside the `.msi`. Without them the program finds no update.
 
 ## Platform status
 
@@ -177,7 +179,7 @@ The executable is in `target/release`. To package a release locally, run `bash p
 
 Windows capture requires a connected desktop. If `check` reports a solid-color frame, open a window on the shared desktop, unlock it, and keep the outer Remote Desktop window visible if applicable. Run the check again before relying on remote control.
 
-One primary display and one viewer are supported. Restart the host after changing display topology. Common physical keys use the host keyboard layout. International input, shortcuts reserved by the OS, multi-monitor coordinates and high-DPI scaling need more testing.
+One primary display and one viewer are supported. Restart the host after changing display topology. Common physical keys use the host keyboard layout. International input, shortcuts reserved by the OS, several monitors and high-DPI scaling need more testing.
 
 Files on the clipboard work in the Windows viewer only. Microphone, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard, sound, UDP or H.264. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
 

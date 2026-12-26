@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "breezerdp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -567,6 +567,7 @@ dependencies = [
  "minifb",
  "rand 0.9.5",
  "rcgen",
+ "ring",
  "rpassword",
  "rustls-native-certs",
  "sha2 0.10.9",

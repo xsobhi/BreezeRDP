@@ -411,6 +411,8 @@ struct Desktop {
     page: Page,
     #[cfg(windows)]
     microsoft: Microsoft,
+    #[cfg(windows)]
+    updates: crate::update::Updates,
     profile: Profile,
     secret: Zeroizing<String>,
     /// The person wants the password they type saved.
@@ -444,6 +446,8 @@ impl Default for Desktop {
             budget: String::new(),
             control: false,
             page: Page::Connect,
+            #[cfg(windows)]
+            updates: Default::default(),
             #[cfg(windows)]
             microsoft: Microsoft {
                 host: String::new(),
@@ -892,8 +896,12 @@ impl Desktop {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 note(ui, concat!("v", env!("CARGO_PKG_VERSION")));
+                #[cfg(windows)]
+                self.updates.button(ui);
             });
         });
+        #[cfg(windows)]
+        self.updates.show(ui, busy);
         ui.add_space(14.);
         let old_page = self.page;
         ui.add_enabled_ui(!busy, |ui| {
