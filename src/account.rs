@@ -6,8 +6,8 @@
 //! of its own here, and leaves the others alone until its password was right.
 use crate::{
     code::Codes,
+    door,
     guests::{Guests, Place, Visitor, home},
-    link,
     seat::Seat,
     session::{self, Host},
 };
@@ -391,7 +391,7 @@ pub async fn serve(host: Host, folder: PathBuf, listener: TcpListener) -> Result
     let guard = Arc::new(Guard::new(folder, CHECKER.into(), name()?));
     let host = Arc::new(host);
     let present = Arc::new(Queue::new(None));
-    let door = host.link.then(|| link::open(&host.folder)).transpose()?;
+    let door = host.link.then(|| door::open(&host.folder)).transpose()?;
     tokio::task::LocalSet::new()
         .run_until(async {
             if let Some(door) = door {
@@ -434,7 +434,7 @@ async fn devices(
         };
         let (host, guard, present) = (host.clone(), guard.clone(), present.clone());
         tokio::task::spawn_local(async move {
-            match link::meet(&mut stream).await {
+            match door::meet(&mut stream).await {
                 Ok(key) => {
                     let from = Visitor::Device(key);
                     connection(&host, guard, present, stream, from, from.to_string()).await;
