@@ -358,6 +358,12 @@ impl RecvWindow {
         self.entries.iter().any(|e| e.state == RecvEntryState::Pending)
     }
 
+    /// BreezeRDP: how many packets from the base on are there without a gap.
+    pub(crate) fn leading_received(&self) -> u64 {
+        let received = self.entries.iter().take_while(|e| e.state == RecvEntryState::Received);
+        u64::try_from(received.count()).expect("run length fits in u64")
+    }
+
     /// Number of entries in the reorder buffer waiting to be delivered.
     pub(crate) fn reorder_buf_len(&self) -> usize {
         self.reorder_buf.len()
