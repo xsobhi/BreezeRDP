@@ -1,6 +1,6 @@
 //! Who may come in. The signed-in desktop session hands out a ticket; each works
 //! once and only for a few seconds. There is no password here.
-use super::wire::Ticket;
+use super::ticket::Ticket;
 use sha2::{Digest, Sha256};
 use std::{
     sync::Mutex,
@@ -31,6 +31,7 @@ impl Tickets {
     pub fn issue(&self, now: Instant, port: u16, pin: [u8; 32]) -> Ticket {
         let ticket = Ticket {
             port,
+            beside: false,
             knock: rand::random(),
             secret: rand::random(),
             pin,

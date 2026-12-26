@@ -105,6 +105,7 @@ fn numbers_for_the_person() {
         let first = i * 20;
         numbers.add(Way {
             head: Head {
+                codec: Default::default(),
                 size: (1280, 720),
                 at: 0,
                 waited: Duration::from_millis(1),

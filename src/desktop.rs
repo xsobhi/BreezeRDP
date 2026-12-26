@@ -1414,7 +1414,7 @@ impl egui_software_backend::App for Desktop {
 }
 
 #[cfg(windows)]
-fn detach_launcher_console() {
+pub fn detach_launcher_console() {
     // Explorer creates a private console for console-subsystem executables.
     // Leave an existing shell or terminal session untouched.
     #[link(name = "kernel32")]

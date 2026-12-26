@@ -46,7 +46,7 @@ fn the_picture_is_in_the_window() {
     println!("{}", gpu.name());
     let parent = window::make(None, [100, 100, 960, 540]).unwrap();
     let _ = unsafe { ShowWindow(parent, SW_SHOWNOACTIVATE) };
-    let mut game = Game::open(parent.0 as isize).unwrap();
+    let mut game = Game::open(parent.0 as isize, true).unwrap();
     let child = HWND(game.pane.window as *mut _);
     let mut show = Show::new(&gpu, child).unwrap();
     let convert = Convert::new(&gpu).unwrap();

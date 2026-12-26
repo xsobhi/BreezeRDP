@@ -1,13 +1,17 @@
 //! What the other computer plays. The backend decodes Opus, AAC, ADPCM and PCM,
-//! keeps about 200 ms ready and throws away what piles up beyond that, so sound
-//! that came late once does not stay late.
+//! plays from 100 ms on, and what piles up beyond need is left out, so sound that
+//! came late once does not stay late.
 // shortcut: only on Windows, other systems would need their sound headers for
 // the build; widen the dependency when a viewer for them is wanted.
 use ironrdp_connector::ClientConnector;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr};
 use ironrdp_rdpsnd::client::{Clock, Rdpsnd, RdpsndClientHandler, RdpsndDvcState};
-use std::time::Instant;
+use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, VolumePdu};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 // One of the three is left after the choice of the system.
 #[allow(clippy::needless_return)]
@@ -15,17 +19,126 @@ fn speaker() -> Option<Box<dyn RdpsndClientHandler>> {
     #[cfg(all(windows, not(test)))]
     {
         use ironrdp_rdpsnd_native::cpal::{PlaybackConfig, RdpsndBackend};
-        return Some(Box::new(RdpsndBackend::with_config(PlaybackConfig {
-            // Sound shares the line with the picture and comes in pieces of
-            // 60 ms from our host. Half of this had gaps.
-            latency: std::time::Duration::from_millis(200),
-            ..Default::default()
-        })));
+        return Some(Box::new(Short::new(RdpsndBackend::with_config(
+            PlaybackConfig {
+                latency: START,
+                ..Default::default()
+            },
+        ))));
     }
     #[cfg(test)]
     return Some(Box::new(tests::Ear::default()));
     #[cfg(not(any(windows, test)))]
     None
+}
+
+/// Ready to play when sound starts, and again after a gap.
+const START: Duration = Duration::from_millis(100);
+/// What must stay ready when pieces are left out, and at most after gaps.
+const RESERVE: Duration = Duration::from_millis(60);
+const MOST: Duration = Duration::from_millis(240);
+const LOOK: Duration = Duration::from_millis(500);
+const CALM: Duration = Duration::from_secs(30);
+
+/// Keeps the queue before the speaker short. The backend starts playing with
+/// all that came while the device opened, and works off such a backlog at 0.5 %
+/// only. What stood there for half a second without being needed is delay, so
+/// that much is left out. A line with gaps gets more reserve for a while.
+#[derive(Debug)]
+struct Short<S> {
+    speaker: S,
+    reserve: Duration,
+    /// Since when there was no gap.
+    calm: Option<Instant>,
+    /// When the last piece came, and what was ready with it.
+    last: Option<(Instant, Duration)>,
+    /// Since when, and the least that was ready when a piece came.
+    least: Option<(Instant, Duration)>,
+    /// How many pieces to leave out.
+    skip: u32,
+}
+
+impl<S: RdpsndClientHandler> Short<S> {
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn new(speaker: S) -> Self {
+        Self {
+            speaker,
+            reserve: RESERVE,
+            calm: None,
+            last: None,
+            least: None,
+            skip: 0,
+        }
+    }
+
+    /// A piece comes while this much is ready. True: leave it out.
+    fn spare(&mut self, now: Instant, ready: Duration) -> bool {
+        if let Some((at, had)) = self.last {
+            let since = now - at;
+            // With less than this it may not have played yet. Longer is a pause
+            // in what is played, not a gap.
+            if had >= START && since > had && since < Duration::from_secs(1) {
+                self.reserve = (self.reserve * 2).min(MOST);
+                self.calm = Some(now);
+                self.least = None;
+            }
+        }
+        if now - *self.calm.get_or_insert(now) > CALM {
+            self.reserve = (self.reserve / 2).max(RESERVE);
+            self.calm = Some(now);
+        }
+        let (_, least) = self.least.get_or_insert((now, ready));
+        *least = ready.min(*least);
+        let skipped = self.skip > 0;
+        self.skip = self.skip.saturating_sub(1);
+        skipped
+    }
+
+    /// The piece is in, and this much is ready now.
+    fn added(&mut self, now: Instant, before: Duration, ready: Duration) {
+        self.last = Some((now, ready));
+        let piece = ready.saturating_sub(before).as_millis();
+        if let Some((since, least)) = self.least
+            && now - since >= LOOK
+            && piece > 0
+        {
+            self.skip = (least.saturating_sub(self.reserve).as_millis() / piece) as u32;
+            self.least = None;
+        }
+    }
+}
+
+impl<S: RdpsndClientHandler> RdpsndClientHandler for Short<S> {
+    fn get_flags(&self) -> AudioFormatFlags {
+        self.speaker.get_flags()
+    }
+    fn get_formats(&self) -> &[AudioFormat] {
+        self.speaker.get_formats()
+    }
+    fn choose_formats(&self, offered: &[AudioFormat]) -> Vec<AudioFormat> {
+        self.speaker.choose_formats(offered)
+    }
+    fn wave(&mut self, format: &AudioFormat, at: u32, data: Cow<'_, [u8]>) {
+        let (now, before) = (Instant::now(), self.speaker.playback_latency());
+        let spare = self.spare(now, before);
+        if !spare {
+            self.speaker.wave(format, at, data);
+            self.added(now, before, self.speaker.playback_latency());
+        }
+    }
+    fn playback_latency(&self) -> Duration {
+        self.speaker.playback_latency()
+    }
+    fn set_volume(&mut self, volume: VolumePdu) {
+        self.speaker.set_volume(volume);
+    }
+    fn set_pitch(&mut self, pitch: PitchPdu) {
+        self.speaker.set_pitch(pitch);
+    }
+    fn close(&mut self) {
+        (self.last, self.least, self.skip) = (None, None, 0);
+        self.speaker.close();
+    }
 }
 
 fn clock() -> Clock {
@@ -153,6 +266,47 @@ mod tests {
             Ok(())
         }
         fn stop(&mut self) {}
+    }
+
+    /// A minute of 60 ms pieces and what is ready with each. `late` moves some.
+    /// Like the backend, the speaker starts with 100 ms, also after a gap.
+    fn play(mut ready: u64, late: impl Fn(u64) -> u64) -> Vec<(u64, u64)> {
+        let (mut short, start) = (Short::new(Ear::default()), Instant::now());
+        let (mut clock, mut playing, mut list) = (0, true, Vec::new());
+        for n in 0..1000 {
+            let at = (n * 60 + late(n)).max(clock);
+            if playing {
+                ready = ready.saturating_sub(at - clock);
+            }
+            clock = at;
+            let (now, ms) = (start + Duration::from_millis(at), Duration::from_millis);
+            playing &= ready > 0;
+            if !short.spare(now, ms(ready)) {
+                short.added(now, ms(ready), ms(ready + 60));
+                ready += 60;
+            }
+            playing |= ready >= 100;
+            list.push((at, ready));
+        }
+        list
+    }
+
+    #[test]
+    fn a_backlog_is_left_out_and_gaps_get_a_reserve() {
+        // 300 ms came while the device opened, on a line that is even.
+        let list = play(300, |_| 0);
+        assert!(list.iter().all(|(at, ready)| *at < 700 || *ready <= 180));
+        assert!(list.iter().all(|(_, ready)| *ready >= 120));
+        // Of ten pieces three come 200 ms late: gaps at first only.
+        let list = play(100, |n| if n % 10 < 3 { 200 } else { 0 });
+        let gaps = |from| list.iter().filter(|p| p.0 > from && p.1 <= 60).count();
+        assert!(
+            gaps(0) < 12 && gaps(5000) == 0,
+            "{} {}",
+            gaps(0),
+            gaps(5000)
+        );
+        assert!(list.iter().all(|(_, ready)| *ready < 600));
     }
 
     /// Beside the graphics channel, over UDP and TCP, in the server's first choice.

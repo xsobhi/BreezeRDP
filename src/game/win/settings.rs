@@ -1,8 +1,11 @@
 //! What an encoder is told before and between pictures. The order and the types
 //! of the values follow what punktfunk found out about the makers' encoders, see
 //! THIRD-PARTY.md.
-use super::media::{self, two};
-use crate::game::size::Size;
+use super::{
+    list::format,
+    media::{self, two},
+};
+use crate::game::{Codec, size::Size};
 use anyhow::Result;
 use std::collections::BTreeSet;
 use windows::{
@@ -12,6 +15,7 @@ use windows::{
 
 pub struct Settings {
     pub api: ICodecAPI,
+    pub codec: Codec,
     pub size: Size,
     pub bitrate: u32,
     /// Not every encoder knows every setting.
@@ -46,7 +50,9 @@ impl Settings {
         );
         let remote = eAVScenarioInfo_DisplayRemoting.0 as u32;
         self.set("remote display", &CODECAPI_AVScenarioInfo, remote);
-        self.set("CABAC", &CODECAPI_AVEncH264CABACEnable, true);
+        if self.codec == Codec::H264 {
+            self.set("CABAC", &CODECAPI_AVEncH264CABACEnable, true);
+        }
         // Key pictures only when asked for.
         self.set("no key pictures", &CODECAPI_AVEncMPVGOPSize, u32::MAX);
         self.bitrate();
@@ -79,10 +85,15 @@ impl Settings {
     }
 
     pub fn output(&self) -> Result<IMFMediaType> {
-        let output = self.describe(&MFVideoFormat_H264)?;
+        let output = self.describe(&format(self.codec))?;
+        let profile = match self.codec {
+            Codec::H264 => eAVEncH264VProfile_High.0,
+            Codec::Hevc => eAVEncH265VProfile_Main_420_8.0,
+            Codec::Av1 => eAVEncAV1VProfile_Main_420_8.0,
+        };
         unsafe {
             output.SetUINT32(&MF_MT_AVG_BITRATE, self.bitrate)?;
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
         }
         Ok(output)
     }

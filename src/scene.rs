@@ -26,6 +26,9 @@ pub struct Frame {
 pub struct Shared {
     /// How many monitors the server's desktop may have. 0: not known yet.
     pub monitors: AtomicU32,
+    /// Game mode should switch itself on, or off.
+    #[cfg(windows)]
+    pub game: Mutex<Option<bool>>,
     frame: Mutex<Frame>,
     #[cfg(windows)]
     pub wake: crate::surface::Bell,

@@ -18,11 +18,21 @@
             <Environment Id="BreezePath" Action="set" Name="PATH" Part="last"
                          System="yes" Value="[BREEZEDIR]" Permanent="no" />
           </Component>
+          <Component Id="BreezeSession" Guid="fc1ed7b9-e216-494a-bb75-9e05cf7c6216" Win64="yes">
+            <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                           Name="BreezeRDP session" Type="string" KeyPath="yes"
+                           Value="&quot;[BREEZEDIR]breezerdp.exe&quot; session" />
+          </Component>
         </Directory>
       </Directory>
     </Directory>
     <Feature Id="Breeze" Title="BreezeRDP host and viewer" Level="1">
       <ComponentRef Id="BreezeCLI" />
+    </Feature>
+    <!-- For a computer that people sign in to: msiexec /i BreezeRDP.msi SESSION=1 -->
+    <Feature Id="Session" Title="Picture from the graphics card in remote sessions" Level="0">
+      <ComponentRef Id="BreezeSession" />
+      <Condition Level="1">SESSION = 1</Condition>
     </Feature>
   </Product>
 </Wix>

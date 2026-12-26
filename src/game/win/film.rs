@@ -7,6 +7,7 @@ use super::{
     encoders::Encoders,
     gpu::Gpu,
     media,
+    now::now,
     nv12::Nv12,
     screen::{Screen, Source},
 };
@@ -36,12 +37,12 @@ pub fn plenty(size: Size) -> u32 {
 
 /// `control`: the viewer may use mouse and keyboard.
 pub fn camera(max_kbps: Option<u32>, control: bool) -> Camera {
-    Arc::new(move |connection| {
+    let film = move |connection: Connection, formats: u8| {
         media::start()?;
         let desk = Desk::open(&connection, control);
         let (gpu, mut screen) = Screen::main()?;
         let most = max_kbps.map_or_else(|| plenty(screen.size), |k| k.saturating_mul(1000));
-        let encoders = Encoders::new(&gpu, |text| eprintln!("Game mode: {text}"))?;
+        let encoders = Encoders::new(&gpu, formats, |text| eprintln!("Game mode: {text}"))?;
         let full = screen.size;
         film(
             connection,
@@ -52,7 +53,11 @@ pub fn camera(max_kbps: Option<u32>, control: bool) -> Camera {
             Instant::now(),
             move |packet| desk.hear(packet),
         )
-    })
+    };
+    Camera {
+        film: Arc::new(film),
+        now,
+    }
 }
 
 /// `full` and `most`: the largest size and bitrate. `zero`: what the times that
@@ -126,6 +131,7 @@ pub fn film(
             }
         };
         let head = Head {
+            codec: encoder.settings.codec,
             size: (order.size.width as u16, order.size.height as u16),
             at: last.saturating_duration_since(zero).as_micros() as u32,
             waited: new.map_or(Duration::ZERO, |at| start.saturating_duration_since(at)),

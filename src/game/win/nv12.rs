@@ -1,8 +1,9 @@
 //! Pictures on the graphics card, and how shaders read them and draw into them.
-use super::gpu::Gpu;
+use super::{gpu::Gpu, media};
 use anyhow::{Context as _, Result};
-use windows::Win32::Graphics::{
-    Direct3D::D3D_SRV_DIMENSION_TEXTURE2D, Direct3D11::*, Dxgi::Common::*,
+use windows::Win32::{
+    Graphics::{Direct3D::D3D_SRV_DIMENSION_TEXTURE2D, Direct3D11::*, Dxgi::Common::*},
+    Media::MediaFoundation::IMFSample,
 };
 
 pub type View = ID3D11ShaderResourceView;
@@ -39,6 +40,28 @@ impl Nv12 {
             views: (bright.0, colour.0),
             targets: (bright.1, colour.1),
         })
+    }
+
+    /// The picture in ordinary memory, by way of `staging`.
+    pub fn read(&self, gpu: &Gpu, staging: &ID3D11Texture2D) -> Result<IMFSample> {
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            gpu.context.CopyResource(staging, &self.texture);
+            gpu.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let sample = media::sample(width * height * 3 / 2, |to| {
+                for (row, to) in to.chunks_exact_mut(width).enumerate() {
+                    let from = mapped
+                        .pData
+                        .cast::<u8>()
+                        .add(row * mapped.RowPitch as usize);
+                    to.copy_from_slice(std::slice::from_raw_parts(from, width));
+                }
+            });
+            gpu.context.Unmap(staging, 0);
+            sample
+        }
     }
 }
 

@@ -1015,6 +1015,7 @@ mod tests {
                 domain: None,
                 pin: Some(id.pin),
                 profile: Profile::Native,
+                size: None,
                 password: "secret".into(),
                 clipboard: true,
                 sound: false,

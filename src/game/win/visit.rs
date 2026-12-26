@@ -1,88 +1,155 @@
 //! Game mode from the viewer's connection: asks for the ticket, opens the second
 //! connection and keeps the first one quiet meanwhile.
-use super::{
-    pads,
-    pane::{Onto, Pane},
-    play::Player,
-    speak::Speaker,
-};
+use super::{decoders, pane::Pane, together::play};
 use crate::{
     client::Session,
-    game::{
-        line::Line,
-        quic::enter,
-        run::view,
-        wire::{SOUND, Ticket},
-        word::Word,
-    },
+    game::{Answer, Codec, FULL, auto::Auto, camera::Again, ticket_for},
 };
-use anyhow::{Context as _, Result, anyhow};
-use quinn::ConnectionError;
+use anyhow::Result;
 use std::{
     future::pending,
-    net::IpAddr,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc::channel, task::JoinHandle};
-use windows::Win32::Foundation::HWND;
+use tokio::{sync::mpsc::Receiver, task::JoinHandle};
 
 /// How long the other computer may take to answer.
 const PATIENCE: Duration = Duration::from_secs(8);
+/// How often it is asked whether a program fills its screen.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// What the viewer's window should do.
+pub enum Wish {
+    Tell(String),
+    /// Switch game mode by itself.
+    Switch(bool),
+}
 
 #[derive(Default)]
 pub struct Visit {
+    auto: Auto,
+    looked: Option<Instant>,
     /// Since when it is wanted.
     pane: Option<(Arc<Pane>, Instant)>,
+    /// When the other computer was asked for a ticket, or should be again.
     asked: bool,
+    /// Finding out which formats this computer knows takes a moment the first time.
+    formats: Option<JoinHandle<u8>>,
+    not_before: Option<Instant>,
     /// The second connection. Ends when this is dropped.
     task: Option<JoinHandle<Result<()>>>,
+    /// What it says, if it runs through the first one.
+    packets: Option<Receiver<Vec<u8>>>,
     paused: bool,
 }
 
 impl Visit {
-    /// The person wants game mode in this window, or none any more.
-    pub async fn order(&mut self, session: &mut Session, pane: Option<Arc<Pane>>) -> Result<()> {
+    /// Game mode is wanted in this window, or none any more. `chosen` by the person.
+    pub async fn order(
+        &mut self,
+        session: &mut Session,
+        pane: Option<Arc<Pane>>,
+        chosen: bool,
+    ) -> Result<()> {
+        if chosen {
+            self.auto.chosen(pane.is_some());
+        }
         self.leave(session).await?;
         self.pane = pane.map(|pane| (pane, Instant::now()));
         self.asked = false;
         Ok(())
     }
 
-    /// Call often. Returns something to tell the person, if any.
-    pub async fn step(&mut self, session: &mut Session) -> Result<Option<String>> {
-        let answer = session.game_ticket();
-        let Some((pane, since)) = &self.pane else {
+    /// The next packet of game mode for the first connection.
+    pub async fn packet(&mut self) -> Vec<u8> {
+        if let Some(packets) = &mut self.packets
+            && let Some(packet) = packets.recv().await
+        {
+            return packet;
+        }
+        // `leave` or the next ticket wakes the caller's loop anyway.
+        pending().await
+    }
+
+    /// Call often.
+    pub async fn step(&mut self, session: &mut Session) -> Result<Option<Wish>> {
+        let answer = session.game_answer();
+        if let Some(Ok(Answer::Full(full))) = answer {
+            return Ok(self.auto.heard(full).map(Wish::Switch));
+        }
+        if self.looked.is_none_or(|at| at.elapsed() > LOOK) {
+            self.looked = Some(Instant::now());
+            session.say_game(FULL).await?;
+        }
+        let Some((pane, since)) = &mut self.pane else {
             return Ok(None);
         };
         // Right after signing in the channel is not open yet.
-        if !self.asked {
-            self.asked = session.ask_game().await?;
+        if !self.asked && self.not_before.is_none_or(|at| at <= Instant::now()) {
+            let find = || tokio::task::spawn_blocking(decoders::formats);
+            let formats = self.formats.get_or_insert_with(find);
+            if formats.is_finished() {
+                let formats = formats.await.unwrap_or(Codec::H264 as u8);
+                self.formats = None;
+                self.asked = session.say_game(ticket_for(formats)).await?;
+            }
         }
+        // The desktop shows itself meanwhile.
+        let mut again = |wait| {
+            pane.shown.store(false, Relaxed);
+            *since = Instant::now();
+            self.asked = false;
+            self.not_before = Some(Instant::now() + wait);
+        };
         let ended = if let Some(task) = self.task.take_if(|t| t.is_finished()) {
-            Some(match task.await {
-                Ok(Ok(())) => "Game mode has ended".into(),
-                Ok(Err(e)) => format!("{e:#}"),
-                Err(_) => "Game mode broke down".into(),
-            })
+            match task.await {
+                Ok(Err(e)) if e.is::<Again>() => {
+                    again(Duration::from_millis(100));
+                    None
+                }
+                Ok(Ok(())) => Some("Game mode has ended".into()),
+                Ok(Err(e)) => Some(format!("{e:#}")),
+                Err(_) => Some("Game mode broke down".into()),
+            }
         } else if self.task.is_some() {
             None
-        } else if let Some(Ok((at, ticket))) = answer {
-            self.task = Some(tokio::spawn(play(at, ticket, pane.clone(), session.sound)));
-            None
-        } else if let Some(Err(e)) = answer {
-            Some(format!("{e:#}"))
         } else {
-            let late = since.elapsed() > PATIENCE;
-            late.then(|| "The other computer does not offer game mode".into())
+            match answer {
+                Some(Ok(Answer::Ticket(ticket))) => {
+                    let mut way = None;
+                    if ticket.port == 0
+                        && let Some((pipe, packets)) = session.game_pipe()
+                    {
+                        way = Some(pipe);
+                        self.packets = Some(packets);
+                    }
+                    pane.beside.store(ticket.beside, Relaxed);
+                    let sound = session.sound && !ticket.beside;
+                    let play = play(session.peer, ticket, way, pane.clone(), sound);
+                    self.task = Some(tokio::spawn(play));
+                    None
+                }
+                Some(Ok(Answer::Later)) => {
+                    again(Duration::from_secs(1));
+                    None
+                }
+                Some(Err(e)) => Some(format!("{e:#}")),
+                _ => (since.elapsed() > PATIENCE)
+                    .then(|| "The other computer does not offer game mode".into()),
+            }
         };
         if ended.is_some() {
+            self.auto.failed();
             self.leave(session).await?;
-        } else if !self.paused && pane.shown.load(Relaxed) {
-            self.paused = true;
-            session.pause(true).await?;
+        } else {
+            // A session of Windows would stop drawing, and there would be nothing to film.
+            let quiet = pane.shown.load(Relaxed) && !pane.beside.load(Relaxed);
+            if quiet != self.paused {
+                self.paused = quiet;
+                session.pause(quiet).await?;
+            }
         }
-        Ok(ended)
+        Ok(ended.map(Wish::Tell))
     }
 
     async fn leave(&mut self, session: &mut Session) -> Result<()> {
@@ -92,6 +159,7 @@ impl Visit {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        self.packets = None;
         if std::mem::take(&mut self.paused) {
             session.pause(false).await?;
         }
@@ -105,68 +173,4 @@ impl Drop for Visit {
             task.abort();
         }
     }
-}
-
-/// Closes the connection however `play` ends, so that the host lets go of
-/// everything at once.
-struct Leave(Arc<Line>, Arc<Pane>);
-impl Drop for Leave {
-    fn drop(&mut self) {
-        self.0.close();
-        *self.1.line.lock().unwrap() = None;
-    }
-}
-
-/// Until one of the two sides ends it.
-async fn play(at: IpAddr, ticket: Ticket, pane: Arc<Pane>, sound: bool) -> Result<()> {
-    let connection = enter(at, &ticket).await?;
-    let line = Arc::new(Line::new(connection.clone()));
-    let _leave = Leave(line.clone(), pane.clone());
-    // The picture matters more: no speakers here is no reason to stop.
-    let speaker = sound.then(|| Speaker::start().ok()).flatten();
-    line.say([Word::Sound(speaker.is_some())]);
-    *pane.line.lock().unwrap() = Some(line.clone());
-    pads::start(line.clone(), pane.clone());
-    let (sink, pictures) = channel(8);
-    *pane.pictures.lock().unwrap() = Some(sink.downgrade());
-    let help = Arc::default();
-    let (asks, onto) = (Arc::clone(&help), pane.clone());
-    // Ends by itself when `sink` is gone.
-    let player = tokio::task::spawn_blocking(move || {
-        let window = (onto.window != 0).then_some(HWND(onto.window as *mut _));
-        Player::new(window)?.play(pictures, &asks, &mut Onto(onto))
-    });
-    let measure = async {
-        loop {
-            *pane.rtt.lock().unwrap() = connection.rtt();
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    };
-    let other = |packet: &[u8]| {
-        if packet.first() != Some(&SOUND) {
-            line.hear(packet)
-                .into_iter()
-                .for_each(|word| pane.told(word));
-        } else if let Some(speaker) = &speaker {
-            speaker.hear(packet);
-        }
-    };
-    let seen = view(connection.clone(), sink, help, other);
-    let result = tokio::select! {
-        played = player => played.context("The player broke down")?,
-        seen = seen => seen,
-        () = measure => Ok(()),
-        // `view` reports why.
-        () = async { line.run().await; pending().await } => Ok(()),
-    };
-    result.map_err(|e| match e.downcast_ref() {
-        Some(ConnectionError::ApplicationClosed(end)) if !end.reason.is_empty() => {
-            anyhow!(
-                "Game mode has ended: {}",
-                String::from_utf8_lossy(&end.reason)
-            )
-        }
-        Some(ConnectionError::TimedOut) => anyhow!("Game mode lost the connection"),
-        _ => e,
-    })
 }

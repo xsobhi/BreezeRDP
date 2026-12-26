@@ -1,7 +1,7 @@
 //! Who gets in, with real sockets.
 use crate::game::{
     quic::{Door, enter},
-    wire::Ticket,
+    ticket::Ticket,
 };
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::{

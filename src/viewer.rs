@@ -4,6 +4,7 @@ use crate::{
     flow::{self, Order},
     monitors::Want,
     scene::{Scene, Shared},
+    udp,
 };
 use anyhow::Result;
 use ironrdp_input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
@@ -207,7 +208,7 @@ fn interrupted(error: &anyhow::Error) -> bool {
 /// UDP died under the desktop. Either end can notice first, and a server that
 /// does closes TCP as well.
 pub fn lost_udp(over_udp: bool, error: &anyhow::Error) -> bool {
-    error.is::<crate::udp::Lost>() || over_udp && interrupted(error)
+    error.is::<udp::Lost>() || over_udp && interrupted(error)
 }
 
 #[cfg(windows)]
@@ -219,6 +220,20 @@ use crate::{
 // Linux and macOS. Those keep a normal window.
 #[cfg(not(windows))]
 struct Screen;
+impl Screen {
+    /// No desktop for a while: no picture, no full screen. True: it was on.
+    fn clear(
+        &mut self,
+        #[cfg_attr(not(windows), allow(unused_variables))] window: &Window,
+    ) -> bool {
+        #[cfg(windows)]
+        crate::surface::set(crate::native::handle(), None);
+        #[cfg(windows)]
+        return self.leave(window);
+        #[cfg(not(windows))]
+        false
+    }
+}
 
 pub async fn open(
     mut options: Options,
@@ -229,6 +244,8 @@ pub async fn open(
     #[cfg(windows)]
     crate::fullscreen::prepare();
     let profile = options.profile;
+    let address = crate::trust::address(&options.host, options.port);
+    options.udp &= !udp::avoided(&address);
     // Kept for the whole session: a lost UDP channel means signing in again.
     let secret = Zeroizing::new(std::mem::take(&mut options.password));
     let mut template = options.clone();
@@ -250,14 +267,16 @@ pub async fn open(
     )?;
     window.set_target_fps(0);
     #[cfg(windows)]
+    let _nothing_after_the_window = crate::surface::Shown;
+    #[cfg(windows)]
     crate::fullscreen::place(
         &mut window,
         (session.image.width().into(), session.image.height().into()),
     );
     let mut input = Input::new(&mut window);
-    let mut attempts = 0u32;
+    let (mut attempts, mut resumed) = (0u32, false);
     loop {
-        let resumed = attempts > 0;
+        let began = Instant::now();
         let shown = show(
             &mut window,
             &mut input,
@@ -270,6 +289,11 @@ pub async fn open(
         let (Err(failure), over_udp) = Box::pin(shown).await else {
             return Ok(());
         };
+        resumed = true;
+        // Three tries for one loss, not for a long session.
+        if began.elapsed() > Duration::from_secs(60) {
+            attempts = 0;
+        }
         let lost_udp = template.udp && lost_udp(over_udp, &failure);
         let again = lost_udp || reconnect && interrupted(&failure);
         if !window.is_open() || !again || attempts >= 3 {
@@ -277,28 +301,40 @@ pub async fn open(
         }
         // A line that loses UDP once gets TCP alone from here on.
         template.udp &= !lost_udp;
-        // The title bar shows how it goes, and the keyboard is free.
-        #[cfg(windows)]
-        let was_full = screen.leave(&window);
+        template.size = Some(window.get_size());
+        eprintln!("{failure:#}");
+        // While the title bar shows how it goes the keyboard is free. Only
+        // the change to TCP is quick enough to keep the picture meanwhile.
+        let (mut quick, since) = (lost_udp, Instant::now());
+        let mut was_full = !quick && screen.clear(&window);
         loop {
             attempts += 1;
+            let wait = if quick { 0 } else { 1 << attempts };
             window.set_title(&format!("BreezeRDP    Reconnecting {attempts}/3"));
             eprintln!("Reconnecting {attempts}/3");
             let mut target = template.clone();
             target.password = secret.to_string();
             // On its own, because dragging the window stops this loop.
             let mut next = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(1 << attempts)).await;
+                tokio::time::sleep(Duration::from_secs(wait)).await;
                 client::connect(target).await
             });
             let result = loop {
                 tokio::select! {
                     r=&mut next=>break r?,
                     _=tokio::time::sleep(Duration::from_millis(32))=>{
+                        if quick && since.elapsed() > Duration::from_secs(4) {
+                            quick = false;
+                            was_full = screen.clear(&window);
+                        }
                         #[cfg(windows)]
                         window.update();
                         #[cfg(not(windows))]
-                        window.update_with_buffer(&[0x102436; 64],8,8)?;
+                        if quick {
+                            window.update();
+                        } else {
+                            window.update_with_buffer(&[0x102436; 64],8,8)?;
+                        }
                         if !window.is_open() {
                             next.abort();
                             return Ok(());
@@ -310,15 +346,23 @@ pub async fn open(
                 Ok(new_session) => {
                     window.set_title("BreezeRDP");
                     session = new_session;
-                    #[cfg(windows)]
+                    // Not where the whole line was gone.
+                    if quick && let Err(e) = udp::avoid(&address, &format!("{failure:#}")) {
+                        eprintln!("{e:#}");
+                    }
                     if was_full {
+                        #[cfg(windows)]
                         screen.enter(&window);
                     }
                     break;
                 }
                 // Retry a failed socket open only. A peer that rejects TLS
                 // or authentication must never be given a second attempt.
-                Err(e) if attempts < 3 && e.is::<client::SocketOpen>() => continue,
+                Err(e) if attempts < 3 && e.is::<client::SocketOpen>() => {
+                    if std::mem::take(&mut quick) {
+                        was_full = screen.clear(&window);
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -357,8 +401,6 @@ async fn show(
     );
     // Its end also closes the channel for orders, which ends the connection.
     let looked = looked.await;
-    #[cfg(windows)]
-    crate::surface::set(crate::native::handle(), None);
     match (looked, connection.await) {
         (Ok(()), Ok(ended)) => ended,
         (Err(error), _) => (Err(error), false),
@@ -438,7 +480,7 @@ async fn look(
             let changed = false;
             let events = std::mem::take(&mut events);
             #[cfg(windows)]
-            if let Some(game) = game.as_mut().filter(|_| playing) {
+            if let Some(game) = game.as_mut().filter(|g| g.runs()) {
                 game.input(&events, active, changed);
             }
             // The connection may just have ended. The loop sees it next time.
@@ -513,7 +555,7 @@ async fn look(
         }
     }
     #[cfg(windows)]
-    if game.is_some() {
+    if game.is_some_and(|game| game.chosen) {
         // After signing in again it goes on.
         crate::native::GAME.set(true);
     }
@@ -529,10 +571,18 @@ fn play(
     orders: &UnboundedSender<Order>,
     size: (usize, usize),
 ) {
-    if crate::native::GAME.take() {
+    let itself = shared.game.lock().unwrap().take();
+    let chosen = crate::native::GAME.take();
+    let want = match game {
+        _ if chosen => Some(game.is_none()),
+        None => itself.filter(|on| *on),
+        Some(game) => itself.filter(|on| !on && !game.chosen),
+    };
+    if let Some(on) = want {
+        *game = None;
         let mut notice = "Game mode is off".into();
-        if game.take().is_none() {
-            match Game::open(crate::native::handle()) {
+        if on {
+            match Game::open(crate::native::handle(), chosen) {
                 Ok(new) => {
                     notice = "Game mode is starting. Ctrl+Alt+Home ends it.".into();
                     *game = Some(new);
@@ -541,7 +591,8 @@ fn play(
             }
         }
         shared.frame().notice = Some(notice);
-        let _ = orders.send(Order::Game(game.as_ref().map(|g| g.pane.clone())));
+        let pane = game.as_ref().map(|g| g.pane.clone());
+        let _ = orders.send(Order::Game(pane, chosen));
     }
     if let Some(on) = game {
         if let Some(notice) = on.notice() {
@@ -635,4 +686,40 @@ fn input_keeps_order_and_whole_wheel_steps() {
     assert_eq!(steps(run(&[Event::Wheel(true, -50); 2])), 0);
     assert_eq!(steps(run(&[Event::Wheel(true, -50)])), 1);
     assert_eq!(steps(run(&[Event::Wheel(true, 390)])), 3);
+}
+
+/// AltGr on a keyboard that has it: Windows itself puts a left Ctrl before the
+/// right Alt, and its own client passes on both. [MS-RDPBCGR] 2.2.8.1.2.2.1:
+/// the right Alt has the code of the left one and the extended flag.
+#[test]
+fn altgr_goes_out_as_left_ctrl_and_right_alt() {
+    use ironrdp_pdu::input::fast_path::{FastPathInputEvent::KeyboardEvent, KeyboardFlags};
+    let mut input = Input {
+        #[cfg(not(windows))]
+        keys: Keys::default(),
+        inside: false,
+        wheel: [0; 2],
+    };
+    let keys = [
+        (0x1d, true),
+        (0xe038, true),
+        (0x10, true),
+        (0x10, false),
+        (0x1d, false),
+        (0xe038, false),
+    ];
+    let events = keys.map(|(code, down)| Event::Key(code, down)).to_vec();
+    let sent = ironrdp_input::Database::new().apply(input.translate(events, (9, 9), (9, 9)));
+    let (up, more) = (KeyboardFlags::RELEASE, KeyboardFlags::EXTENDED);
+    assert_eq!(
+        sent.to_vec(),
+        [
+            KeyboardEvent(KeyboardFlags::empty(), 0x1d),
+            KeyboardEvent(more, 0x38),
+            KeyboardEvent(KeyboardFlags::empty(), 0x10),
+            KeyboardEvent(up, 0x10),
+            KeyboardEvent(up, 0x1d),
+            KeyboardEvent(up | more, 0x38),
+        ]
+    );
 }

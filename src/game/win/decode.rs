@@ -1,16 +1,17 @@
-//! H.264 to a picture, on the graphics card if it can, with Windows' decoder.
+//! Video to a picture, on the graphics card if it can, with Windows' decoder.
 use super::{
     gpu::{Gpu, region},
+    list,
     media::{self, Output, Share, two},
     nv12::Nv12,
 };
+use crate::game::Codec;
 use anyhow::{Context as _, Result, bail, ensure};
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Graphics::{Direct3D11::*, Dxgi::Common::DXGI_FORMAT_NV12},
         Media::MediaFoundation::*,
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
     },
     core::Interface as _,
 };
@@ -20,6 +21,7 @@ const PATIENCE: Duration = Duration::from_millis(100);
 
 pub struct Decoder {
     transform: IMFTransform,
+    pub codec: Codec,
     /// The card decodes.
     pub card: bool,
     /// Bytes per line and lines of its pictures in memory, with the filling.
@@ -29,18 +31,17 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn new(gpu: &Gpu) -> Result<Self> {
-        let mut decoder = Self::make(gpu, gpu.real());
+    pub fn new(gpu: &Gpu, codec: Codec) -> Result<Self> {
+        let mut decoder = Self::make(gpu, codec, gpu.real());
         if gpu.real() && decoder.is_err() {
-            decoder = Self::make(gpu, false);
+            decoder = Self::make(gpu, codec, false);
         }
         decoder
     }
 
-    fn make(gpu: &Gpu, card: bool) -> Result<Self> {
+    fn make(gpu: &Gpu, codec: Codec, card: bool) -> Result<Self> {
         unsafe {
-            let transform: IMFTransform =
-                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+            let transform = list::decoder(codec)?;
             let about = transform.GetAttributes()?;
             about.SetUINT32(&MF_LOW_LATENCY, 1)?;
             if card {
@@ -51,11 +52,12 @@ impl Decoder {
                     let _ = output.SetUINT32(&MF_SA_D3D11_BINDFLAGS, use_as.0 as u32);
                 }
             }
-            let input = media::video(&MFVideoFormat_H264)?;
+            let input = media::video(&list::format(codec))?;
             input.SetUINT64(&MF_MT_FRAME_SIZE, two(1920, 1080))?;
             transform.SetInputType(0, &input, 0)?;
             let mut decoder = Self {
                 transform,
+                codec,
                 card,
                 layout: (0, 0),
                 staging: None,

@@ -95,7 +95,7 @@ async fn what_the_hands_do_arrives_in_a_window() {
         (before.0 - x).abs() < 2 && (before.1 - y).abs() < 2,
         "{before:?}"
     );
-    let mut game = Game::open(native::handle()).unwrap();
+    let mut game = Game::open(native::handle(), true).unwrap();
     *game.pane.line.lock().unwrap() = Some(viewer);
     game.step((800, 600), (1600, 1200), None);
     game.input(&[], true, false);

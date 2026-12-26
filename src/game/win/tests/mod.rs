@@ -17,13 +17,13 @@ use super::{
     nv12::{Nv12, target, view, whole},
     pattern::{Pattern, Reader},
 };
-use crate::game::size::Size;
+use crate::game::{Codec, size::Size};
 use windows::Win32::{
     Graphics::{
         Direct3D11::*,
         Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM},
     },
-    Media::MediaFoundation::{IMFActivate, MFVideoFormat_H264},
+    Media::MediaFoundation::IMFActivate,
 };
 
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -33,9 +33,9 @@ const FULL: Size = Size {
     fps: 60,
 };
 
-fn encoder(gpu: &Gpu) -> IMFActivate {
-    let found = list::encoders(gpu.real().then_some(gpu), &MFVideoFormat_H264).unwrap();
-    found.into_iter().next().unwrap()
+fn encoder(gpu: &Gpu) -> (Codec, IMFActivate) {
+    let found = list::encoders(gpu.real().then_some(gpu), Codec::H264).unwrap();
+    (Codec::H264, found.into_iter().next().unwrap())
 }
 
 /// Smooth colours with a sharp square that moves.
@@ -91,7 +91,7 @@ fn colours_survive_the_whole_way() {
         let there = Nv12::new(&gpu, (width, height)).unwrap();
         let back = Nv12::new(&gpu, (width, height)).unwrap();
         let mut encoder = Encoder::new(&gpu, &encoder(&gpu), size, 20_000_000).unwrap();
-        let mut decoder = Decoder::new(&gpu).unwrap();
+        let mut decoder = Decoder::new(&gpu, Codec::H264).unwrap();
         for number in 0..12 {
             let picture = paint(full, number);
             unsafe {

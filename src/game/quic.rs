@@ -1,15 +1,11 @@
 //! The encrypted connection. The host's port gives no answer at all to anybody
 //! who does not hold a ticket: not a refusal, not a protocol version, nothing.
-use super::{
-    key::Tickets,
-    quiet::Quiet,
-    wire::{PROTOCOL, Ticket},
-};
+use super::{key::Tickets, open::Open, quiet::Quiet, ticket::Ticket, wire::PROTOCOL};
 use crate::auth;
 use anyhow::{Context as _, Result, ensure};
 use quinn::{
     AckFrequencyConfig, AsyncUdpSocket, ClientConfig, Connection, ConnectionId, Endpoint,
-    EndpointConfig, Runtime, ServerConfig, TokioRuntime, TransportConfig, VarInt, congestion,
+    EndpointConfig, Runtime, ServerConfig, TokioRuntime, TransportConfig, VarInt,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
     rustls::pki_types::{CertificateDer, PrivateKeyDer},
     udp,
@@ -17,7 +13,6 @@ use quinn::{
 use quinn_proto::HashedConnectionIdGenerator;
 use sha2::{Digest, Sha256};
 use std::{
-    any::Any,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
@@ -26,35 +21,6 @@ use tokio::time::timeout;
 
 const PATIENCE: Duration = Duration::from_secs(5);
 const WELCOME: u8 = 1;
-
-/// `rate` follows the line, by arrival times. QUIC's own window would halve on a
-/// single lost packet and leave pictures waiting in its queue.
-#[derive(Clone)]
-struct Open;
-
-impl congestion::Controller for Open {
-    fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
-    fn on_mtu_update(&mut self, _: u16) {}
-    fn window(&self) -> u64 {
-        self.initial_window()
-    }
-    fn clone_box(&self) -> Box<dyn congestion::Controller> {
-        Box::new(Self)
-    }
-    /// Above what quinn spaces out: `Sender` does that.
-    fn initial_window(&self) -> u64 {
-        1 << 40
-    }
-    fn into_any(self: Box<Self>) -> Box<dyn Any> {
-        self
-    }
-}
-
-impl congestion::ControllerFactory for Open {
-    fn build(self: Arc<Self>, _: Instant, _: u16) -> Box<dyn congestion::Controller> {
-        Box::new(Self)
-    }
-}
 
 fn transport() -> Result<Arc<TransportConfig>> {
     // Every second packet by default: a thousand answers a second for nothing.
@@ -97,6 +63,15 @@ impl Door {
         cert: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
     ) -> Result<Self> {
+        Self::over(socket(at)?, cert, key)
+    }
+
+    /// The same on something that is like a socket.
+    pub fn over(
+        socket: Arc<dyn AsyncUdpSocket>,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self> {
         let pin = Sha256::digest(&cert).into();
         let mut tls = auth::server_config(cert, key)?;
         tls.alpn_protocols = vec![PROTOCOL.into()];
@@ -107,7 +82,7 @@ impl Door {
         let mut ids = EndpointConfig::default();
         ids.cid_generator(move || Box::new(HashedConnectionIdGenerator::from_key(make)));
         let quiet = Quiet {
-            socket: socket(at)?,
+            socket,
             tickets: tickets.clone(),
             make,
         };
@@ -164,6 +139,22 @@ impl Door {
 
 /// Opens game mode on the computer the session is signed in to.
 pub async fn enter(host: IpAddr, ticket: &Ticket) -> Result<Connection> {
+    let any: IpAddr = match host {
+        IpAddr::V4(_) => [0; 4].into(),
+        IpAddr::V6(_) => [0; 16].into(),
+    };
+    let at = SocketAddr::new(host, ticket.port);
+    enter_over(socket((any, 0).into())?, at, ticket)
+        .await
+        .context("Game mode: no answer. A firewall may block UDP.")
+}
+
+/// The same on something that is like a socket.
+pub async fn enter_over(
+    socket: Arc<dyn AsyncUdpSocket>,
+    at: SocketAddr,
+    ticket: &Ticket,
+) -> Result<Connection> {
     let mut tls = auth::pinned(ticket.pin)?;
     tls.alpn_protocols = vec![PROTOCOL.into()];
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
@@ -171,17 +162,12 @@ pub async fn enter(host: IpAddr, ticket: &Ticket) -> Result<Connection> {
     config
         .transport_config(transport()?)
         .initial_dst_cid_provider(Arc::new(move || knock));
-    let any: IpAddr = match host {
-        IpAddr::V4(_) => [0; 4].into(),
-        IpAddr::V6(_) => [0; 16].into(),
-    };
     let endpoint = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
         None,
-        socket((any, 0).into())?,
+        socket,
         Arc::new(TokioRuntime),
     )?;
-    let at = SocketAddr::new(host, ticket.port);
     let sign_in = async {
         // The name is not looked at: the certificate itself is known.
         let connection = endpoint.connect_with(config, at, "breezerdp")?.await?;
@@ -192,7 +178,5 @@ pub async fn enter(host: IpAddr, ticket: &Ticket) -> Result<Connection> {
         ensure!(answer == [WELCOME], "Unexpected answer");
         anyhow::Ok(connection)
     };
-    timeout(PATIENCE, sign_in)
-        .await
-        .context("Game mode: no answer. A firewall may block UDP.")?
+    timeout(PATIENCE, sign_in).await.context("No answer")?
 }

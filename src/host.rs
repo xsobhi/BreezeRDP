@@ -126,11 +126,13 @@ pub async fn connection(
     let bytes = display.bytes.clone();
     let metrics = display.metrics.clone();
     let socket = Meter(stream, display.bytes.clone());
-    let gate = display.camera(may_control).map(|camera| Gate {
-        at: addr,
-        cert: identity.cert.clone(),
-        key: identity.private.clone(),
-        camera,
+    let gate = (display.camera(may_control)).map(|camera| {
+        Gate::after(
+            addr,
+            identity.cert.clone(),
+            identity.private.clone(),
+            camera,
+        )
     });
     let server = RdpServer::builder()
         .with_addr(addr)

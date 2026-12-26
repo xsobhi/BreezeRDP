@@ -1,7 +1,7 @@
 use crate::{
     Profile, auth,
     clipboard::Clipboard,
-    game::{Ask, Ticket},
+    game::{Answer, Ask, Pipe},
     late::Late,
     monitors::{self, Want},
     pictures::{self, Pictures},
@@ -40,8 +40,8 @@ use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, DrawingOrdersConfig, image::DecodedImage,
 };
 use ironrdp_tokio::{self as rdp, FramedWrite, TokioFramed, reqwest::ReqwestNetworkClient};
-use std::{collections::VecDeque, net::IpAddr, time::Duration};
-use tokio::{net::TcpStream, time::timeout};
+use std::{collections::VecDeque, net::IpAddr, sync::Arc, time::Duration};
+use tokio::{net::TcpStream, sync::mpsc::Receiver, time::timeout};
 use tokio_rustls::{client::TlsStream, rustls::pki_types::ServerName};
 
 #[derive(Clone)]
@@ -52,6 +52,8 @@ pub struct Options {
     pub domain: Option<String>,
     pub pin: Option<[u8; 32]>,
     pub profile: Profile,
+    /// Of the desktop at first. None: what suits this screen.
+    pub size: Option<(usize, usize)>,
     pub password: String,
     /// Offer the computer to send the desktop over UDP.
     pub udp: bool,
@@ -72,10 +74,11 @@ impl Options {
     }
 }
 
-fn first_size(profile: Profile) -> conn::DesktopSize {
+fn first_size(profile: Profile, window: Option<(usize, usize)>) -> conn::DesktopSize {
     #[cfg(windows)]
+    let window = window.or_else(crate::native::work_area);
     if let Some((width, height)) =
-        crate::native::work_area().and_then(|area| crate::viewer::requested_size(area, profile))
+        window.and_then(|area| crate::viewer::requested_size(area, profile))
     {
         return conn::DesktopSize {
             width: width as u16,
@@ -178,7 +181,7 @@ fn config(opts: Options) -> Result<conn::Config> {
     let (connection_type, performance_flags) = experience(opts.profile);
     let codecs = client_codecs_capabilities(&[]).map_err(anyhow::Error::msg)?;
     Ok(conn::Config {
-        desktop_size: first_size(opts.profile),
+        desktop_size: first_size(opts.profile, opts.size),
         monitor_layout: None,
         desktop_scale_factor: 0,
         desktop_physical_size: None,
@@ -248,6 +251,11 @@ fn config(opts: Options) -> Result<conn::Config> {
     })
 }
 
+/// Whether a packet ends with RDPGFX_FRAME_ACKNOWLEDGE_PDU (MS-RDPEGFX 2.2.2.13).
+fn says_drawn(packet: &[u8]) -> bool {
+    (packet.last_chunk::<20>()).is_some_and(|pdu| pdu[..8] == [13, 0, 0, 0, 20, 0, 0, 0])
+}
+
 fn framebuffer(size: conn::DesktopSize) -> Result<DecodedImage> {
     ensure!(
         size.width > 0
@@ -273,7 +281,7 @@ impl std::fmt::Display for SocketOpen {
 }
 
 pub struct Session {
-    peer: IpAddr,
+    pub peer: IpAddr,
     activation: conn::connection_activation::ConnectionActivationFactory,
     refresh: bool,
     suppress: bool,
@@ -283,6 +291,8 @@ pub struct Session {
     udp: udp::Channel,
     /// Answers on their way out over UDP.
     replies: Vec<TunnelMessage>,
+    /// "This picture is drawn", kept back so that the server draws no more.
+    held: Option<Vec<Vec<u8>>>,
     input: Database,
     late: Late,
     pub image: DecodedImage,
@@ -403,6 +413,7 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
             domain: None,
             pin: None,
             profile: Profile::Slow,
+            size: None,
             password: String::new(),
             udp: false,
             clipboard: false,
@@ -685,6 +696,7 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         early: VecDeque::new(),
         udp,
         replies: Vec::new(),
+        held: None,
         image,
         input: Database::new(),
         late: Late::default(),
@@ -807,8 +819,7 @@ impl Session {
                     .map(ActiveStageOutput::ResponseFrame)
                     .collect())
             }
-            udp::Event::Data(data, reply) => {
-                self.replies.extend(reply);
+            udp::Event::Data(data) => {
                 if data.is_empty() {
                     Ok(Vec::new())
                 } else if self.stage.reliable_udp_dvc_tunnel_in_use() {
@@ -818,10 +829,10 @@ impl Session {
                     Ok(Vec::new())
                 }
             }
-            udp::Event::Closed if self.stage.reliable_udp_dvc_tunnel_in_use() => {
-                Err(udp::Lost.into())
+            udp::Event::Closed(why) if self.stage.reliable_udp_dvc_tunnel_in_use() => {
+                Err(udp::Lost(why).into())
             }
-            udp::Event::Closed => {
+            udp::Event::Closed(_) => {
                 self.stage.disable_reliable_udp_dvc_tunnel()?;
                 Ok(Vec::new())
             }
@@ -833,7 +844,7 @@ impl Session {
         let (batch, outputs) = self
             .stage
             .process_dvc_tunnel(&mut self.image, udp, data)
-            .context(udp::Lost)?;
+            .map_err(|e| udp::Lost(format!("{:#}", anyhow::Error::from(e))))?;
         for message in batch.into_messages() {
             self.replies.push(message.encode_unframed_pdu()?.into());
         }
@@ -844,9 +855,11 @@ impl Session {
         if self.replies.is_empty() {
             return Ok(());
         }
-        let sender = self.udp.sender().context(udp::Lost)?;
+        let sender = self.udp.sender();
+        let sender = sender.ok_or_else(|| udp::Lost("closed".into()))?;
         for message in self.replies.drain(..) {
-            sender.send_message(message).await.context(udp::Lost)?;
+            let sent = sender.send_message(message).await;
+            sent.map_err(|e| udp::Lost(format!("send: {e}")))?;
         }
         Ok(())
     }
@@ -873,6 +886,10 @@ impl Session {
         for output in outputs {
             match output {
                 ActiveStageOutput::ResponseFrame(data) => {
+                    if let Some(held) = self.held.as_mut().filter(|_| says_drawn(&data)) {
+                        held.push(data);
+                        continue;
+                    }
                     let clipboard = self.clipboard.as_mut();
                     if !clipboard.is_some_and(|c| c.queue().takes(&data)) {
                         self.socket.write_all(&data).await?;
@@ -997,22 +1014,26 @@ impl Session {
         Ok(true)
     }
 
-    /// Ask for game mode. False: the other computer does not offer it.
-    pub async fn ask_game(&mut self) -> Result<bool> {
+    /// Say something to the other computer about game mode. False: it does not
+    /// offer that.
+    pub async fn say_game(&mut self, message: impl Into<Vec<u8>>) -> Result<bool> {
         let ask = self.stage.get_dvc_mut::<Ask>();
-        let Some(question) = ask.and_then(|mut a| a.processor_mut().question()) else {
+        let Some(message) = ask.and_then(|mut a| a.processor_mut().say(message.into())) else {
             return Ok(false);
         };
-        self.send_channel(question?).await?;
+        self.send_channel(message?).await?;
         Ok(true)
     }
 
-    /// The answer to that, once: whom to call, and with which ticket.
-    pub fn game_ticket(&mut self) -> Option<Result<(IpAddr, Ticket)>> {
-        let answer = (self.stage.get_dvc_mut::<Ask>())?
-            .processor_mut()
-            .ticket()?;
-        Some(answer.map(|ticket| (self.peer, ticket)))
+    /// What it answers.
+    pub fn game_answer(&mut self) -> Option<Result<Answer>> {
+        (self.stage.get_dvc_mut::<Ask>())?.processor_mut().answer()
+    }
+
+    /// For game mode through this connection. The second one returns what to
+    /// `say_game`.
+    pub fn game_pipe(&mut self) -> Option<(Arc<Pipe>, Receiver<Vec<u8>>)> {
+        Some((self.stage.get_dvc_mut::<Ask>())?.processor_mut().pipe())
     }
 
     /// While something else shows the desktop, the computer need not send it.
@@ -1021,6 +1042,19 @@ impl Session {
             let all = (self.image.width(), self.image.height());
             let packet = self.stage.encode_suppress_output((!pause).then_some(all))?;
             self.socket.write_all(&packet).await?;
+        }
+        Ok(())
+    }
+
+    /// The same for a server that must go on drawing: it only sends nothing.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn hold(&mut self, hold: bool) -> Result<()> {
+        if hold {
+            self.held.get_or_insert_default();
+        } else {
+            for packet in self.held.take().unwrap_or_default() {
+                self.socket.write_all(&packet).await?;
+            }
         }
         Ok(())
     }
@@ -1103,6 +1137,7 @@ mod tests {
             domain: None,
             pin: None,
             profile: Profile::Slow,
+            size: None,
             password: "secret".into(),
             udp: true,
             clipboard: false,

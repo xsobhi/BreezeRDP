@@ -4,11 +4,11 @@ use super::{
     gpu::{self, Gpu},
     list, media, screen,
 };
+use crate::game::Codec;
 use std::fmt::Write as _;
 use windows::{
     Win32::{
         Graphics::Dxgi::IDXGIDevice,
-        Media::MediaFoundation::{MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC},
         System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
     },
     core::{Interface as _, w},
@@ -35,19 +35,15 @@ fn build() -> String {
 }
 
 fn encoders(out: &mut String, gpu: Option<&Gpu>) {
-    for (name, format) in [
-        ("H.264", MFVideoFormat_H264),
-        ("HEVC", MFVideoFormat_HEVC),
-        ("AV1", MFVideoFormat_AV1),
-    ] {
-        let found = list::encoders(gpu, &format).unwrap_or_default();
+    for codec in Codec::ALL {
+        let found = list::encoders(gpu, codec).unwrap_or_default();
         let names: Vec<_> = found.iter().map(list::name).collect();
         let names = if names.is_empty() {
             "none".into()
         } else {
             names.join(", ")
         };
-        let _ = writeln!(out, "  {name} encoder: {names}");
+        let _ = writeln!(out, "  {} encoder: {names}", codec.name());
     }
 }
 
@@ -89,12 +85,14 @@ pub fn text() -> String {
             let _ = writeln!(out, "  screen: {width}x{height}");
         }
         encoders(&mut out, Some(&gpu));
-        let decoder = match Decoder::new(&gpu) {
-            Ok(decoder) if decoder.card => "on the card".into(),
-            Ok(_) => "on the processor".into(),
-            Err(e) => format!("{e:#}"),
-        };
-        let _ = writeln!(out, "  H.264 decoder: {decoder}");
+        for codec in Codec::ALL {
+            let decoder = match Decoder::new(&gpu, codec) {
+                Ok(decoder) if decoder.card => "on the card".into(),
+                Ok(_) => "on the processor".into(),
+                Err(e) => format!("{e:#}"),
+            };
+            let _ = writeln!(out, "  {} decoder: {decoder}", codec.name());
+        }
     }
     if cards.iter().all(gpu::software) {
         out += "\nNo graphics card that programs can use. The processor does everything.\n";

@@ -2,7 +2,7 @@
 //! game mode takes on it. Host and viewer run here at the same time. Shows and
 //! films only a picture of its own, and writes only text.
 use super::{
-    about,
+    about, decoders,
     encoders::Encoders,
     film::{film, plenty},
     gpu::Gpu,
@@ -16,6 +16,7 @@ use super::{
 use crate::{
     auth,
     game::{
+        Codec,
         quic::{Door, enter},
         run::view,
         size::Size,
@@ -40,6 +41,7 @@ pub type Log = Arc<Mutex<Vec<String>>>;
 pub async fn run(
     stand: Option<&Stand>,
     (full, most): (Size, u32),
+    formats: u8,
     through: impl FnOnce(u16) -> u16,
     long: Duration,
     log: Log,
@@ -65,7 +67,7 @@ pub async fn run(
             let painted = Painted::new(&gpu, (full.width, full.height), full.fps)?;
             (gpu, Box::new(painted))
         };
-        let encoders = Encoders::new(&gpu, move |text| log.lock().unwrap().push(text))?;
+        let encoders = Encoders::new(&gpu, formats, move |text| log.lock().unwrap().push(text))?;
         film(
             filming,
             &gpu,
@@ -126,13 +128,23 @@ pub async fn check(file: &Path) -> Result<()> {
         height: (screen.width.min(1920) * screen.height / screen.width) & !1,
         fps: screen.fps.min(60),
     };
-    let mut runs = vec![(small, 20_000_000), (small, 5_000_000)];
+    let mut sizes = vec![(small, 20_000_000), (small, 5_000_000)];
     if screen != small {
-        runs.push((screen, plenty(screen)));
+        sizes.push((screen, plenty(screen)));
     }
-    for (full, most) in runs {
+    let known = decoders::formats();
+    let mut runs: Vec<_> = sizes.iter().map(|size| (Codec::H264, *size)).collect();
+    // Only what the owner of this computer would notice: the usual size and the largest.
+    sizes.remove(1);
+    for codec in [Codec::Hevc, Codec::Av1] {
+        if codec.is_in(known) {
+            runs.extend(sizes.iter().map(|size| (codec, *size)));
+        }
+    }
+    for (codec, (full, most)) in runs {
         let title = format!(
-            "\n{}x{} at {}, {} Mbit/s at most\n",
+            "\n{} {}x{} at {}, {} Mbit/s at most\n",
+            codec.name(),
             full.width,
             full.height,
             full.fps,
@@ -142,6 +154,7 @@ pub async fn check(file: &Path) -> Result<()> {
         let done = run(
             stand.as_ref().ok(),
             (full, most),
+            codec as u8,
             |port| port,
             LONG,
             log.clone(),

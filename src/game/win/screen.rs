@@ -4,11 +4,12 @@ use super::{
     gpu::{self, Gpu, region},
     nv12::{View, view},
 };
-use crate::game::size::Size;
+use crate::game::{camera::Again, size::Size};
 use anyhow::{Context as _, Result, bail, ensure};
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
+        Foundation::E_ACCESSDENIED,
         Graphics::{
             Direct3D11::{D3D11_BIND_SHADER_RESOURCE, ID3D11Texture2D},
             Dxgi::{Common::*, *},
@@ -35,9 +36,15 @@ pub fn outputs(adapter: &IDXGIAdapter1) -> Vec<(IDXGIOutput1, DXGI_OUTPUT_DESC)>
         .collect()
 }
 
+/// Changing the mode takes less. After that it is something else: the lock
+/// screen, a permission prompt, a session that nobody looks at.
+const GONE: Duration = Duration::from_millis(600);
+
 pub struct Screen {
     output: IDXGIOutput1,
     duplication: Option<IDXGIOutputDuplication>,
+    /// Since when there is none.
+    lost: Option<Instant>,
     held: bool,
     /// At the start.
     pub size: Size,
@@ -62,8 +69,10 @@ impl Screen {
     }
 
     fn new(gpu: &Gpu, output: IDXGIOutput1) -> Result<Self> {
-        let duplication = unsafe { output.DuplicateOutput(&gpu.device) }
-            .context("Windows does not let this screen be captured")?;
+        let duplication = match unsafe { output.DuplicateOutput(&gpu.device) } {
+            Err(e) if e.code() == E_ACCESSDENIED => bail!(Again),
+            other => other.context("Windows does not let this screen be captured")?,
+        };
         let about = unsafe { duplication.GetDesc() };
         // shortcut: a screen that stands on its side is refused, add the turn to
         // the shaders when someone plays on one.
@@ -74,19 +83,12 @@ impl Screen {
             ),
             "Game mode does not work on a turned screen yet"
         );
-        let mode = about.ModeDesc;
-        let rate = mode.RefreshRate;
-        let fps = rate.Numerator.div_ceil(rate.Denominator.max(1));
         Ok(Self {
             output,
-            duplication: Some(duplication),
+            lost: None,
             held: false,
-            size: Size {
-                width: mode.Width & !1,
-                height: mode.Height & !1,
-                // Virtual screens may say 0.
-                fps: if fps < 24 { 60 } else { fps.min(240) },
-            },
+            size: size(&duplication),
+            duplication: Some(duplication),
             copy: None,
         })
     }
@@ -119,11 +121,17 @@ impl Source for Screen {
     fn next(&mut self, gpu: &Gpu, wait: Duration) -> Result<Option<Instant>> {
         let Some(duplication) = &self.duplication else {
             // Another mode, a permission prompt or the lock screen: it comes back.
+            let since = *self.lost.get_or_insert_with(Instant::now);
             self.duplication = unsafe { self.output.DuplicateOutput(&gpu.device) }.ok();
             self.held = false;
-            if self.duplication.is_none() {
+            let Some(new) = &self.duplication else {
+                ensure!(since.elapsed() < GONE, Again);
                 std::thread::sleep(wait.max(Duration::from_millis(5)));
-            }
+                return Ok(None);
+            };
+            self.lost = None;
+            // For a screen of another size everything is made anew.
+            ensure!(size(new) == self.size, Again);
             return Ok(None);
         };
         let mut about = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -149,6 +157,18 @@ impl Source for Screen {
         }
         self.take(gpu, &picture.context("No picture")?)?;
         Ok(Some(since(about.LastPresentTime)))
+    }
+}
+
+fn size(duplication: &IDXGIOutputDuplication) -> Size {
+    let mode = unsafe { duplication.GetDesc() }.ModeDesc;
+    let rate = mode.RefreshRate;
+    let fps = rate.Numerator.div_ceil(rate.Denominator.max(1));
+    Size {
+        width: mode.Width & !1,
+        height: mode.Height & !1,
+        // Virtual screens may say 0.
+        fps: if fps < 24 { 60 } else { fps.min(240) },
     }
 }
 

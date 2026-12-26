@@ -139,6 +139,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
         pictures: false,
         pin: Some(if case == Case::WrongPin { [0; 32] } else { pin }),
         profile,
+        size: None,
         password: if case == Case::WrongPassword {
             "incorrect".to_string()
         } else {

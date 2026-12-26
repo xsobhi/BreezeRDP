@@ -274,6 +274,7 @@ pub fn options(port: u16, own: &auth::Identity, udp: bool) -> client::Options {
         domain: None,
         pin: Some(own.pin),
         profile: Profile::Slow,
+        size: None,
         password: "secret".into(),
         udp,
         clipboard: false,
@@ -457,7 +458,7 @@ async fn open(server: &auth::Identity, trusted: &auth::Identity) -> bool {
         headers::{BasicSecurityHeader, BasicSecurityHeaderFlags},
         multitransport::{MultitransportRequestPdu, RequestedProtocol},
     };
-    use ironrdp_rdpeudp_tokio::{TunnelConfig, UdpAcceptConfig, accept_udp};
+    use ironrdp_rdpeudp_tokio::{TunnelConfig, TunnelMessage, UdpAcceptConfig, accept_udp};
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let at = socket.local_addr().unwrap();
     let (request_id, security_cookie) = (7, [9; 16]);
@@ -485,7 +486,35 @@ async fn open(server: &auth::Identity, trusted: &auth::Identity) -> bool {
     let udp::Event::Answer(7, works) = channel.next().await else {
         panic!("No answer");
     };
-    assert_eq!(works, serving.await.unwrap().is_ok());
+    let served = serving.await.unwrap();
+    assert_eq!(works, served.is_ok());
+    if let Ok(mut served) = served {
+        // The server measures the line: question number 5.
+        let ask = TunnelMessage {
+            sub_headers: vec![ironrdp_core::decode(&[6, 0, 5, 0, 1, 0]).unwrap()],
+            data: vec![],
+        };
+        served.send_message(ask).await.unwrap();
+        for wanted in [vec![], vec![1]] {
+            let udp::Event::Data(data) = channel.next().await else {
+                panic!("No data");
+            };
+            assert_eq!(data, wanted);
+            if data.is_empty() {
+                served.send(vec![1]).await.unwrap();
+            }
+        }
+        channel.sender().unwrap().send(vec![2]).await.unwrap();
+        let answer = served.recv_message().await.unwrap();
+        assert_eq!((answer.sub_headers.len(), answer.data), (1, vec![]));
+        assert_eq!(answer.sub_headers[0].data[..2], [5, 0]);
+        // Exactly one answer, although two of us could.
+        let after = served.recv_message().await.unwrap();
+        assert_eq!((after.sub_headers.len(), after.data), (0, vec![2]));
+        served.shutdown().await.unwrap();
+        let ended = timeout(Duration::from_secs(20), channel.next()).await;
+        assert!(matches!(ended, Ok(udp::Event::Closed(_))));
+    }
     works
 }
 

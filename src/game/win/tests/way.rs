@@ -9,6 +9,7 @@ use crate::game::win::{
     painted::Painted,
     seen::result,
 };
+use crate::game::{Codec, camera::Now};
 use crate::{
     client,
     flow::{self, Order},
@@ -42,7 +43,15 @@ async fn video_over_a_bad_line() {
         let log = Log::default();
         let through = |port| relay(line, port);
         let long = Duration::from_secs(4);
-        let seen = run(None, (FULL, 20_000_000), through, long, log.clone()).await;
+        let seen = run(
+            None,
+            (FULL, 20_000_000),
+            Codec::H264 as u8,
+            through,
+            long,
+            log.clone(),
+        )
+        .await;
         let seen = seen.unwrap();
         println!("{line:?} {:?}\n{}", log.lock().unwrap(), result(&seen, 60));
         let known = seen.ways.iter().filter(|(n, _)| n.is_some()).count();
@@ -57,7 +66,7 @@ async fn video_over_a_bad_line() {
 
 /// Films the test picture.
 pub fn camera() -> Camera {
-    Arc::new(|connection| {
+    let film = |connection: quinn::Connection, formats: u8| {
         media::start()?;
         let gpu = Gpu::first()?;
         let mut source = Painted::new(&gpu, (1280, 720), 60)?;
@@ -66,7 +75,7 @@ pub fn camera() -> Camera {
             height: 720,
             fps: 60,
         };
-        let encoders = Encoders::new(&gpu, |text| println!("{text}"))?;
+        let encoders = Encoders::new(&gpu, formats, |text| println!("{text}"))?;
         let zero = Instant::now();
         film(
             connection,
@@ -77,7 +86,14 @@ pub fn camera() -> Camera {
             zero,
             |_| {},
         )
-    })
+    };
+    Camera {
+        film: Arc::new(film),
+        now: || Now {
+            open: true,
+            full: false,
+        },
+    }
 }
 
 /// All of it but the window: sign in, switch game mode on, see pictures, switch it
@@ -92,7 +108,7 @@ async fn from_signing_in_to_a_moving_picture() {
         let person = async {
             for _ in 0..2 {
                 let pane = Arc::new(Pane::default());
-                let _ = orders.send(Order::Game(Some(pane.clone())));
+                let _ = orders.send(Order::Game(Some(pane.clone()), true));
                 let start = Instant::now();
                 while pane.numbers.lock().unwrap().shown() < 10 {
                     let notice = shared.frame().notice.take();
@@ -101,7 +117,7 @@ async fn from_signing_in_to_a_moving_picture() {
                     sleep(Duration::from_millis(20)).await;
                 }
                 println!("{:?}", pane.numbers.lock().unwrap().text(Duration::ZERO));
-                let _ = orders.send(Order::Game(None));
+                let _ = orders.send(Order::Game(None, true));
                 while !pane.over.load(Relaxed) {
                     sleep(Duration::from_millis(20)).await;
                 }

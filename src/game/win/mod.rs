@@ -2,9 +2,11 @@
 //! Without one, Windows does the same steps on the processor.
 mod about;
 mod audio;
+mod channel;
 mod check;
 mod convert;
 mod decode;
+mod decoders;
 mod desk;
 mod encode;
 mod encoders;
@@ -13,11 +15,11 @@ mod film;
 mod game;
 mod gpu;
 mod inject;
-mod kinds;
 mod list;
 mod listen;
 mod media;
 mod mouse;
+mod now;
 mod nv12;
 mod pads;
 mod painted;
@@ -27,12 +29,14 @@ mod play;
 mod plugs;
 mod screen;
 mod seen;
+mod session;
 mod settings;
 mod show;
 mod speak;
 mod stand;
 #[cfg(test)]
 pub mod tests;
+mod together;
 mod visit;
 mod window;
 
@@ -41,5 +45,6 @@ pub use film::camera;
 pub use game::Game;
 pub use mouse::moved;
 pub use pane::Pane;
+pub use session::session;
 pub use show::Label;
-pub use visit::Visit;
+pub use visit::{Visit, Wish};

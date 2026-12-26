@@ -1,14 +1,16 @@
-//! H.264 from the graphics card through Media Foundation, or from Windows'
+//! Video from the graphics card through Media Foundation, or from Windows'
 //! own encoder on the processor. One picture in, its data out, nothing kept back.
 use super::{
     events::Events,
     gpu::Gpu,
-    kinds::kinds,
     media::{self, Output, Share},
     nv12::Nv12,
     settings::Settings,
 };
-use crate::game::size::Size;
+use crate::game::{
+    codec::{Codec, contents},
+    size::Size,
+};
 use anyhow::{Context as _, Result, bail, ensure};
 use windows::{
     Win32::{
@@ -32,7 +34,12 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    pub fn new(gpu: &Gpu, kind: &IMFActivate, size: Size, bitrate: u32) -> Result<Self> {
+    pub fn new(
+        gpu: &Gpu,
+        (codec, kind): &(Codec, IMFActivate),
+        size: Size,
+        bitrate: u32,
+    ) -> Result<Self> {
         unsafe {
             let transform: IMFTransform = kind.ActivateObject().context("It does not start")?;
             let about = transform.GetAttributes().ok();
@@ -49,6 +56,7 @@ impl Encoder {
             let mut encoder = Self {
                 settings: Settings {
                     api: transform.cast()?,
+                    codec: *codec,
                     size,
                     bitrate,
                     refused: Default::default(),
@@ -130,25 +138,7 @@ impl Encoder {
                 media::around(&buffer)
             };
         };
-        let Size { width, height, .. } = self.settings.size;
-        let (width, height) = (width as usize, height as usize);
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe {
-            gpu.context.CopyResource(staging, &picture.texture);
-            gpu.context
-                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let sample = media::sample(width * height * 3 / 2, |to| {
-                for (row, to) in to.chunks_exact_mut(width).enumerate() {
-                    let from = mapped
-                        .pData
-                        .cast::<u8>()
-                        .add(row * mapped.RowPitch as usize);
-                    to.copy_from_slice(std::slice::from_raw_parts(from, width));
-                }
-            });
-            gpu.context.Unmap(staging, 0);
-            sample
-        }
+        picture.read(gpu, staging)
     }
 
     /// The data of this picture, and whether it is a key picture.
@@ -190,12 +180,13 @@ impl Encoder {
     }
 
     fn complete(&self, data: Vec<u8>) -> (Vec<u8>, bool) {
-        let kinds = kinds(&data);
-        let key = kinds.contains(&5);
-        if key && !kinds.contains(&7) {
+        let codec = self.settings.codec;
+        let found = contents(codec, &data);
+        // AV1 begins with a divider, and its encoders bring the settings along.
+        if found.key && !found.settings && codec != Codec::Av1 {
             return ([&self.head[..], &data].concat(), true);
         }
-        (data, key)
+        (data, found.key)
     }
 }
 

@@ -1,8 +1,10 @@
 //! The format on the line, and who may come in.
 use crate::game::{
+    Codec,
     head::Head,
     key::{Tickets, VALID},
-    wire::{Piece, Ticket, ToHost},
+    ticket::Ticket,
+    wire::{Piece, ToHost},
 };
 use std::time::{Duration, Instant};
 
@@ -87,6 +89,7 @@ fn a_ticket_works_once_and_not_for_long() {
 #[test]
 fn what_the_host_says_about_a_picture() {
     let head = Head {
+        codec: Codec::Hevc,
         size: (1920, 1080),
         at: 3,
         waited: Duration::from_micros(1500),
@@ -95,7 +98,7 @@ fn what_the_host_says_about_a_picture() {
         loss: 120,
     };
     let bytes = head.before(&[7, 8, 9]);
-    assert_eq!(bytes[..8], [128, 7, 56, 4, 3, 0, 0, 0]);
+    assert_eq!(bytes[..8], [2, 128, 7, 56, 4, 3, 0, 0]);
     assert_eq!(Head::split(&bytes), Some((head, &[7, 8, 9][..])));
     assert!(Head::split(&bytes[..21]).is_none());
     // Sizes that no decoder or texture should be made for.

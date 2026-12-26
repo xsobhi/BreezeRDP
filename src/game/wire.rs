@@ -1,9 +1,7 @@
 //! Everything game mode puts on the line but the words, which are in `word`, and
 //! the sound, in `sound`. Little endian. A change needs a new `PROTOCOL` name: the
 //! handshake then refuses an older partner instead of misreading it.
-use anyhow::{Context, Result, ensure};
-
-pub const PROTOCOL: &[u8] = b"breeze-game/2";
+pub const PROTOCOL: &[u8] = b"breeze-game/3";
 /// Bytes in front of every piece of a picture.
 pub const PIECE_HEAD: usize = 17;
 
@@ -158,42 +156,6 @@ impl ToHost {
                 good: (picture != u32::MAX).then_some(picture),
             },
             _ => return None,
-        })
-    }
-}
-
-/// What the signed-in session hands the viewer so that it may open game mode.
-/// Holds a secret: no Debug, and never logged.
-#[derive(Clone, PartialEq)]
-pub struct Ticket {
-    pub port: u16,
-    /// Seen by anybody on the line: only tells the host that the packet is expected.
-    pub knock: [u8; 16],
-    /// Shown to the host inside the encrypted connection, once.
-    pub secret: [u8; 32],
-    /// SHA-256 of the certificate the host will show.
-    pub pin: [u8; 32],
-}
-
-impl Ticket {
-    const LEN: usize = 83;
-
-    pub fn write(&self) -> Vec<u8> {
-        let port = self.port.to_le_bytes();
-        [&[1][..], &port, &self.knock, &self.secret, &self.pin].concat()
-    }
-
-    pub fn read(bytes: &[u8]) -> Result<Self> {
-        ensure!(
-            bytes.len() == Self::LEN && bytes[0] == 1,
-            "Game mode of the other computer is another version"
-        );
-        let part = |from: usize, to: usize| bytes.get(from..to).context("Short ticket");
-        Ok(Self {
-            port: u16::from_le_bytes(part(1, 3)?.try_into()?),
-            knock: part(3, 19)?.try_into()?,
-            secret: part(19, 51)?.try_into()?,
-            pin: part(51, 83)?.try_into()?,
         })
     }
 }

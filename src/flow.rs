@@ -1,5 +1,7 @@
 //! The connection on a task of its own, so that neither a slow drawing nor a
 //! window that is being dragged holds up the network, the sound or the input.
+#[cfg(windows)]
+use crate::game::{Visit, Wish};
 use crate::{client::Session, monitors::Want, scene::Shared};
 use anyhow::Result;
 use ironrdp_input::Operation;
@@ -24,12 +26,23 @@ pub enum Order {
     Resize(Want),
     /// The window got or lost the focus.
     Focus(bool),
-    /// Game mode in this part of the window, or none.
+    /// Game mode in this part of the window, or none, and whether the person chose it.
     #[cfg(windows)]
-    Game(Option<Arc<crate::game::Pane>>),
+    Game(Option<Arc<crate::game::Pane>>, bool),
     /// No more of the files that are under way.
     #[cfg_attr(not(windows), allow(dead_code))]
     StopFiles,
+}
+
+/// Game mode exists on Windows only.
+#[cfg(not(windows))]
+#[derive(Default)]
+struct Visit;
+#[cfg(not(windows))]
+impl Visit {
+    async fn packet(&mut self) -> Vec<u8> {
+        std::future::pending().await
+    }
 }
 
 /// What piled up while the line was busy: of several positions of the pointer in a
@@ -77,8 +90,7 @@ async fn pass(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut size: Option<(Want, Instant)> = None;
     let mut next = None;
-    #[cfg(windows)]
-    let mut game = crate::game::Visit::default();
+    let mut game = Visit::default();
     loop {
         let order = match next.take() {
             Some(order) => Some(order),
@@ -99,6 +111,10 @@ async fn pass(
                     {
                         size = None;
                     }
+                    None
+                }
+                packet = game.packet() => {
+                    session.say_game(packet).await?;
                     None
                 }
                 outputs = session.read() => {
@@ -126,8 +142,11 @@ async fn pass(
             },
         };
         #[cfg(windows)]
-        if let Some(notice) = game.step(session).await? {
-            shared.frame().notice = Some(notice);
+        if let Some(wish) = game.step(session).await? {
+            match wish {
+                Wish::Tell(notice) => shared.frame().notice = Some(notice),
+                Wish::Switch(on) => *shared.game.lock().unwrap() = Some(on),
+            }
             shared.ring();
         }
         match order {
@@ -146,7 +165,7 @@ async fn pass(
             #[cfg(windows)]
             Some(Order::Locks(scroll, num, caps)) => session.locks(scroll, num, caps).await?,
             #[cfg(windows)]
-            Some(Order::Game(pane)) => game.order(session, pane).await?,
+            Some(Order::Game(pane, chosen)) => game.order(session, pane, chosen).await?,
             Some(Order::Focus(focused)) => session.focus(focused),
             Some(Order::StopFiles) => session.stop_files(),
             Some(Order::Resize(want)) => size = Some((want, Instant::now())),

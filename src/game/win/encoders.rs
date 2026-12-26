@@ -1,24 +1,31 @@
 //! Which encoder makes the pictures, and what happens when one fails.
 use super::{encode::Encoder, gpu::Gpu, list, settings::Settings};
-use crate::game::{order::Order, size::Size};
+use crate::game::{Codec, order::Order, size::Size};
 use anyhow::{Context as _, Result};
-use windows::Win32::Media::MediaFoundation::{IMFActivate, MFVideoFormat_H264};
+use windows::Win32::Media::MediaFoundation::IMFActivate;
 
 /// The encoders of this computer that are worth a try, best first.
 pub struct Encoders {
-    kinds: Vec<IMFActivate>,
+    kinds: Vec<(Codec, IMFActivate)>,
     failed: u32,
     tell: Box<dyn Fn(String)>,
 }
 
 impl Encoders {
-    /// `tell` gets what happens to them.
-    pub fn new(gpu: &Gpu, tell: impl Fn(String) + 'static) -> Result<Self> {
+    /// For a viewer that knows these `formats`. `tell` gets what happens to them.
+    pub fn new(gpu: &Gpu, formats: u8, tell: impl Fn(String) + 'static) -> Result<Self> {
         let mut kinds = Vec::new();
-        if gpu.real() {
-            kinds.extend(list::encoders(Some(gpu), &MFVideoFormat_H264)?);
+        for codec in Codec::ALL.into_iter().filter(|c| c.is_in(formats)) {
+            if gpu.real() {
+                let list = list::encoders(Some(gpu), codec)?;
+                kinds.extend(list.into_iter().map(|kind| (codec, kind)));
+            }
         }
-        kinds.extend(list::encoders(None, &MFVideoFormat_H264)?);
+        // The processor is quick enough for this one only.
+        if Codec::H264.is_in(formats) {
+            let list = list::encoders(None, Codec::H264)?;
+            kinds.extend(list.into_iter().map(|kind| (Codec::H264, kind)));
+        }
         Ok(Self {
             kinds,
             failed: 0,
@@ -27,12 +34,12 @@ impl Encoders {
     }
 
     fn name(&self) -> String {
-        self.kinds.first().map_or("none".into(), list::name)
+        (self.kinds.first()).map_or("none".into(), |(_, kind)| list::name(kind))
     }
 
     pub fn open(&mut self, gpu: &Gpu, order: &Order) -> Result<Encoder> {
         loop {
-            let kind = self.kinds.first().context("No H.264 encoder works")?;
+            let kind = self.kinds.first().context("No video encoder works")?;
             match Encoder::new(gpu, kind, order.size, order.bitrate) {
                 Ok(encoder) => {
                     let Settings { size, refused, .. } = &encoder.settings;

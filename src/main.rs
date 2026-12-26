@@ -129,6 +129,10 @@ enum Command {
         #[command(subcommand)]
         what: Game,
     },
+    /// In a remote session of Windows: let BreezeRDP viewers have the picture from the
+    /// graphics card. Runs until you sign out, needs no password and opens no port
+    #[cfg(windows)]
+    Session,
     /// Check local display capture once without saving or transmitting pixels
     Check {
         /// Send one desktop over an authenticated loopback connection and verify decoding
@@ -140,7 +144,7 @@ enum Command {
 #[cfg(windows)]
 #[derive(Subcommand)]
 enum Game {
-    /// Measure every step on this computer for half a minute, with a picture of its
+    /// Measure every step on this computer for up to a minute and a half, with a picture of its
     /// own all over the main screen. Writes numbers to a text file, no pictures
     Test {
         #[arg(long, default_value = "breezerdp-game-test.txt")]
@@ -190,6 +194,11 @@ fn main() -> Result<()> {
         Command::Game {
             what: Game::Test { file },
         } => rt.block_on(Box::pin(game::check(&file))),
+        #[cfg(windows)]
+        Command::Session => {
+            desktop::detach_launcher_console();
+            rt.block_on(Box::pin(game::session()))
+        }
         Command::Check { roundtrip: false } => {
             let h264 = client::tested_h264().map_or("not on this computer", |_| "yes");
             println!("H.264 for viewing: {h264}");
@@ -275,6 +284,7 @@ fn main() -> Result<()> {
                 domain,
                 pin,
                 profile,
+                size: None,
                 password,
                 udp: true,
                 clipboard: !no_clipboard,

@@ -33,6 +33,8 @@ pub struct Pane {
     /// The first picture is in the window.
     pub shown: AtomicBool,
     pub over: AtomicBool,
+    /// The signed-in session takes keyboard and mouse, except for what a game holds.
+    pub beside: AtomicBool,
     pub pictures: Mutex<Option<WeakSender<Option<Whole>>>>,
     /// To the host, while there is a connection.
     pub line: Mutex<Option<Arc<Line>>>,

@@ -24,12 +24,14 @@ pub struct Game {
     size: (usize, usize),
     visible: bool,
     pub numbers: bool,
+    pub chosen: bool,
     text: (Label, Option<Instant>),
     pen: Pen,
 }
 
 impl Game {
-    pub fn open(parent: isize) -> Result<Self> {
+    /// `chosen` by the person, not switched on by itself.
+    pub fn open(parent: isize, chosen: bool) -> Result<Self> {
         let parent = HWND(parent as *mut _);
         let child = make(Some(parent), [0, 0, 16, 16])?;
         Ok(Self {
@@ -43,14 +45,20 @@ impl Game {
             size: (0, 0),
             visible: false,
             numbers: false,
+            chosen,
             text: Default::default(),
             pen: None,
         })
     }
 
     /// From here on mouse and keyboard go through `input`.
-    pub fn plays(&self) -> bool {
+    pub fn runs(&self) -> bool {
         self.visible && self.pane.line.lock().unwrap().is_some()
+    }
+
+    /// And nowhere else.
+    pub fn plays(&self) -> bool {
+        self.runs() && (!self.pane.beside.load(Relaxed) || self.pane.grip.lock().unwrap().holds())
     }
 
     /// What the person did, right away. `changed`: the window did, so let go of
@@ -74,7 +82,7 @@ impl Game {
         if self.pane.active.swap(active, Relaxed) && !active || changed {
             line.say([Word::LetGo]);
         }
-        if active {
+        if active && (holds || !self.pane.beside.load(Relaxed)) {
             let desktop = *self.pane.desktop.lock().unwrap();
             let words = self.press.words(events, holds, self.size, desktop);
             if !words.is_empty() {
@@ -106,9 +114,10 @@ impl Game {
             let how = SWP_NOZORDER | SWP_NOACTIVATE;
             let _ = unsafe { SetWindowPos(self.child, None, 0, 0, width, height, how) };
         }
-        if !self.visible && self.pane.shown.load(Relaxed) {
-            self.visible = true;
-            let _ = unsafe { ShowWindow(self.child, SW_SHOWNA) };
+        let shown = self.pane.shown.load(Relaxed);
+        if self.visible != shown {
+            self.visible = shown;
+            let _ = unsafe { ShowWindow(self.child, if shown { SW_SHOWNA } else { SW_HIDE }) };
         }
         let mut labels: Vec<_> = bar.into_iter().collect();
         if self.numbers {

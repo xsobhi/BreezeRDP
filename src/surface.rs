@@ -105,6 +105,14 @@ pub fn set(window: isize, scene: Option<Scene>) {
     SCENE.set(scene);
 }
 
+/// Lets go of the picture at the end, before the window goes.
+pub struct Shown;
+impl Drop for Shown {
+    fn drop(&mut self) {
+        set(crate::native::handle(), None);
+    }
+}
+
 pub fn scene<T>(act: impl FnOnce(&mut Scene) -> T) -> Option<T> {
     SCENE.with_borrow_mut(|scene| scene.as_mut().map(act))
 }

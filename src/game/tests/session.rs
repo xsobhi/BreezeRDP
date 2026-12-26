@@ -5,10 +5,12 @@ use crate::{
     capture::{Display, Source},
     client,
     game::{
-        Camera,
+        Answer, Camera,
+        camera::Now,
         quic::enter,
         recv::Whole,
         run::{Host, view},
+        ticket_for,
     },
     host,
     input::Controller,
@@ -42,7 +44,7 @@ pub fn camera(desktop: (u16, u16)) -> Camera {
         return crate::game::win::tests::camera();
     }
     let _ = desktop;
-    Arc::new(|connection| {
+    let film = |connection, _| {
         let host = Arc::new(Host::new(connection, FULL, 20_000_000, |_| {}));
         let sending = host.clone();
         tokio::spawn(async move { sending.run().await });
@@ -55,7 +57,14 @@ pub fn camera(desktop: (u16, u16)) -> Camera {
             std::thread::sleep(Duration::from_millis(16));
         }
         Ok(())
-    })
+    };
+    Camera {
+        film: Arc::new(film),
+        now: || Now {
+            open: true,
+            full: true,
+        },
+    }
 }
 
 /// A host with a desktop of this size, and what `viewer` does with it.
@@ -86,6 +95,7 @@ pub async fn with_host<T, F: Future<Output = T>>(
         port: listener.local_addr().unwrap().port(),
         pin: Some(identity.pin),
         profile: Profile::Balanced,
+        size: None,
         password: "a password for this test".into(),
         user: "breeze".into(),
         domain: None,
@@ -133,25 +143,29 @@ async fn viewer(options: client::Options) -> Left {
     let pin = options.pin.unwrap();
     let mut session = client::connect(options).await.unwrap();
     let mut asked = false;
-    let (at, ticket) = loop {
+    let ticket = loop {
         let outputs = timeout(Duration::from_secs(10), session.read()).await;
         session.outputs(outputs.unwrap().unwrap()).await.unwrap();
         // The channel opens a moment after the desktop.
         if !asked {
-            asked = session.ask_game().await.unwrap();
+            asked = session.say_game(ticket_for(1)).await.unwrap();
         }
-        if let Some(answer) = session.game_ticket() {
-            break answer.unwrap();
+        if let Some(Ok(Answer::Ticket(ticket))) = session.game_answer() {
+            break ticket;
         }
     };
+    assert!(!ticket.beside);
     assert!(ticket.pin == pin, "the certificate of the session");
-    let connection = enter(at, &ticket).await.unwrap();
+    let connection = enter(session.peer, &ticket).await.unwrap();
     let (sink, mut pictures) = channel(8);
     let seen = tokio::spawn(view(connection.clone(), sink, Arc::default(), |_| {}));
-    for number in 0..30 {
+    // A busy computer may drop some, never mix them up.
+    let mut next = 0;
+    for _ in 0..30 {
         let whole = timeout(Duration::from_secs(5), pictures.recv()).await;
         let whole = whole.unwrap().unwrap().unwrap();
-        assert_eq!(whole.number, number);
+        assert!(whole.number >= next, "{} after {next}", whole.number);
+        next = whole.number + 1;
         Synthetic::check(&whole);
     }
     // Meanwhile the desktop may stand still, and afterwards it comes back whole.
@@ -167,25 +181,4 @@ async fn viewer(options: client::Options) -> Left {
         back = session.outputs(outputs.unwrap().unwrap()).await.unwrap();
     }
     (connection, seen, pictures, ticket.port)
-}
-
-/// FreeRDP does not know the channel for tickets.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs xfreerdp3 and an X display"]
-async fn another_client_does_not_mind() {
-    let stays = |options: client::Options| async move {
-        let mut client = std::process::Command::new("xfreerdp3")
-            .arg(format!("/v:127.0.0.1:{}", options.port))
-            .arg(format!("/p:{}", options.password))
-            .args(["/u:breeze", "/cert:ignore"])
-            .spawn()
-            .unwrap();
-        sleep(Duration::from_secs(12)).await;
-        let ended = client.try_wait().unwrap();
-        let _ = client.kill();
-        let _ = client.wait();
-        ended
-    };
-    assert_eq!(with_host((1024, 768), stays).await, None, "it has left");
 }

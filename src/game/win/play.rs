@@ -3,14 +3,15 @@
 use super::{
     convert::Convert,
     decode::Decoder,
+    decoders,
     gpu::Gpu,
     media,
     nv12::{Nv12, Target, target, whole},
     pattern::Reader,
     show::{Label, Show},
 };
-use crate::game::{head::Head, numbers::Way, recv::Whole};
-use anyhow::{Context as _, Result};
+use crate::game::{Codec, camera::Again, head::Head, numbers::Way, recv::Whole};
+use anyhow::{Context as _, Result, anyhow};
 use std::{sync::Arc, time::Instant};
 use tokio::sync::{Notify, mpsc::Receiver};
 use windows::Win32::{
@@ -55,7 +56,7 @@ impl Player {
         };
         Ok(Self {
             convert: Convert::new(&gpu)?,
-            decoder: Decoder::new(&gpu)?,
+            decoder: Decoder::new(&gpu, Codec::H264)?,
             canvas,
             gpu,
             picture: None,
@@ -74,6 +75,9 @@ impl Player {
             self.picture = Some(Nv12::new(&self.gpu, size)?);
         }
         let picture = self.picture.as_ref().context("No picture")?;
+        if self.decoder.codec != head.codec {
+            self.decoder = Decoder::new(&self.gpu, head.codec)?;
+        }
         self.decoder.decode(&self.gpu, data, picture)?;
         Ok(head)
     }
@@ -135,10 +139,12 @@ impl Player {
                             failures += 1;
                             eprintln!("Game mode: picture {}: {e:#}", whole.number);
                             // After a lost connection to the graphics card, for example.
+                            let codec = self.decoder.codec;
                             if failures > 5 {
-                                return Err(e);
+                                let again = decoders::refuse(codec);
+                                return Err(if again { anyhow!(Again) } else { e });
                             }
-                            self.decoder = Decoder::new(&self.gpu)?;
+                            self.decoder = Decoder::new(&self.gpu, codec)?;
                             help.notify_one();
                         }
                     }
