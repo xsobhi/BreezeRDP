@@ -85,6 +85,8 @@ impl Net {
                 ])),
                 Err(_) => builder,
             };
+        #[cfg(windows)]
+        super::com::keep();
         Ok(builder.bind().await?)
     }
 
@@ -199,5 +201,37 @@ mod tests {
         });
         assert_eq!(won.await, 2);
         assert_eq!(begin.elapsed().as_secs(), 5);
+    }
+
+    /// Ends and decoders come and go for 20 s. Without `keep` in `open` every
+    /// fourth run or so ends with an access violation.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "to be run many times"]
+    fn a_decoder_that_goes_does_not_take_com_along() {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let decoders = std::thread::spawn(move || {
+            while std::time::Instant::now() < end {
+                drop(crate::client::h264());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // Nobody is there.
+            let net = Net::new("http://127.0.0.1:1/", false).unwrap();
+            let key = SecretKey::generate();
+            let lane = || async {
+                while std::time::Instant::now() < end {
+                    let own = SecretKey::generate();
+                    let token = Token::device(&key, own.public(), key.public());
+                    let e = net.open(own, &token).await.unwrap();
+                    sleep(Duration::from_millis(50)).await;
+                    e.close().await;
+                }
+            };
+            tokio::join!(lane(), lane(), lane(), lane());
+        });
+        decoders.join().unwrap();
     }
 }

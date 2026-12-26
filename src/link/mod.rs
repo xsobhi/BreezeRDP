@@ -8,6 +8,8 @@
 //! `dial`, `way`: the viewer's end. `gate`, `hello`, `home`: the far end.
 //! `keys`, `pass`, `list`, `pair`: who may come in.
 mod carry;
+#[cfg(windows)]
+mod com;
 pub mod command;
 pub mod dial;
 mod floor;
