@@ -98,8 +98,12 @@ pub enum Action {
         /// Do not ask clients with these addresses, like 10.0.0.0/8
         #[arg(long)]
         trust: Vec<Net>,
+        /// Do not ask an address again for this many hours after a right code,
+        /// 12 if not given. 0 asks every time
+        #[arg(long, value_name = "HOURS")]
+        remember: Option<u32>,
         /// Ask nobody any more, and forget the key
-        #[arg(long, conflicts_with = "trust")]
+        #[arg(long, conflicts_with_all = ["trust", "remember"])]
         off: bool,
     },
     /// The service that keeps the desktop
@@ -153,7 +157,11 @@ pub fn run(action: Action) -> Result<()> {
             let sign_in = (!system_password).then_some((user, generate));
             setup(bind, sign_in, keyboard, no_sound, udp, no_start, desktop)
         }
-        Action::Code { trust, off } => code::setup(&config(true)?, &account::name()?, trust, off),
+        Action::Code {
+            trust,
+            remember,
+            off,
+        } => code::setup(&config(true)?, &account::name()?, trust, remember, off),
         Action::Desktop { command } => desktop(command),
         Action::Host {
             bind,

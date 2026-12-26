@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
+use sha2::Sha256;
 use std::{
     fmt::Write as _,
     fs,
@@ -13,7 +14,7 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
 
@@ -21,6 +22,10 @@ use zeroize::Zeroizing;
 const STEP: u64 = 30;
 /// Clocks may be one step apart.
 const DRIFT: u64 = 1;
+/// Hours an address is not asked again after a right code.
+const REMEMBER: u32 = 12;
+/// Begins the line of the file with another number.
+const HOURS: &str = "remember ";
 
 /// Addresses like 10.0.0.0/8.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,6 +71,8 @@ pub struct Codes {
     key: Zeroizing<Vec<u8>>,
     /// Nobody there is asked.
     trusted: Vec<Net>,
+    /// Hours an address is not asked again. 0: every time.
+    remember: u32,
 }
 
 impl Codes {
@@ -83,16 +90,27 @@ impl Codes {
             .decode(key.as_bytes())
             .context("The file with the code is damaged")?;
         ensure!(key.len() >= 16, "The key for the codes is too short");
+        let mut lines = lines.peekable();
+        let remember = match lines.next_if(|l| l.starts_with(HOURS)) {
+            Some(line) => line[HOURS.len()..]
+                .parse()
+                .context("Not a number of hours")?,
+            None => REMEMBER,
+        };
         let trusted = lines.map(str::parse).collect::<Result<_, String>>();
         Ok(Some(Self {
             folder: folder.into(),
             key: Zeroizing::new(key),
             trusted: trusted.map_err(anyhow::Error::msg)?,
+            remember,
         }))
     }
 
     fn save(&self) -> Result<()> {
         let mut text = Zeroizing::new(BASE32_NOPAD.encode(&self.key));
+        if self.remember != REMEMBER {
+            write!(text, "\n{HOURS}{}", self.remember)?;
+        }
         for net in &self.trusted {
             write!(text, "\n{net}")?;
         }
@@ -101,6 +119,19 @@ impl Codes {
 
     pub fn asks(&self, address: IpAddr) -> bool {
         !self.trusted.iter().any(|net| net.has(address))
+    }
+
+    /// Stands for the key where the key itself should not be.
+    pub fn mark(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        Sha256::digest(&*self.key).into()
+    }
+
+    /// Whether a right code from then, for the key with this mark, still does.
+    /// After the clock was set back it does not.
+    pub fn spares(&self, (mark, then): ([u8; 32], SystemTime), now: SystemTime) -> bool {
+        let hours = Duration::from_secs(u64::from(self.remember) * 3600);
+        mark == self.mark() && now.duration_since(then).is_ok_and(|past| past < hours)
     }
 
     /// Whether this code is right and was not used before. Then it is used up.
@@ -144,7 +175,13 @@ fn same(a: &str, b: &str) -> bool {
 
 /// `breezerdp session code`: show the key once, and keep it when the app has
 /// proved that it knows it.
-pub fn setup(folder: &Path, user: &str, trusted: Vec<Net>, off: bool) -> Result<()> {
+pub fn setup(
+    folder: &Path,
+    user: &str,
+    trusted: Vec<Net>,
+    remember: Option<u32>,
+    off: bool,
+) -> Result<()> {
     if off {
         for file in ["code", "code-used"] {
             match fs::remove_file(folder.join(file)) {
@@ -165,13 +202,20 @@ pub fn setup(folder: &Path, user: &str, trusted: Vec<Net>, off: bool) -> Result<
             [] => println!("Everybody is asked for a code."),
             nets => println!("Everybody but {} is asked for a code.", nets.join(", ")),
         }
+        match codes.remember {
+            0 => println!("Every time."),
+            hours => println!("After a right one, not again from that address for {hours} hours."),
+        }
     };
     if let Some(mut codes) = Codes::load(folder)? {
         ensure!(
-            !trusted.is_empty(),
-            "Codes are set up already. Give --trust to change who is not asked, or --off first for a new key"
+            !trusted.is_empty() || remember.is_some(),
+            "Codes are set up already. Give --trust or --remember to change who is asked, or --off first for a new key"
         );
-        codes.trusted = trusted;
+        if !trusted.is_empty() {
+            codes.trusted = trusted;
+        }
+        codes.remember = remember.unwrap_or(codes.remember);
         codes.save()?;
         list(&codes);
         return Ok(());
@@ -181,6 +225,7 @@ pub fn setup(folder: &Path, user: &str, trusted: Vec<Net>, off: bool) -> Result<
         folder: folder.into(),
         key: Zeroizing::new(key.to_vec()),
         trusted,
+        remember: remember.unwrap_or(REMEMBER),
     };
     let text = Zeroizing::new(BASE32_NOPAD.encode(&key));
     let link = Zeroizing::new(format!(
@@ -219,7 +264,6 @@ pub fn setup(folder: &Path, user: &str, trusted: Vec<Net>, off: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn codes_count_once_and_only_in_their_time() {
@@ -243,6 +287,7 @@ mod tests {
                 "10.0.0.0/8".parse().unwrap(),
                 "2001:db8::/48".parse().unwrap(),
             ],
+            remember: 2,
         };
         new.save().unwrap();
         let codes = Codes::load(&folder).unwrap().unwrap();
@@ -257,6 +302,18 @@ mod tests {
         assert!(!codes.accepts("287082", at(59)).unwrap());
         assert!(!codes.accepts(&digits(key, 0), at(29)).unwrap());
         assert!(codes.accepts(&digits(key, 2), at(61)).unwrap());
+
+        let spares = |then, now| codes.spares((codes.mark(), at(then)), at(now));
+        assert!(spares(60, 60 + 7199) && !spares(60, 60 + 7200) && !spares(60, 59));
+        assert!(!codes.spares(([0; 32], at(60)), at(60)), "another key");
+        assert!(
+            !Codes {
+                remember: 0,
+                ..codes
+            }
+            .spares((new.mark(), at(60)), at(60))
+        );
+        let codes = new;
 
         let asks = |a: &str| codes.asks(a.parse().unwrap());
         assert!(!asks("10.255.0.1") && asks("11.0.0.1") && asks("::a00:1"));

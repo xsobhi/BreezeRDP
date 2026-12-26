@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv6Addr},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::Notify;
 
@@ -24,6 +24,8 @@ struct Guest {
     wrong: Option<([u8; 32], Instant)>,
     /// Somebody signed in from there.
     friend: bool,
+    /// The last right code from there: for which key, and when.
+    code: Option<([u8; 32], SystemTime)>,
     seen: Instant,
 }
 
@@ -59,6 +61,16 @@ impl Guests {
         self.known.get(&from).is_some_and(|g| g.friend)
     }
 
+    pub fn code(&self, from: IpAddr) -> Option<([u8; 32], SystemTime)> {
+        self.known.get(&from)?.code
+    }
+
+    pub fn coded(&mut self, from: IpAddr, key: [u8; 32], now: SystemTime) {
+        if let Some(guest) = self.known.get_mut(&from) {
+            guest.code = Some((key, now));
+        }
+    }
+
     /// The same wrong password as just before is no new try.
     pub fn repeats(&self, from: IpAddr, hash: &[u8; 32], now: Instant) -> bool {
         let last = self.known.get(&from).and_then(|g| g.wrong);
@@ -77,6 +89,7 @@ impl Guests {
             tries: Tries::default(),
             wrong: None,
             friend: false,
+            code: None,
             seen: now,
         });
         guest.seen = now;

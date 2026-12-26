@@ -183,16 +183,17 @@ impl Guard {
         }
         let right = Codes::load(&self.folder)
             .and_then(|codes| {
-                codes
-                    .context("There is no key any more")?
-                    .accepts(code, SystemTime::now())
+                let codes = codes.context("There is no key any more")?;
+                let right = codes.accepts(code, SystemTime::now())?;
+                Ok(right.then(|| codes.mark()))
             })
             .unwrap_or_else(|e| {
                 eprintln!("The code could not be checked: {e:#}");
-                false
+                None
             });
-        guests.result(from, [0; 32], right, Instant::now());
-        if right {
+        guests.result(from, [0; 32], right.is_some(), Instant::now());
+        if let Some(key) = right {
+            guests.coded(from, key, SystemTime::now());
             return Some(true);
         }
         eprintln!("Sign-in from {from}: wrong code");
@@ -239,7 +240,10 @@ impl Guard {
             false
         };
         let code = match Codes::load(&self.folder) {
-            Ok(codes) => codes.is_some_and(|c| c.asks(from)),
+            Ok(codes) => codes.is_some_and(|c| {
+                let last = self.guests.lock().unwrap().code(from);
+                c.asks(from) && !last.is_some_and(|last| c.spares(last, SystemTime::now()))
+            }),
             Err(e) => {
                 eprintln!("Sign-in refused: {e:#}");
                 return None;
