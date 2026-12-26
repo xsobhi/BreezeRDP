@@ -467,18 +467,3 @@ fn reject_wrong_pin() {
 fn reject_wrong_password() {
     run(Case::WrongPassword);
 }
-
-/// Until it is known why the picture stops over it.
-#[test]
-fn udp_only_for_those_who_ask_for_it() {
-    use clap::Parser;
-    let udp = |more: &[&str]| {
-        let all = ["breezerdp", "connect", "pc", "-u", "me"];
-        let args = crate::Args::try_parse_from(all.iter().chain(more)).unwrap();
-        matches!(
-            args.command,
-            Some(crate::Command::Connect { udp: true, .. })
-        )
-    };
-    assert!(!udp(&[]) && udp(&["--udp"]));
-}

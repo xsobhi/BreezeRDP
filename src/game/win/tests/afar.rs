@@ -7,14 +7,15 @@ use crate::{
     flow,
     game::{
         numbers::{Numbers, percent},
-        tests::far::login,
+        tests::{far::login, flight::Flight},
+        trace::{Step, say, total},
         win::{pane::WATCH, pattern::Reader},
     },
     native,
 };
 use std::{
     env::var,
-    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
+    sync::{Arc, Mutex},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -26,6 +27,7 @@ const GAP: Duration = Duration::from_millis(250);
 #[derive(Default)]
 struct Saw {
     numbers: Numbers,
+    flight: Flight,
     /// The newest number, and when it came up.
     last: Option<(u16, Instant)>,
     mark: Option<Mark>,
@@ -47,6 +49,8 @@ fn watch(width: u32) -> Arc<Mutex<Saw>> {
         let number = reader.as_ref().unwrap().1.number(gpu, picture).unwrap();
         let mut saw = sink.lock().unwrap();
         saw.numbers.add(*way);
+        saw.flight
+            .picture(&way.head, way.bytes, (way.first, way.whole));
         let Some(number) = number else {
             saw.damaged += 1;
             return;
@@ -56,7 +60,7 @@ fn watch(width: u32) -> Arc<Mutex<Saw>> {
             let now = Instant::now();
             let gap = saw.last.map_or(Duration::ZERO, |(_, at)| now - at);
             if gap > GAP {
-                println!("{} ms without a new picture", gap.as_millis());
+                say(format_args!("{} ms without a new picture", gap.as_millis()));
             }
             saw.longest = saw.longest.max(gap);
             saw.last = Some((number, now));
@@ -90,9 +94,27 @@ fn hands(saw: &Mutex<Saw>, count: u32, (width, height): (u32, u32)) -> [Option<f
     [first, second]
 }
 
+/// Loses the line and waits until picture and sound are back.
+fn cut(saw: &Mutex<Saw>, how: u64) {
+    say(format_args!(
+        "---- cut: {how} (0: gone, else seconds without a word)"
+    ));
+    let start = Instant::now();
+    *flow::CUT.lock().unwrap() = Some(how);
+    // What had come already is still shown.
+    sleep(Duration::from_secs(1));
+    let (since, sound) = (Instant::now(), total(Step::Sound));
+    let took = |done: &dyn Fn() -> bool| until(90, done).map(|_| start.elapsed().as_secs_f64());
+    let picture = took(&|| saw.lock().unwrap().last.is_some_and(|(_, at)| at > since));
+    let heard = took(&|| total(Step::Sound) > sound + 5);
+    say(format_args!(
+        "---- picture back {picture:.1?} s after the cut, sound {heard:.1?} s"
+    ));
+}
+
 /// By hand, with `breezerdp session` and `a_picture_that_answers` running there. The
 /// login comes in as five lines, see `far`, and so do most variables.
-/// `BREEZE_LONG`: seconds, `BREEZE_CUT`: lose the connection once, in the middle.
+/// `BREEZE_LONG`: seconds, `BREEZE_CUT`: `0,20` loses the line twice, see `cut`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "by hand, with a Windows computer"]
 async fn the_whole_viewer_with_a_windows_computer() {
@@ -101,6 +123,11 @@ async fn the_whole_viewer_with_a_windows_computer() {
     let (width, height) = options.size.unwrap();
     let size = (width as u32, height as u32);
     let saw = watch(size.0);
+    let start = Instant::now();
+    let _ = std::net::TcpStream::connect((options.host.as_str(), options.port));
+    let rtt = start.elapsed();
+    println!("round trip {:.1} ms", rtt.as_secs_f64() * 1e3);
+    *saw.lock().unwrap().flight.rtt.lock().unwrap() = rtt;
     let long = Duration::from_secs(var("BREEZE_LONG").map_or(60, |s| s.parse().unwrap()));
     let person = std::thread::spawn(move || {
         until(30, || native::handle() != 0).expect("a window");
@@ -112,16 +139,17 @@ async fn the_whole_viewer_with_a_windows_computer() {
         let shown = until(30, || saw.lock().unwrap().mark.is_some());
         println!("first picture after {shown:?}");
         let start = Instant::now();
-        let mut cut = var("BREEZE_CUT").is_ok();
+        let cuts = var("BREEZE_CUT").unwrap_or_default();
+        let cuts: Vec<u64> = cuts.split(',').flat_map(str::parse).collect();
+        let between = long / (cuts.len() as u32 + 1);
+        let mut cuts = cuts.into_iter().zip(1..).peekable();
         let (mut took, mut lost) = ([Vec::new(), Vec::new()], 0);
         for count in 0.. {
             if start.elapsed() > long || native::handle() == 0 {
                 break;
             }
-            if cut && start.elapsed() > long / 2 {
-                cut = false;
-                println!("---- the connection is cut");
-                flow::CUT.store(true, Relaxed);
+            if let Some((how, _)) = cuts.next_if(|(_, n)| start.elapsed() > between * *n) {
+                cut(&saw, how);
             }
             let round = Instant::now();
             for (took, new) in took.iter_mut().zip(hands(&saw, count, size)) {
@@ -131,8 +159,9 @@ async fn the_whole_viewer_with_a_windows_computer() {
             sleep(Duration::from_secs(10).saturating_sub(round.elapsed()));
             let mut saw = saw.lock().unwrap();
             let [first, second] = saw.numbers.text(Duration::ZERO);
+            let flight = saw.flight.text(Duration::from_secs(10));
             println!(
-                "{:4.0} s: {} new, {} damaged, longest gap {} ms; {first}; {second}",
+                "{:4.0} s: {} new, {} damaged, longest gap {} ms; {first}; {second}; {flight}",
                 start.elapsed().as_secs_f64(),
                 std::mem::take(&mut saw.new),
                 std::mem::take(&mut saw.damaged),

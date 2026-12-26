@@ -318,3 +318,13 @@ fn main() -> Result<()> {
         }
     }
 }
+
+#[test]
+fn udp_only_when_asked_for() {
+    let udp = |more: &[&str]| {
+        let args = ["breezerdp", "connect", "pc", "--user", "alex"];
+        let command = Args::parse_from(args.iter().chain(more)).command;
+        matches!(command, Some(Command::Connect { udp: true, .. }))
+    };
+    assert!(!udp(&[]) && udp(&["--udp"]));
+}

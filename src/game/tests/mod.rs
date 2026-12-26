@@ -1,7 +1,7 @@
 mod decoder;
 mod ear;
 pub mod far;
-mod flight;
+pub mod flight;
 mod hands;
 mod lines;
 mod loss;

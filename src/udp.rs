@@ -5,18 +5,19 @@ use anyhow::{Result, ensure};
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
 use ironrdp_rdpeudp::ConnectionConfig;
 use ironrdp_rdpeudp_tokio::{
-    MultitransportBootstrap, UdpTlsConfig, UdpTransport, UdpTransportSender,
+    TunnelConfig, UdpTlsConfig, UdpTransport, UdpTransportConfig, UdpTransportSender,
+    connect_udp_with_socket,
 };
 use ironrdp_tls::CertificateValidation;
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
 };
-use tokio::{task::JoinHandle, time::timeout};
+use tokio::{net::UdpSocket, task::JoinHandle, time::timeout};
 
 /// The desktop had moved to UDP and that connection ended, and why. TCP alone
 /// still works.
@@ -219,6 +220,8 @@ fn a_computer_that_lost_udp_gets_tcp_for_a_week() {
     assert!(!avoided_in(&list, "a:3389", now + AVOID_SILENT));
 }
 
+const ROOM: usize = 4 << 20;
+
 /// The certificate must be the very one accepted on TCP, whether by pin, by a
 /// person or by the system. The request carries a secret from the TCP side.
 async fn connect(
@@ -241,14 +244,25 @@ async fn connect(
         initial_sequence_number: rand::random(),
         ..Default::default()
     };
-    let mut channel = MultitransportBootstrap::new(request);
-    let open = channel.connect(peer, "0.0.0.0".into(), config, tls);
-    timeout(Duration::from_secs(20), open).await??;
+    let tunnel = TunnelConfig {
+        request_id: request.request_id,
+        security_cookie: request.security_cookie,
+    };
+    let mut whole = UdpTransportConfig::new(peer, "0.0.0.0".into(), tunnel);
+    (whole.connection_config, whole.tls) = (config, tls);
+    let any: IpAddr = match peer {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let socket = UdpSocket::bind((any, 0)).await?;
+    // Moving pictures come in bursts of hundreds of datagrams. The system's
+    // usual room is for about 50, and what does not fit is lost.
+    socket2::SockRef::from(&socket).set_recv_buffer_size(ROOM)?;
+    let open = connect_udp_with_socket(whole, socket);
+    let transport = timeout(Duration::from_secs(20), open).await??;
     ensure!(
         same.load(Ordering::Relaxed),
         "The certificate on UDP is not the one accepted on TCP."
     );
-    channel
-        .take_transport()
-        .ok_or_else(|| anyhow::anyhow!("No UDP connection"))
+    Ok(transport)
 }

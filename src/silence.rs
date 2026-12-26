@@ -55,8 +55,13 @@ impl Silence {
     pub fn heard(&mut self, now: Instant) {
         if let Some((first, ..)) = self.asked.take() {
             let wait = now - first;
-            self.usual =
-                (wait < self.deadline()).then(|| self.usual.map_or(wait, |usual| usual.max(wait)));
+            // A late answer comes from a computer that fell behind. That it
+            // answers at all stays known.
+            self.usual = if wait < self.deadline() {
+                Some(self.usual.map_or(wait, |usual| usual.max(wait)))
+            } else {
+                self.usual.map(|_| PATIENCE)
+            };
         }
         (self.heard, self.input, self.arrived) = (now, false, false);
     }
@@ -225,11 +230,27 @@ mod tests {
     }
 
     #[test]
+    fn noticed_also_after_answers_that_came_late() {
+        let start = Instant::now();
+        let mut silence = Silence::new(start);
+        let after = |ms| start + Duration::from_millis(ms);
+        assert_eq!(silence.next(after(5000), || true), Act::Ask);
+        silence.heard(after(5060));
+        assert_eq!(silence.next(after(10_060), || true), Act::Ask);
+        silence.heard(after(16_060));
+        for at in [21_060, 21_560, 22_060] {
+            assert_eq!(silence.next(after(at), || true), Act::Ask);
+        }
+        assert_eq!(silence.next(after(25_000), || true), Act::Nothing);
+        assert_eq!(silence.next(after(25_600), || true), Act::Lost);
+    }
+
+    #[test]
     fn no_false_alarm() {
         // A still desktop, a long line, one that loses two answers of three.
         assert_eq!(run(600_000, false, true, |_| Some(60)).0, None);
         assert_eq!(run(600_000, true, true, |_| Some(900)).0, None);
-        let lossy = |at: u64| (at / 500).is_multiple_of(3).then_some(200);
+        let lossy = |at: u64| ((at / 500).is_multiple_of(3)).then_some(200);
         assert_eq!(run(600_000, true, true, lossy).0, None);
         // The whole line is gone: TCP decides.
         assert_eq!(

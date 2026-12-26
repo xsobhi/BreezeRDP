@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "breezerdp"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -577,6 +577,7 @@ dependencies = [
  "rpassword",
  "rustls-native-certs",
  "sha2 0.10.9",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "vigem-client",

@@ -1,5 +1,5 @@
 //! What the other computer plays. The backend decodes Opus, AAC, ADPCM and PCM,
-//! plays from 100 ms on, and what piles up beyond need is left out, so sound that
+//! plays from 65 ms on, and what piles up beyond need is left out, so sound that
 //! came late once does not stay late.
 // shortcut: only on Windows, other systems would need their sound headers for
 // the build; widen the dependency when a viewer for them is wanted.
@@ -33,10 +33,13 @@ fn speaker() -> Option<Box<dyn RdpsndClientHandler>> {
     None
 }
 
-/// Ready to play when sound starts, and again after a gap.
-const START: Duration = Duration::from_millis(100);
+/// Ready to play when sound starts, and again after a gap: three pieces of
+/// Windows (23 ms) or two of our host (60 ms). One alone would run dry.
+const START: Duration = Duration::from_millis(65);
 /// What must stay ready when pieces are left out, and at most after gaps.
-const RESERVE: Duration = Duration::from_millis(60);
+const RESERVE: Duration = Duration::from_millis(40);
+/// More than the last gap would have needed.
+const MARGIN: Duration = Duration::from_millis(10);
 const MOST: Duration = Duration::from_millis(240);
 const LOOK: Duration = Duration::from_millis(500);
 const CALM: Duration = Duration::from_secs(30);
@@ -79,13 +82,13 @@ impl<S: RdpsndClientHandler> Short<S> {
             // With less than this it may not have played yet. Longer is a pause
             // in what is played, not a gap.
             if had >= START && since > had && since < Duration::from_secs(1) {
-                self.reserve = (self.reserve * 2).min(MOST);
+                self.reserve = (self.reserve + (since - had) + MARGIN).min(MOST);
                 self.calm = Some(now);
                 self.least = None;
             }
         }
         if now - *self.calm.get_or_insert(now) > CALM {
-            self.reserve = (self.reserve / 2).max(RESERVE);
+            self.reserve = (self.reserve * 3 / 4).max(RESERVE);
             self.calm = Some(now);
         }
         let (_, least) = self.least.get_or_insert((now, ready));
@@ -276,7 +279,7 @@ mod tests {
     }
 
     /// A minute of 60 ms pieces and what is ready with each. `late` moves some.
-    /// Like the backend, the speaker starts with 100 ms, also after a gap.
+    /// Like the backend, the speaker starts with 65 ms, also after a gap.
     fn play(mut ready: u64, late: impl Fn(u64) -> u64) -> Vec<(u64, u64)> {
         let (mut short, start) = (Short::new(Ear::default()), Instant::now());
         let (mut clock, mut playing, mut list) = (0, true, Vec::new());
@@ -292,7 +295,7 @@ mod tests {
                 short.added(now, ms(ready), ms(ready + 60));
                 ready += 60;
             }
-            playing |= ready >= 100;
+            playing |= ready >= START.as_millis() as u64;
             list.push((at, ready));
         }
         list
@@ -303,7 +306,7 @@ mod tests {
         // 300 ms came while the device opened, on a line that is even.
         let list = play(300, |_| 0);
         assert!(list.iter().all(|(at, ready)| *at < 700 || *ready <= 180));
-        assert!(list.iter().all(|(_, ready)| *ready >= 120));
+        assert!(list.iter().all(|(_, ready)| *ready >= 100));
         // Of ten pieces three come 200 ms late: gaps at first only.
         let list = play(100, |n| if n % 10 < 3 { 200 } else { 0 });
         let gaps = |from| list.iter().filter(|p| p.0 > from && p.1 <= 60).count();

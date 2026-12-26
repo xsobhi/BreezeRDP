@@ -86,9 +86,10 @@ async fn clipboard(session: &mut Session, shared: &Shared) -> Result<()> {
     Ok(())
 }
 
-/// For a test: this connection is gone.
+/// For a test: this connection is gone (0), or nothing is taken from it for so many
+/// seconds, as when the line stands still.
 #[cfg(test)]
-pub static CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static CUT: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
 
 async fn pass(
     session: &mut Session,
@@ -112,8 +113,15 @@ async fn pass(
                 }
                 _ = tick.tick() => {
                     #[cfg(test)]
-                    if CUT.swap(false, Relaxed) {
-                        return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+                    let cut = CUT.lock().unwrap().take();
+                    #[cfg(test)]
+                    match cut {
+                        Some(0) => {
+                            let gone = std::io::ErrorKind::ConnectionReset;
+                            return Err(std::io::Error::from(gone).into());
+                        }
+                        Some(long) => tokio::time::sleep(Duration::from_secs(long)).await,
+                        None => {}
                     }
                     session.watch().await?;
                     clipboard(session, shared).await?;

@@ -1191,6 +1191,16 @@ mod tests {
     }
 
     #[test]
+    fn udp_is_offered_only_when_asked_for() {
+        let own = crate::auth::identity().unwrap();
+        let offer = |udp| {
+            let options = crate::gfx_tests::options(1, &own, udp);
+            config(options).unwrap().multitransport_flags
+        };
+        assert!(offer(false).is_none() && offer(true).is_some());
+    }
+
+    #[test]
     fn slow_lines_ask_for_a_plain_desktop() {
         let (line, flags) = experience(Profile::Slow);
         assert_eq!(line, ConnectionType::BroadbandLow);
