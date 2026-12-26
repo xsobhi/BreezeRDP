@@ -8,18 +8,24 @@
 //! `dial`, `way`: the viewer's end. `gate`, `hello`, `home`: the far end.
 //! `keys`, `pass`, `list`, `pair`: who may come in.
 mod carry;
+pub mod command;
 mod dial;
 mod floor;
 mod gate;
 mod hello;
 mod home;
 mod keys;
+pub mod known;
+#[cfg(feature = "lab")]
+mod lab;
 mod list;
 mod names;
 mod net;
 mod pair;
 mod pass;
 mod resume;
+mod settings;
+mod start;
 mod target;
 mod way;
 

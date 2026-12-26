@@ -2,10 +2,10 @@
 //! access ends.
 use super::{
     dial::{self, Far, State},
-    gate::{self, Settings},
-    keys, list,
+    gate, keys, list,
     pair::{self, Link},
     pass::{Pass, Token},
+    settings::Settings,
     target::Target,
     way::{self, No},
 };

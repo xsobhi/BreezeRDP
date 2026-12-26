@@ -9,7 +9,7 @@ use super::{
     net::{self, AGAIN, Net},
     now, pair,
     pass::{Pass, Token},
-    target::Target,
+    settings::Settings,
 };
 use anyhow::{Context, Result, bail};
 use iroh::{
@@ -30,18 +30,6 @@ use tokio::{
 
 /// Connections that have not shown yet who they are.
 const UNPROVEN: usize = 16;
-/// How this computer is reached, and what its visitors get.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Settings {
-    pub server: String,
-    pub udp: bool,
-    /// What the owner of the meeting server gave to this computer.
-    pub word: String,
-    pub to: Target,
-    /// The name that devices see.
-    pub name: String,
-}
-
 struct Gate {
     folder: PathBuf,
     name: String,

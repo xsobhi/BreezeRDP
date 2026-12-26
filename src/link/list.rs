@@ -79,8 +79,11 @@ pub fn remove(folder: &Path, name: &str) -> Result<bool> {
     let mut list = load(folder)?;
     let before = list.len();
     list.retain(|d| d.name.to_lowercase() != name.trim().to_lowercase());
-    save(folder, &list)?;
-    Ok(list.len() < before)
+    let gone = list.len() < before;
+    if gone {
+        save(folder, &list)?;
+    }
+    Ok(gone)
 }
 
 #[cfg(test)]

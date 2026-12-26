@@ -40,6 +40,7 @@ pub enum State {
     Server,
     /// The line is gone, the session is kept.
     Away,
+    Ended,
 }
 
 /// A paired computer.

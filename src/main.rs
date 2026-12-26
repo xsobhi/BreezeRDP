@@ -118,6 +118,9 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         profile: Profile,
     },
+    /// Reach this computer from paired devices without open ports
+    #[command(subcommand)]
+    Link(link::command::Command),
     /// Check local display capture once without saving or transmitting pixels
     Check {
         /// Send one desktop over an authenticated loopback connection and verify decoding
@@ -162,6 +165,7 @@ fn main() -> Result<()> {
         .build()?;
     match command {
         Command::Gui => unreachable!(),
+        Command::Link(command) => link::command::run(command),
         #[cfg(windows)]
         Command::Mstsc(client) => client.launch(),
         Command::Check { roundtrip: false } => {

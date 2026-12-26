@@ -46,23 +46,28 @@ pub fn read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     Ok(Some(bytes))
 }
 
+fn private(folder: &Path) -> std::io::Result<()> {
+    let mut make = fs::DirBuilder::new();
+    make.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.create(folder)
+}
+
 /// In one step. `first`: fine if there is one already, which then stays.
 pub fn write(path: &Path, bytes: &[u8], first: bool) -> Result<()> {
     #[cfg(windows)]
     let bytes = &crate::pictures::seal::close(bytes)?[..];
     let save = || {
         let folder = path.parent().unwrap_or(Path::new("."));
-        let mut make = fs::DirBuilder::new();
-        make.recursive(true);
         let mut open = fs::OpenOptions::new();
         open.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            make.mode(0o700);
+            use std::os::unix::fs::OpenOptionsExt;
             open.mode(0o600);
         }
-        make.create(folder)?;
+        private(folder)?;
         let draft = path.with_extension(format!("{:x}.new", rand::random::<u64>()));
         let done = open.open(&draft).and_then(|mut file| {
             file.write_all(bytes)?;
@@ -85,7 +90,7 @@ pub fn write(path: &Path, bytes: &[u8], first: bool) -> Result<()> {
 
 /// Held while something in the folder is read, changed and written back.
 pub fn lock(folder: &Path) -> Result<fs::File> {
-    fs::create_dir_all(folder)?;
+    private(folder)?;
     let file = fs::File::create(folder.join("lock"))?;
     file.lock().context("Cannot lock the settings of Link")?;
     Ok(file)
