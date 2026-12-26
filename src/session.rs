@@ -252,6 +252,7 @@ impl Worker {
         let secret = Zeroizing::new(std::mem::take(&mut template.password));
         let address = trust::address(&template.host, template.port);
         let mut attempts = 0u32;
+        let udp = template.udp;
         loop {
             let mut target = template.clone();
             target.password = secret.to_string();
@@ -271,6 +272,8 @@ impl Worker {
                     command = inbox.recv() => match command {
                         None | Some(Command::Close) => return Ok(()),
                         Some(Command::Resize(w, h, s)) => self.size = Some((w, h, s)),
+                        // Another network may carry UDP again.
+                        Some(Command::Reconnect) => template.udp = udp,
                         _ => {}
                     }
                 }
@@ -291,7 +294,10 @@ impl Worker {
                     let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
                     return Ok(());
                 }
-                Ok(End::Retry) => attempts = 1,
+                Ok(End::Retry) => {
+                    attempts = 1;
+                    template.udp = udp;
+                }
                 Err(e) => {
                     let lost_udp = template.udp && lost_udp(&session, &e);
                     if !(lost_udp || interrupted(&e)) || attempts >= 3 {

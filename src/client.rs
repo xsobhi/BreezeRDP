@@ -266,6 +266,11 @@ pub fn interrupted(error: &anyhow::Error) -> bool {
                 | BrokenPipe
                 | TimedOut
                 | NotConnected
+                // Between two networks, as when a phone leaves Wi-Fi.
+                | NetworkDown
+                | NetworkUnreachable
+                | HostUnreachable
+                | AddrNotAvailable
         )
     })
 }
