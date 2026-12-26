@@ -1,0 +1,163 @@
+--- a/src/connection.rs
++++ b/src/connection.rs
+@@ -1355,8 +1355,14 @@
+         // Karn's-algorithm check `sample_handshake_rtt` relies on.
+         self.sample_handshake_rtt(now);
+ 
+-        // Send final ACK to complete handshake
+-        self.enqueue_final_ack(remote_isn);
++        // Send final ACK to complete handshake. BreezeRDP: not in version 3.
++        // Microsoft's client goes straight on with its first data packet, and
++        // Windows is deaf to a connection that sends this ACK.
++        if let WireFormat::V1 { .. } = wire {
++            self.enqueue_final_ack(remote_isn);
++        } else {
++            self.handshake_datagram = None;
++        }
+ 
+         // Transition to established
+         self.transition_to_established(now, datagram.header.receive_window_size);
+@@ -1365,7 +1371,17 @@
+     }
+ 
+     /// Server receives the client's final ACK.
+-    fn handle_final_ack(&mut self, wire: &[u8], now: MonotonicInstant) -> Result<(), RdpeudpError> {
++    fn handle_final_ack(&mut self, wire: &mut [u8], now: MonotonicInstant) -> Result<(), RdpeudpError> {
++        // BreezeRDP: a version 3 client sends data at once (see `handle_syn_ack`).
++        // The eighth byte tells it from a repeated SYN: there it holds the SYN
++        // flag, here the lowest bit of the PacketPrefixByte, which is always 0.
++        if !self.wire_is_v1() && wire.get(7).is_some_and(|byte| byte & 1 == 0) {
++            debug!("Received first data packet");
++            self.sample_handshake_rtt(now);
++            self.transition_to_established(now, 0);
++            return self.handle_v2_packet(wire, now);
++        }
++
+         let datagram: V1Datagram = decode(wire).map_err(RdpeudpError::decode)?;
+ 
+         // The client repeats its SYN when our SYN+ACK goes missing. Answer it
+@@ -1476,9 +1492,13 @@
+             .as_ref()
+             .expect("params must be set before transitioning to established");
+ 
+-        // Data sequence numbers start at ISN + 1
+-        let local_initial_data_seq = u64::from(params.local_isn) + 1;
+-        let remote_initial_data_seq = u64::from(params.remote_isn) + 1;
++        // Data sequence numbers start at ISN + 1. BreezeRDP: in version 3 at 100,
++        // both ways, whatever the ISN. No document says so, Windows does it and
++        // ignores packets far from it.
++        let (local_initial_data_seq, remote_initial_data_seq) = match params.wire {
++            WireFormat::V1 { .. } => (u64::from(params.local_isn) + 1, u64::from(params.remote_isn) + 1),
++            WireFormat::V2 => (100, 100),
++        };
+ 
+         // MS-RDPEUDP2 numbers channel data from 1. MS-RDPEUDP (3.1.1.2) has a single
+         // Source sequence space starting at the ISN + 1, so both windows use it.
+@@ -3708,4 +3728,42 @@
+         conn.handle_datagram(&mut wire, at(20)).unwrap();
+         assert_eq!(conn.params.as_ref().unwrap().wire, WireFormat::V2);
+     }
++
++    /// BreezeRDP: taken from Microsoft's client (Windows 11, build 26300): its
++    /// first datagram after the SYN+ACK, cut after the first bytes of TLS.
++    const FIRST_OF_MSTSC: [u8; 15] = [
++        0x00, 0x14, 0xf3, 0x01, 0x14, 0x00, 0x64, 0xe0, 0x64, 0x00, 0x01, 0x00, 0x16, 0x03, 0x01,
++    ];
++
++    // oracle: Windows drops every packet when a final ACK came before it, or
++    // when the numbers start at the ISN + 1.
++    #[test]
++    fn a_version_3_client_goes_on_with_data_number_100_and_no_final_ack() {
++        let mut conn = RdpeudpConnection::connect(config(), at(0)).unwrap();
++        conn.poll_transmit(at(0)).expect("client SYN");
++        for _ in 0..2 {
++            conn.handle_datagram(&mut syn_ack(0x0101), at(20)).unwrap();
++            assert!(conn.poll_transmit(at(20)).is_none());
++        }
++        conn.send(vec![0x16, 3, 1]).unwrap();
++        let first = conn.poll_transmit(at(21)).expect("data").contents;
++        // Header (DATA, log window 6), DataSeqNum 100, ChannelSeqNum 1; the prefix
++        // 7 << 5 has changed places with the first byte of the data.
++        assert_eq!(first, [0x16, 4, 0x60, 100, 0, 1, 0, 0xe0, 3, 1][..]);
++    }
++
++    #[test]
++    fn a_version_3_server_takes_the_first_packet_of_microsofts_client() {
++        let mut client = RdpeudpConnection::connect(config(), at(0)).unwrap();
++        let mut syn = client.poll_transmit(at(0)).expect("client SYN").contents;
++        let mut server = RdpeudpConnection::accept(config(), &decode(&syn).unwrap(), at(0)).unwrap();
++        server.poll_transmit(at(0)).expect("SYN+ACK");
++        // The client missed it and repeats its SYN.
++        server.handle_datagram(&mut syn, at(10)).unwrap();
++        server.poll_transmit(at(10)).expect("SYN+ACK again");
++        assert!(!server.is_established());
++        server.handle_datagram(&mut FIRST_OF_MSTSC.clone(), at(20)).unwrap();
++        assert_eq!(server.poll_event(), Some(Event::Connected));
++        assert_eq!(server.poll_event(), Some(Event::DataReceived(vec![0x16, 3, 1])));
++    }
+ }
+--- a/src/pdu/v1_syn.rs
++++ b/src/pdu/v1_syn.rs
+@@ -190,6 +190,13 @@
+     pub cookie_hash: Option<[u8; 32]>,
+ }
+ 
++/// BreezeRDP: 2.2.2.9 has the hash as eight 4-byte integers in network byte
++/// order, so Windows reads every four bytes reversed. Its own inverse.
++fn network_order(mut hash: [u8; 32]) -> [u8; 32] {
++    hash.chunks_exact_mut(4).for_each(<[u8]>::reverse);
++    hash
++}
++
+ impl SynDataExPayload {
+     const FIXED_PART_SIZE: usize = 2 + 2; // uSynExFlags + uUdpVer
+     const COOKIE_HASH_SIZE: usize = 32;
+@@ -229,7 +236,7 @@
+ 
+         let cookie_hash = if is_client_syn && udp_ver == UdpVersion::V3 {
+             ironrdp_core::ensure_size!(in: src, size: Self::COOKIE_HASH_SIZE);
+-            Some(src.read_array::<32>())
++            Some(network_order(src.read_array::<32>()))
+         } else {
+             None
+         };
+@@ -262,7 +269,7 @@
+         dst.write_u16_be(self.udp_ver.0);
+ 
+         if let Some(hash) = &self.cookie_hash {
+-            dst.write_slice(hash);
++            dst.write_slice(&network_order(*hash));
+         }
+ 
+         Ok(())
+@@ -290,7 +297,7 @@
+         // cookieHash is present only for v3 and when there are enough remaining bytes.
+         // Per spec: MUST be present in client→server SYN with v3, MUST NOT be present otherwise.
+         let cookie_hash = if udp_ver == UdpVersion::V3 && src.len() >= Self::COOKIE_HASH_SIZE {
+-            Some(src.read_array::<32>())
++            Some(network_order(src.read_array::<32>()))
+         } else {
+             None
+         };
+@@ -302,3 +309,21 @@
+         })
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // BreezeRDP. oracle: Windows does not answer a hash in plain byte order.
++    #[test]
++    fn the_cookie_hash_is_eight_numbers_in_network_byte_order() {
++        let payload = SynDataExPayload {
++            syn_ex_flags: SynExFlags::VERSION_INFO_VALID,
++            udp_ver: UdpVersion::V3,
++            cookie_hash: Some(core::array::from_fn(|i| u8::try_from(i).unwrap())),
++        };
++        let wire = ironrdp_core::encode_vec(&payload).unwrap();
++        assert_eq!(wire[4..12], [3, 2, 1, 0, 7, 6, 5, 4]);
++        assert_eq!(ironrdp_core::decode::<SynDataExPayload>(&wire).unwrap(), payload);
++    }
++}
