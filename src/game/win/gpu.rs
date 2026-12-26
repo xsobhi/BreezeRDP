@@ -78,6 +78,15 @@ impl Gpu {
         }
     }
 
+    /// Before the programs on the screen, which may keep the card busy all the time.
+    pub fn first_in_line(&self) {
+        let device = self.device.cast::<IDXGIDevice>();
+        let done = device.and_then(|d| unsafe { d.SetGPUThreadPriority(7) });
+        if let Err(e) = done {
+            eprintln!("Game mode: no priority on the graphics card: {e}");
+        }
+    }
+
     pub fn name(&self) -> String {
         name(&self.about)
     }

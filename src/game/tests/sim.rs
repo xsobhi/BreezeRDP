@@ -22,6 +22,8 @@ pub struct Line {
     /// Both computers have other work: how often, per ms, one of them looks away
     /// for up to 12 ms.
     pub busy: f64,
+    /// Like the channel of a signed-in session.
+    pub sure: bool,
 }
 
 #[derive(Default)]
@@ -114,6 +116,7 @@ pub fn play(line: &Line, seconds: u64, repairs: bool) -> Outcome {
     let (mut down, mut up) = (Way::default(), Way::default());
     let mut encoder = Synthetic::new(repairs);
     let mut sender = Sender::new(zero, FULL, 20_000_000);
+    sender.sure = line.sure;
     let mut receiver = Receiver::new(zero);
     let mut out = Outcome::default();
     let (mut next, mut size) = (Duration::ZERO, None);

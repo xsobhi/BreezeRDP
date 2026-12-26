@@ -2,8 +2,20 @@
 use super::{BGRA, FULL, paint};
 use crate::game::{
     Codec,
-    win::{convert::Convert, encode::Encoder, gpu::Gpu, list, media, nv12::Nv12},
+    run::Fine,
+    win::{
+        convert::Convert,
+        encode::Encoder,
+        gpu::Gpu,
+        list, media,
+        now::now,
+        nv12::{Nv12, view},
+        pattern::Pattern,
+        stand::Stand,
+        window,
+    },
 };
+use std::time::{Duration, Instant};
 use windows::Win32::{
     Graphics::Direct3D11::*,
     Media::MediaFoundation::{MFT_ENUM_ADAPTER_LUID, MFT_ENUM_HARDWARE_URL_Attribute},
@@ -65,8 +77,8 @@ fn every_card_with_every_encoder() {
                             0,
                         );
                     }
-                    let view = crate::game::win::nv12::view(other, &from, BGRA).unwrap();
-                    Convert::new(other)?.encode(other, &view, &there);
+                    let from = view(other, &from, BGRA).unwrap();
+                    Convert::new(other)?.encode(other, &from, &there);
                     let mut sizes = Vec::new();
                     for _ in 0..5 {
                         let (data, key) = encoder.encode(other, &there, false)?;
@@ -82,4 +94,81 @@ fn every_card_with_every_encoder() {
             }
         }
     }
+}
+
+/// Bits per second asked for while they run, and what comes. The size stays below
+/// what the picture could use.
+#[test]
+#[ignore = "for a look at a new computer"]
+fn every_encoder_follows_its_bits() {
+    let _fast = Fine::new();
+    media::start().unwrap();
+    let gpu = Gpu::first().unwrap();
+    let size = (FULL.width, FULL.height);
+    let convert = Convert::new(&gpu).unwrap();
+    let mut pattern = Pattern::new(&gpu, size).unwrap();
+    let from = view(&gpu, &pattern.frame, BGRA).unwrap();
+    let there = Nv12::new(&gpu, size).unwrap();
+    for codec in Codec::ALL {
+        for kind in list::encoders(Some(&gpu), codec).unwrap() {
+            println!("{}", list::name(&kind));
+            let Ok(mut encoder) = Encoder::new(&gpu, &(codec, kind), FULL, 8_000_000) else {
+                println!("  does not start");
+                continue;
+            };
+            for asked in [8, 20, 4, 12] {
+                let said = encoder.follow(asked * 1_000_000);
+                let (mut bytes, mut times) = (0, Vec::new());
+                for number in 0..120 {
+                    pattern.draw(&gpu);
+                    convert.encode(&gpu, &from, &there);
+                    let start = Instant::now();
+                    let (data, _) = encoder.encode(&gpu, &there, false).unwrap();
+                    bytes += if number >= 60 { data.len() } else { 0 };
+                    times.push(start.elapsed().as_secs_f64() * 1e3);
+                }
+                let came = bytes as f64 * 8e-6;
+                let usual = times[60..].iter().sum::<f64>() / 60.;
+                println!(
+                    "  {asked} Mbit/s asked, {came:.1} came, {said}; first pictures {:.1?} ms, later {usual:.1}",
+                    &times[..4]
+                );
+            }
+        }
+    }
+}
+
+/// Something to look at and to film, for the tests in a remote session.
+#[test]
+#[ignore = "by hand, covers the screen"]
+fn a_picture_that_moves() {
+    let long = std::env::var("BREEZE_LONG").map_or(90, |s| s.parse().unwrap());
+    let stand = Stand::open().unwrap();
+    println!("{:?}", stand.full);
+    std::thread::sleep(Duration::from_secs(long));
+}
+
+/// What Windows says about full screens, before, during and after one.
+#[test]
+#[ignore = "by hand, covers the screen"]
+fn a_full_screen_is_noticed() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let look = |what: &str| {
+        for _ in 0..4 {
+            window::pump();
+            std::thread::sleep(Duration::from_secs(1));
+            let now = now();
+            println!("{what}: open {}, full {}", now.open, now.full);
+        }
+    };
+    look("before");
+    let size = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let screen = window::make(None, [0, 0, size.0, size.1]).unwrap();
+    unsafe {
+        let _ = ShowWindow(screen, SW_SHOW);
+        println!("in front: {}", SetForegroundWindow(screen).as_bool());
+    }
+    look("during");
+    unsafe { DestroyWindow(screen).unwrap() };
+    look("after");
 }

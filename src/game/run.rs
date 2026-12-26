@@ -1,6 +1,7 @@
 //! Moves datagrams between the connection and the two halves.
 use super::{
     order::{Order, Picture},
+    pipe::FAR,
     recv::{Receiver, Whole},
     send::Sender,
     size::Size,
@@ -39,9 +40,11 @@ impl Host {
         most: u32,
         other: impl Fn(&[u8]) + Send + Sync + 'static,
     ) -> Self {
+        let mut sender = Sender::new(Instant::now(), full, most);
+        sender.sure = connection.remote_address() == FAR;
         Self {
             connection,
-            sender: Mutex::new(Sender::new(Instant::now(), full, most)),
+            sender: Mutex::new(sender),
             wake: Notify::new(),
             other: Box::new(other),
         }
@@ -149,6 +152,7 @@ impl Fine {
         #[cfg(windows)]
         unsafe {
             timeBeginPeriod(1);
+            full_speed();
         }
         Self
     }
@@ -161,6 +165,28 @@ impl Drop for Fine {
             timeEndPeriod(1);
         }
     }
+}
+
+/// Windows may run a program without a window in front on slow cores and need not
+/// keep to `timeBeginPeriod` for it: half the pictures, encoded three times as slowly.
+#[cfg(windows)]
+fn full_speed() {
+    use windows::Win32::System::Threading::*;
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // Not on older ones, which do not do this either.
+    let _ = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        )
+    };
 }
 
 #[cfg(windows)]

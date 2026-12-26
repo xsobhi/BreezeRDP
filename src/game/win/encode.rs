@@ -72,13 +72,13 @@ impl Encoder {
                 let size = (size.width, size.height);
                 encoder.staging = Some(gpu.staging(size, DXGI_FORMAT_NV12, false)?);
             }
-            encoder.prepare()?;
+            encoder.prepare(gpu.about.VendorId == 0x8086)?;
             Ok(encoder)
         }
     }
 
-    fn prepare(&mut self) -> Result<()> {
-        self.settings.first();
+    fn prepare(&mut self, intel: bool) -> Result<()> {
+        self.settings.first(intel);
         if self.events.is_none() {
             self.settings.effort();
         }
@@ -106,9 +106,10 @@ impl Encoder {
 
     /// False: this encoder cannot change it on the way.
     pub fn follow(&mut self, bitrate: u32) -> bool {
-        // Each change costs some encoders a little quality.
+        // Each change costs some encoders a little quality, and Intel's as much time
+        // as five pictures. Too much on the line is worse than too little.
         let now = &mut self.settings.bitrate;
-        if bitrate.abs_diff(*now) <= *now / 30 {
+        if (*now - *now / 10..*now + *now / 4).contains(&bitrate) {
             return true;
         }
         *now = bitrate;

@@ -28,6 +28,9 @@ pub struct Sender {
     /// Last closed picture and the viewer's count at that point.
     closed: (u32, u32),
     probe: Instant,
+    /// The way loses nothing, but may stand still for a moment. Spare pieces and
+    /// repeats would only fill it.
+    pub sure: bool,
     repair: Option<Repair>,
     repaired: Option<Instant>,
 }
@@ -45,6 +48,7 @@ impl Sender {
             heard_at: now,
             closed: (0, 0),
             probe: now,
+            sure: false,
             repair: Some(Repair::Key),
             repaired: None,
         }
@@ -76,7 +80,8 @@ impl Sender {
         let data = length.div_ceil((room - PIECE_HEAD) & !1);
         // Pieces of equal size, without filling. The code for spare ones wants it even.
         let size = length.div_ceil(data).next_multiple_of(2);
-        let spare = (data as f64 * self.rate.spare()).round() as usize + 1;
+        let some = (data as f64 * self.rate.spare()).round() as usize + 1;
+        let spare = if self.sure { 0 } else { some };
         let head = Piece {
             picture: self.number,
             base: picture.base,
@@ -103,15 +108,12 @@ impl Sender {
         self.number += 1;
     }
 
-    fn step(&self) -> Duration {
-        Duration::from_secs_f64(self.kept.piece() as f64 * 8. / self.rate.pace())
-    }
-
     /// The next datagram, if it is time for one. Call until it returns None.
     pub fn next(&mut self, now: Instant) -> Option<Bytes> {
         loop {
             let (number, index, again) = self.queue.next(now)?;
-            let step = self.step();
+            let bits = self.kept.piece() as f64 * 8.;
+            let step = Duration::from_secs_f64(bits / self.rate.pace());
             let Some(sent) = self.kept.get(number) else {
                 continue;
             };
@@ -123,13 +125,7 @@ impl Sender {
                 sent.last = now;
             }
             self.queue.left(step);
-            let piece = &sent.pieces[index];
-            if !again {
-                return Some(piece.clone());
-            }
-            let mut head = Piece::read(piece)?;
-            head.again = true;
-            return Some([&head.head()[..], &piece[PIECE_HEAD..]].concat().into());
+            return sent.piece(index, again);
         }
     }
 
@@ -150,6 +146,7 @@ impl Sender {
                 last,
                 total,
             } => self.report(now, picture, (got, once), over, (first, last), total),
+            ToHost::More { .. } if self.sure => {}
             ToHost::More { picture, count } => {
                 let spare = self.rate.spare();
                 let more = self.kept.get(picture).map(|s| s.more(count, spare));
@@ -158,6 +155,10 @@ impl Sender {
                 }
             }
             ToHost::Repair { good } => {
+                let next = good.map_or(0, |g| g.wrapping_add(1));
+                if self.sure && self.kept.under_way(now, next) {
+                    return;
+                }
                 // The answer to an earlier request is still on its way.
                 let wait = rtt + Duration::from_millis(30);
                 if self.repaired.is_none_or(|at| now - at > wait) {
@@ -186,10 +187,11 @@ impl Sender {
         let Some(sent) = self.kept.get(picture) else {
             return;
         };
+        sent.got(got.0);
         if let Some(trip) = sent.trip(self.start, got, times) {
             self.rate.trip(now, &trip);
         }
-        if over && sent.total > self.closed.0 {
+        if over && !self.sure && sent.total > self.closed.0 {
             let before = std::mem::replace(&mut self.closed, (sent.total, total));
             let (count, got) = (sent.total - before.0, total.wrapping_sub(before.1));
             self.rate.arrived(now, count, got);

@@ -15,15 +15,17 @@ const HOME: Line = Line {
     lost: |_, c| c.random_bool(0.01),
     longer: |_| Duration::ZERO,
     busy: 0.,
+    sure: false,
 };
 
-const GOOD: Line = Line {
+pub const GOOD: Line = Line {
     one_way: Duration::from_millis(10),
     speed: |_| 100e6,
     room: 200_000.,
     lost: |_, _| false,
     longer: |_| Duration::ZERO,
     busy: 0.,
+    sure: false,
 };
 
 #[test]

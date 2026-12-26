@@ -41,6 +41,7 @@ pub fn camera(max_kbps: Option<u32>, control: bool) -> Camera {
         media::start()?;
         let desk = Desk::open(&connection, control);
         let (gpu, mut screen) = Screen::main()?;
+        gpu.first_in_line();
         let most = max_kbps.map_or_else(|| plenty(screen.size), |k| k.saturating_mul(1000));
         let encoders = Encoders::new(&gpu, formats, |text| eprintln!("Game mode: {text}"))?;
         let full = screen.size;

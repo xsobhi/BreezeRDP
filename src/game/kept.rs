@@ -1,5 +1,9 @@
 //! Pictures that went out, kept for a moment in case the viewer lacks something.
-use super::{rate::AROUND, trips::Trip};
+use super::{
+    rate::AROUND,
+    trips::Trip,
+    wire::{PIECE_HEAD, Piece},
+};
 use bytes::Bytes;
 use std::{
     collections::VecDeque,
@@ -11,7 +15,7 @@ const KEEP: Duration = Duration::from_secs(1);
 pub struct Sent {
     pub number: u32,
     /// Data pieces, then spare ones.
-    pub pieces: Vec<Bytes>,
+    pieces: Vec<Bytes>,
     /// How many went out with the picture, and the next to send on request.
     count: usize,
     next: usize,
@@ -19,6 +23,8 @@ pub struct Sent {
     pub last: Instant,
     /// Pieces sent up to and including this picture, without repeats.
     pub total: u32,
+    /// The viewer could put it together.
+    whole: bool,
 }
 
 impl Sent {
@@ -31,7 +37,24 @@ impl Sent {
             first: None,
             last: now,
             total,
+            whole: false,
         }
+    }
+
+    pub fn piece(&self, index: usize, again: bool) -> Option<Bytes> {
+        let piece = &self.pieces[index];
+        if !again {
+            return Some(piece.clone());
+        }
+        let mut head = Piece::read(piece)?;
+        head.again = true;
+        Some([&head.head()[..], &piece[PIECE_HEAD..]].concat().into())
+    }
+
+    /// The viewer has `got` pieces of it.
+    pub fn got(&mut self, got: u16) {
+        // Beside those that went out there is one spare piece for each of data.
+        self.whole |= usize::from(got) >= self.pieces.len() - self.count;
     }
 
     /// Which pieces to send when `wanted` are missing (0: all). `spare`: share on top.
@@ -79,6 +102,11 @@ impl Kept {
 
     pub fn get(&mut self, number: u32) -> Option<&mut Sent> {
         self.0.iter_mut().find(|s| s.number == number)
+    }
+
+    /// Only late, if the way loses nothing.
+    pub fn under_way(&mut self, now: Instant, number: u32) -> bool {
+        (self.get(number)).is_some_and(|s| !s.whole && now - s.last < KEEP)
     }
 
     /// When the first picture after `number` left.

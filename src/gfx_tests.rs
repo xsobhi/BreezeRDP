@@ -17,7 +17,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -35,11 +35,14 @@ impl RdpServerInputHandler for Input {
     fn mouse(&mut self, _: MouseEvent) {}
 }
 
-struct Handler(Arc<Mutex<Option<CapabilitySet>>>);
+struct Handler(Arc<Mutex<Option<CapabilitySet>>>, Arc<AtomicU32>);
 impl GraphicsPipelineHandler for Handler {
     fn capabilities_advertise(&mut self, _: &CapabilitiesAdvertisePdu) {}
     fn on_ready(&mut self, chosen: &CapabilitySet) {
         *self.0.lock().unwrap() = Some(chosen.clone());
+    }
+    fn on_frame_ack(&mut self, _: u32, _: u32, _: u32) {
+        self.1.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -47,6 +50,8 @@ impl GraphicsPipelineHandler for Handler {
 pub struct Desktop {
     sender: Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>,
     chosen: Arc<Mutex<Option<CapabilitySet>>>,
+    /// Pictures the viewer has confirmed.
+    drawn: Arc<AtomicU32>,
     /// When each picture of the measurement below was sent.
     pictures: Option<Arc<Mutex<Vec<Instant>>>>,
 }
@@ -57,7 +62,7 @@ impl ServerEventSender for Desktop {
 }
 impl GfxServerFactory for Desktop {
     fn build_gfx_handler(&self, _: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
-        Box::new(Handler(self.chosen.clone()))
+        Box::new(Handler(self.chosen.clone(), self.drawn.clone()))
     }
 }
 
@@ -338,12 +343,21 @@ async fn scenario(line: Line) -> Result<()> {
             started.elapsed() < Duration::from_secs(5),
             "UDP held up the sign-in"
         );
+        session.hold(true).await?;
         let video = client::tested_h264().is_some();
         while !arrived(session.image.data(), video) {
             let outputs = session.read().await?;
             session.outputs(outputs).await?;
         }
         ensure!(session.over_udp() == matches!(line, Line::Udp | Line::Cut));
+        // Drawn, and nothing said about it until now.
+        let drawn = || desktop.drawn.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ensure!(drawn() == 0, "{} confirmed", drawn());
+        session.hold(false).await?;
+        while drawn() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         if line == Line::Cut {
             cut.store(true, Ordering::Relaxed);
             let lost = loop {

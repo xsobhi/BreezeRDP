@@ -32,7 +32,7 @@ use std::{
 use tokio::{sync::mpsc::channel, time::timeout};
 use windows::Win32::Foundation::HWND;
 
-const LONG: Duration = Duration::from_secs(8);
+const LONG: Duration = Duration::from_secs(5);
 
 pub type Log = Arc<Mutex<Vec<String>>>;
 

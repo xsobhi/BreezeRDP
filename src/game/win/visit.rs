@@ -40,7 +40,8 @@ pub struct Visit {
     task: Option<JoinHandle<Result<()>>>,
     /// What it says, if it runs through the first one.
     packets: Option<Receiver<Vec<u8>>>,
-    paused: bool,
+    /// Windows' own picture stays away meanwhile.
+    quiet: bool,
 }
 
 impl Visit {
@@ -142,26 +143,36 @@ impl Visit {
             self.auto.failed();
             self.leave(session).await?;
         } else {
-            // A session of Windows would stop drawing, and there would be nothing to film.
-            let quiet = pane.shown.load(Relaxed) && !pane.beside.load(Relaxed);
-            if quiet != self.paused {
-                self.paused = quiet;
-                session.pause(quiet).await?;
+            let quiet = pane.shown.load(Relaxed);
+            if quiet != self.quiet {
+                self.quiet = quiet;
+                // A session of Windows would stop drawing, with nothing left to film.
+                if pane.beside.load(Relaxed) {
+                    session.hold(quiet).await?;
+                } else {
+                    session.pause(quiet).await?;
+                }
             }
         }
         Ok(ended.map(Wish::Tell))
     }
 
     async fn leave(&mut self, session: &mut Session) -> Result<()> {
+        let mut beside = false;
         if let Some((pane, _)) = self.pane.take() {
             pane.over.store(true, Relaxed);
+            beside = pane.beside.load(Relaxed);
         }
         if let Some(task) = self.task.take() {
             task.abort();
         }
         self.packets = None;
-        if std::mem::take(&mut self.paused) {
-            session.pause(false).await?;
+        if std::mem::take(&mut self.quiet) {
+            if beside {
+                session.hold(false).await?;
+            } else {
+                session.pause(false).await?;
+            }
         }
         Ok(())
     }

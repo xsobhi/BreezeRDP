@@ -148,7 +148,7 @@ enum Command {
 #[cfg(windows)]
 #[derive(Subcommand)]
 enum Game {
-    /// Measure every step on this computer for up to a minute and a half, with a picture of its
+    /// Measure every step on this computer for up to a minute, with a picture of its
     /// own all over the main screen. Writes numbers to a text file, no pictures
     Test {
         #[arg(long, default_value = "breezerdp-game-test.txt")]

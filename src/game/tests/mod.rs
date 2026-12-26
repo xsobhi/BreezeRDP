@@ -1,12 +1,14 @@
 mod decoder;
 mod ear;
-mod far;
+pub mod far;
+mod flight;
 mod hands;
 mod lines;
 mod loss;
 pub mod measure;
 #[cfg(target_os = "linux")]
 mod others;
+mod plan;
 pub mod session;
 mod sim;
 mod sockets;

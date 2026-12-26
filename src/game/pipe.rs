@@ -16,8 +16,9 @@ use tokio::sync::mpsc::{Receiver, Sender, channel, error::TrySendError};
 
 /// QUIC wants an address for the other end.
 pub const FAR: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-/// Packets that may wait each way. More are lost, as on a line that is too slow.
-pub const ROOM: usize = 256;
+/// Packets that may wait each way, more than a key picture has while the other
+/// end is busy for a moment. Further ones are lost, as on a line that is too slow.
+pub const ROOM: usize = 4096;
 
 #[derive(Debug)]
 pub struct Pipe {

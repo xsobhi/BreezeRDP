@@ -1,5 +1,9 @@
 //! Game mode through the channel of the signed-in session.
-use super::session::camera;
+use super::{
+    lines::GOOD,
+    session::camera,
+    sim::{Line, play},
+};
 use crate::{
     auth,
     game::{
@@ -84,4 +88,32 @@ async fn no_ticket_for_the_lock_screen() {
     assert_eq!(hear.recv().await.unwrap(), [LATER]);
     say.send(FULL.into()).await.unwrap();
     assert_eq!(hear.recv().await.unwrap(), [STATE, 0]);
+}
+
+#[test]
+fn a_channel_that_stands_still_has_lost_nothing() {
+    // A lost packet of TCP: nothing for 200 ms, then everything at once.
+    let line = Line {
+        sure: true,
+        longer: |at| Duration::from_millis(200u64.saturating_sub(at.as_millis() as u64 % 5000)),
+        ..GOOD
+    };
+    let out = play(&line, 30, false);
+    out.print("a channel, 200 ms of nothing");
+    assert!(out.freeze(0.) < 350., "{}", out.freeze(0.));
+    assert_eq!((out.keys, out.sizes.len()), (1, 1));
+    assert!(*out.bitrate.last().unwrap() > 19_000_000);
+}
+
+#[test]
+fn a_channel_that_lost_something_after_all() {
+    let line = Line {
+        sure: true,
+        lost: |at, _| (3000..3020).contains(&at.as_millis()),
+        ..GOOD
+    };
+    let out = play(&line, 10, false);
+    out.print("a channel with a gap");
+    assert_eq!(out.keys, 2);
+    assert!(out.freeze(0.) < 1300., "{}", out.freeze(0.));
 }

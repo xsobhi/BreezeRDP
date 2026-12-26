@@ -121,6 +121,10 @@ pub fn h264() -> Option<Box<dyn H264Decoder>> {
             Err(e) => eprintln!("No H.264: {e}"),
         }
     }
+    #[cfg(all(test, not(windows)))]
+    if std::env::var("BREEZE_BLIND").is_ok() {
+        return Some(Box::new(crate::game::tests::far::Blind));
+    }
     None
 }
 
@@ -852,12 +856,15 @@ impl Session {
     }
 
     async fn send_replies(&mut self) -> Result<()> {
-        if self.replies.is_empty() {
+        let hold = self.held.is_some();
+        let due = |m: &mut TunnelMessage| !(hold && says_drawn(&m.data));
+        let replies: Vec<_> = self.replies.extract_if(.., due).collect();
+        if replies.is_empty() {
             return Ok(());
         }
         let sender = self.udp.sender();
         let sender = sender.ok_or_else(|| udp::Lost("closed".into()))?;
-        for message in self.replies.drain(..) {
+        for message in replies {
             let sent = sender.send_message(message).await;
             sent.map_err(|e| udp::Lost(format!("send: {e}")))?;
         }
@@ -1046,8 +1053,8 @@ impl Session {
         Ok(())
     }
 
-    /// The same for a server that must go on drawing: it only sends nothing.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The same for a server that must go on drawing: it only sends nothing, as
+    /// long as its last pictures are not confirmed.
     pub async fn hold(&mut self, hold: bool) -> Result<()> {
         if hold {
             self.held.get_or_insert_default();
@@ -1055,6 +1062,7 @@ impl Session {
             for packet in self.held.take().unwrap_or_default() {
                 self.socket.write_all(&packet).await?;
             }
+            self.send_replies().await?;
         }
         Ok(())
     }

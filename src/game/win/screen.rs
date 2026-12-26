@@ -145,7 +145,8 @@ impl Source for Screen {
         match result {
             Ok(()) => self.held = true,
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
-            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+            // The second one when a viewer minimises its window: no screen any more.
+            Err(e) if [DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL].contains(&e.code()) => {
                 self.duplication = None;
                 return Ok(None);
             }

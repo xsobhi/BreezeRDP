@@ -34,12 +34,18 @@ impl Settings {
     }
 
     /// Before the formats are set.
-    pub fn first(&mut self) {
-        let constant = eAVEncCommonRateControlMode_CBR.0 as u32;
+    pub fn first(&mut self, intel: bool) {
+        // Intel's keep the first bitrate for good if it is to be constant, and
+        // still say yes to every new one. With average and peak alike they follow.
+        let mode = if intel {
+            eAVEncCommonRateControlMode_PeakConstrainedVBR
+        } else {
+            eAVEncCommonRateControlMode_CBR
+        };
         self.set(
-            "constant bitrate",
+            "steady bitrate",
             &CODECAPI_AVEncCommonRateControlMode,
-            constant,
+            mode.0 as u32,
         );
         self.set("low delay", &CODECAPI_AVLowLatencyMode, true);
         let none = 0u32;
