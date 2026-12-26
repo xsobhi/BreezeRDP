@@ -927,7 +927,6 @@ impl RdpeudpConnection {
         // Standalone ACK
         if self.ack_pending {
             if let Some(transmit) = self.build_standalone_ack(now) {
-                self.ack_pending = false;
                 self.timers.clear(Timer::AckDelay);
                 self.timers.set(Timer::KeepAlive, now + self.config.keep_alive_interval);
                 return Some(transmit);
@@ -1489,8 +1488,14 @@ impl RdpeudpConnection {
 
         let params = self
             .params
-            .as_ref()
+            .as_mut()
             .expect("params must be set before transitioning to established");
+        // BreezeRDP: Windows goes on after a lost packet for more than the 64 the
+        // handshake offers, and what does not fit is refused, the repeated packet
+        // too. Its own client says 2^15 here; 2^12 keeps the memory below 5 MB.
+        if let WireFormat::V2 = params.wire {
+            params.log_window_size = params.log_window_size.max(12);
+        }
 
         // Data sequence numbers start at ISN + 1. BreezeRDP: in version 3 at 100,
         // both ways, whatever the ISN. No document says so, Windows does it and
@@ -1506,6 +1511,11 @@ impl RdpeudpConnection {
             WireFormat::V1 { .. } => (local_initial_data_seq, remote_initial_data_seq),
             WireFormat::V2 => (1u64, 1u64),
         };
+        // BreezeRDP: tell the other side where the numbers start, as Windows and
+        // its client do. Windows otherwise waits for all numbers below 100.
+        if let WireFormat::V2 = params.wire {
+            self.pending_ack_of_acks = Some(local_initial_data_seq);
+        }
         if let WireFormat::V1 { .. } = params.wire {
             self.v1_next_coded = params.local_isn.wrapping_add(1);
             self.v1_ack_floor = remote_initial_data_seq;
@@ -2152,9 +2162,9 @@ impl RdpeudpConnection {
         // any of this before the encode drops an acknowledgment that was
         // never sent, and the peer has no way to learn it was owed one.
         if acknowledged {
-            self.ack_pending = false;
             self.timers.clear(Timer::AckDelay);
             self.commit_acknowledgement();
+            self.ack_pending = packet.ack.is_some() && self.has_gaps();
         }
 
         Some(transmit)
@@ -2202,8 +2212,13 @@ impl RdpeudpConnection {
         // Same ordering as the data path: the window only moves past packets
         // whose acknowledgment actually made it into a packet.
         self.commit_acknowledgement();
+        self.ack_pending = packet.ack.is_some() && self.has_gaps();
 
         Some(transmit)
+    }
+
+    fn has_gaps(&self) -> bool {
+        self.recv_window.as_ref().is_some_and(RecvWindow::has_gaps)
     }
 
     /// Build the cumulative ACK payload from the recv window state.
@@ -2217,7 +2232,10 @@ impl RdpeudpConnection {
     fn build_acknowledgement(&self, now: MonotonicInstant) -> Option<Acknowledgement> {
         let recv_window = self.recv_window.as_ref()?;
 
-        let acknowledgement = if recv_window.has_gaps() {
+        // BreezeRDP: a vector starts at the first missing packet. Windows ends
+        // the connection over one that starts with received ones. Those get a
+        // cumulative ACK of their own first, and the vector follows at once.
+        let acknowledgement = if recv_window.has_gaps() && recv_window.leading_received() == 0 {
             Acknowledgement {
                 flag: V2Flags::ACKVEC,
                 ack: None,
@@ -2261,7 +2279,11 @@ impl RdpeudpConnection {
         // but recv_window.highest_seq() gives us the overall highest.
         // For a true cumulative ACK without gaps, highest_seq is correct.
         // When gaps exist, we use ACKVEC instead.
-        let cumulative_seq = recv_window.highest_seq();
+        let cumulative_seq = if recv_window.has_gaps() {
+            recv_window.base_seq() + recv_window.leading_received() - 1
+        } else {
+            recv_window.highest_seq()
+        };
         let received_at = self.ack_delay_started_at.unwrap_or(now);
 
         AckPayload {
@@ -3747,9 +3769,120 @@ mod v1_tests {
         }
         conn.send(vec![0x16, 3, 1]).unwrap();
         let first = conn.poll_transmit(at(21)).expect("data").contents;
-        // Header (DATA, log window 6), DataSeqNum 100, ChannelSeqNum 1; the prefix
-        // 7 << 5 has changed places with the first byte of the data.
-        assert_eq!(first, [0x16, 4, 0x60, 100, 0, 1, 0, 0xe0, 3, 1][..]);
+        // Header (DATA and AOA, log window 12), AckOfAcks 100, DataSeqNum 100,
+        // ChannelSeqNum 1; the prefix 7 << 5 has changed places with its low byte.
+        assert_eq!(first, [1, 0x14, 0xc0, 100, 0, 100, 0, 0xe0, 0, 0x16, 3, 1][..]);
+    }
+
+    fn from_windows(data_seq: u64, channel_seq: u64, lowest: u64) -> Vec<u8> {
+        let packet = encode_vec(&V2Packet {
+            header: V2Header { flags: V2Flags::DATA | V2Flags::AOA, log_window_size: 15 },
+            ack: None,
+            overhead_size: None,
+            delay_ack_info: None,
+            ack_of_acks: Some(AckOfAcksPayload { ack_of_acks_seq_num: seq::truncate_seq(lowest) }),
+            data_header: Some(DataHeader { data_seq_num: seq::truncate_seq(data_seq) }),
+            ack_vector: None,
+            data_body: Some(DataBody {
+                channel_seq_num: seq::channel_seq_to_wire(channel_seq),
+                data: channel_seq.to_le_bytes().to_vec(),
+            }),
+        });
+        let mut wire = Vec::new();
+        encode_with_prefix(&packet.unwrap(), false, &mut wire).unwrap();
+        wire
+    }
+
+    /// Packets go missing in bursts, and the sender does what Windows 11 did under
+    /// moving pictures: it goes on for hundreds of numbers, then repeats what is
+    /// missing under new numbers. Every acknowledgment must be true, no vector
+    /// may start with a received packet, and all data must arrive in order.
+    #[test]
+    fn a_fast_sender_with_losses_is_acknowledged_the_way_windows_takes_it() {
+        use alloc::collections::{BTreeMap, BTreeSet};
+        for (seed, burst) in (1u64..=8).zip([40, 90, 700, 2000].into_iter().cycle()) {
+            let mut random = seed;
+            let mut chance = |of: u64| {
+                random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (random >> 33) % of
+            };
+            let mut conn = RdpeudpConnection::connect(config(), at(0)).unwrap();
+            conn.poll_transmit(at(0)).expect("client SYN");
+            conn.handle_datagram(&mut syn_ack(0x0101), at(20)).unwrap();
+            assert_eq!(conn.poll_event(), Some(Event::Connected));
+
+            let total = 2_500;
+            let (mut clock, mut next_data, mut next_channel, mut got) = (20, 100u64, 1u64, 0u64);
+            // Every lower number is acknowledged or given up. Windows says no more
+            // than that, though the receiver may have told it more already.
+            let mut lowest = 100;
+            let mut rounds = 0;
+            // What the sender does not know to have arrived, and what did.
+            let (mut open, mut there) = (BTreeMap::<u64, u64>::new(), BTreeSet::new());
+            let mut again = Vec::<u64>::new();
+            while got < total {
+                clock += 20;
+                rounds += 1;
+                assert!(rounds < 400, "seed {seed}: stopped at {got} of {total}");
+                let mut losing = 0;
+                for _ in 0..burst {
+                    let channel = match again.pop() {
+                        Some(channel) => channel,
+                        None if next_channel <= total => {
+                            next_channel += 1;
+                            next_channel - 1
+                        }
+                        None => break,
+                    };
+                    open.insert(next_data, channel);
+                    if losing == 0 && chance(50) == 0 {
+                        losing = 1 + chance(12);
+                    }
+                    if losing > 0 {
+                        losing -= 1;
+                    } else {
+                        there.insert(next_data);
+                        conn.handle_datagram(&mut from_windows(next_data, channel, lowest), at(clock)).unwrap();
+                    }
+                    next_data += 1;
+                    while let Some(mut sent) = conn.poll_transmit(at(clock)) {
+                        let (_, bytes) = decode_with_prefix(&mut sent.contents).unwrap();
+                        let packet: V2Packet = decode(bytes).unwrap();
+                        assert!(packet.ack.is_none() || packet.ack_vector.is_none());
+                        if let Some(ack) = packet.ack {
+                            let last = seq::reconstruct_seq(ack.seq_num, next_data);
+                            assert!(open.range(..=last).all(|(number, _)| there.contains(number)), "seed {seed}: {last}");
+                            open = open.split_off(&(last + 1));
+                        }
+                        if let Some(vector) = packet.ack_vector {
+                            let mut number = seq::reconstruct_seq(vector.base_seq_num, next_data);
+                            for (index, entry) in vector.entries.into_iter().enumerate() {
+                                let AckVectorEntry::RunLength { received, length } = entry else { unreachable!() };
+                                assert!(index > 0 || !received, "seed {seed}: starts with received packets");
+                                for _ in 0..length {
+                                    assert!(received == there.contains(&number) || number < lowest, "seed {seed}: {number}");
+                                    if received {
+                                        open.remove(&number);
+                                    }
+                                    number += 1;
+                                }
+                            }
+                        }
+                    }
+                    while let Some(event) = conn.poll_event() {
+                        got += 1;
+                        assert_eq!(event, Event::DataReceived(got.to_le_bytes().to_vec()));
+                    }
+                }
+                // Some or all of what is still open goes out again under new numbers.
+                if let Some((&number, _)) = open.iter().nth(usize::try_from(chance(40)).unwrap()).or(open.last_key_value()) {
+                    let rest = open.split_off(&(number + 1));
+                    again.extend(core::mem::replace(&mut open, rest).into_values().rev());
+                    lowest = number + 1;
+                }
+                conn.handle_timeout(at(clock));
+            }
+        }
     }
 
     #[test]
