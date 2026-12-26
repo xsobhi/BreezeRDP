@@ -235,6 +235,8 @@ enum Line {
     Udp,
     /// The server offers UDP, but nothing comes back.
     Silent,
+    /// The server offers UDP, and nobody asked for it.
+    Unasked,
     /// UDP works at first, then nothing comes through any more.
     Cut,
 }
@@ -313,7 +315,7 @@ async fn scenario(line: Line) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let at = listener.local_addr()?;
     // The client goes to the UDP port with the number of the TCP one.
-    let sink = (line == Line::Silent)
+    let sink = matches!(line, Line::Silent | Line::Unasked)
         .then(|| UdpSocket::bind(at))
         .transpose()?;
     let elsewhere: SocketAddr = "127.0.0.1:0".parse()?;
@@ -325,7 +327,7 @@ async fn scenario(line: Line) -> Result<()> {
     let port = if line == Line::Cut { &door } else { &listener }
         .local_addr()?
         .port();
-    let options = options(port, &identity, line != Line::Tcp);
+    let options = options(port, &identity, !matches!(line, Line::Tcp | Line::Unasked));
     let passing = tokio::spawn(relay(door, at, cut.clone()));
     let serve = async {
         let (tcp, _) = listener.accept().await?;
@@ -366,6 +368,11 @@ async fn scenario(line: Line) -> Result<()> {
         }
     }
     passing.abort();
+    if let Some(sink) = sink {
+        sink.set_nonblocking(true)?;
+        let came = sink.recv_from(&mut [0; 2048]).is_ok();
+        ensure!(came == (line == Line::Silent), "UDP packets: {came}");
+    }
     let chosen = desktop.chosen.lock().unwrap().clone();
     let Some(CapabilitySet::V10_7 { flags }) = chosen else {
         anyhow::bail!("{chosen:?}");
@@ -388,6 +395,11 @@ async fn graphics_over_udp() {
 #[tokio::test]
 async fn silent_udp_leaves_the_desktop_on_tcp() {
     Box::pin(scenario(Line::Silent)).await.unwrap();
+}
+
+#[tokio::test]
+async fn without_the_switch_no_udp_packet_leaves() {
+    Box::pin(scenario(Line::Unasked)).await.unwrap();
 }
 
 #[tokio::test]

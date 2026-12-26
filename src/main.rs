@@ -93,6 +93,11 @@ enum Command {
         /// Leave the sound of the other computer off
         #[arg(long)]
         no_sound: bool,
+        /// Let the picture come over UDP where the server offers it. Can stop within
+        /// seconds with Windows 11
+        // Off until the cause is known.
+        #[arg(long)]
+        udp: bool,
         /// Keep pictures of the desktop on this computer, encrypted, for a faster next start
         #[cfg(windows)]
         #[arg(long)]
@@ -201,6 +206,7 @@ fn main() -> Result<()> {
             reconnect,
             no_clipboard,
             no_sound,
+            udp,
             #[cfg(windows)]
             keep_pictures,
             #[cfg(windows)]
@@ -248,7 +254,7 @@ fn main() -> Result<()> {
                 profile,
                 size: None,
                 password,
-                udp: true,
+                udp,
                 clipboard: !no_clipboard,
                 sound: !no_sound,
                 #[cfg(windows)]
@@ -262,4 +268,14 @@ fn main() -> Result<()> {
             rt.block_on(Box::pin(open))
         }
     }
+}
+
+#[test]
+fn udp_only_when_asked_for() {
+    let udp = |more: &[&str]| {
+        let args = ["breezerdp", "connect", "pc", "--user", "alex"];
+        let command = Args::parse_from(args.iter().chain(more)).command;
+        matches!(command, Some(Command::Connect { udp: true, .. }))
+    };
+    assert!(!udp(&[]) && udp(&["--udp"]));
 }
