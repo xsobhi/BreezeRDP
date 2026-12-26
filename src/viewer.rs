@@ -9,7 +9,7 @@ use anyhow::Result;
 use ironrdp_input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use minifb::{ScaleMode, Window, WindowOptions};
 use std::{
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -414,7 +414,7 @@ async fn look(
             let active = window.is_active();
             #[cfg(windows)]
             let changed = {
-                screen.allow(shared.monitors.load(Relaxed));
+                screen.allow(shared.monitors.load(std::sync::atomic::Ordering::Relaxed));
                 screen.step(window, &mut events, active)
             };
             #[cfg(not(windows))]
