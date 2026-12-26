@@ -49,6 +49,10 @@ const TICK: Duration = Duration::from_millis(500);
 /// How long it says that the files are here, or why not.
 const READY: Duration = Duration::from_secs(30);
 const FAILED: Duration = Duration::from_secs(8);
+const TOO_MANY: [&str; 2] = [
+    "Too many files for the other computer",
+    "It takes 1000 at once. Pack them into one file first.",
+];
 
 #[derive(Default)]
 struct State {
@@ -279,19 +283,26 @@ impl Clipboard {
                     }
                     // Walking through folders can take a while.
                     drop(state);
-                    let entries = pasted::walk(pasted::listed(&found)).unwrap_or_else(|e| {
-                        eprintln!("Copied files are not offered to the client: {e:#}");
-                        Vec::new()
-                    });
+                    let entries = pasted::walk(pasted::listed(&found));
                     let mut state = self.0.lock().unwrap();
                     if !state.desk.as_ref().is_some_and(|d| Arc::ptr_eq(d, desk)) {
                         return Ok(());
                     }
-                    if entries.is_empty() {
-                        state.announce();
-                    } else {
-                        let list = state.outgoing.offer_tree(entries);
-                        state.send(list);
+                    match entries {
+                        Ok(entries) if entries.is_empty() => state.announce(),
+                        Ok(entries) => {
+                            let list = state.outgoing.offer_tree(entries);
+                            state.send(list);
+                        }
+                        // There are too many.
+                        Err(e) => {
+                            eprintln!("Copied files are not offered to the client: {e:#}");
+                            state.announce();
+                            state.word = Some((TOO_MANY, Instant::now() + FAILED));
+                            state.tell();
+                            state.turn += 1;
+                            self.attend(state.turn);
+                        }
                     }
                 }
                 // A click on the window stops the fetch, or closes it.

@@ -112,6 +112,19 @@ def main():
         print("ok ", name)
         stop(a)
 
+    # FreeRDP fails without a file to begin with, so it gets an empty one.
+    with open(ROOT + "/tiles", "wb") as f:
+        f.write(b"RDP8bmp\0" + (6).to_bytes(4, "little"))
+    took = []
+    for _ in range(2):
+        a = client(password, "/gfx", f"/cache:persist-file:{ROOT}/tiles")
+        until("exact pixels, with a kept cache", lambda: same((1280, 800)), 40)
+        out = subprocess.run(["ss", "-tinH", f"sport = :{PORT}"], capture_output=True, text=True).stdout
+        took.append(sum(map(int, re.findall(r"bytes_acked:(\d+)", out))))
+        stop(a)
+    assert took[1] < took[0] / 4, f"tiles the client kept are sent again: {took}"
+    print(f"ok  tiles kept from the last time stay away, {took[0] // 1000} kB then {took[1] // 1000} kB")
+
     a = client(password, "/gfx", "/dynamic-resolution")
     until("sign in again", lambda: same((1280, 800)), 40)
     window = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "FreeRDP"], env=env | {"DISPLAY": VIEW},
@@ -406,6 +419,17 @@ def files():
     until("a large one", again, 100)
     assert content(got[0]) == content(big)
     print(f"ok  a large one is there {time.time() - began:.0f} s after the first try")
+
+    many = ROOT + "/mine/many"
+    os.mkdir(many)
+    for i in range(1000):
+        open(f"{many}/{i}", "w").close()
+    noticed = lambda: bytes((88, 160, 255)) * 200 in host()[1]
+    assert not noticed()
+    copy(there, many)
+    assert noticed() and not paste(here)
+    until("the window about too many files closes", lambda: not noticed())
+    print("ok  too many files are not offered, and a window says so")
 
     stop(a)
     time.sleep(3)

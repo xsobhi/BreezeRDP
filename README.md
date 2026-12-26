@@ -88,7 +88,7 @@ loginctl enable-linger   # start with the computer, without anyone signed in
 - `--udp` offers UDP on the same port to clients that support it, and needs that port open for UDP too. On a line that loses packets typing gets faster, but the first picture does not.
 - Two user services do the work: `breezerdp-desktop` holds the desktop, `breezerdp-host` lets you in. `systemctl --user restart breezerdp-host` leaves the desktop alone. `systemctl --user disable --now breezerdp-host breezerdp-desktop` ends both. Save your work first.
 
-Clients that open the RDP graphics pipeline get only what changed: fills, moved areas, tiles they already have and exact text. Photos arrive as a rough picture first and become exact when the line is free. Other clients get compressed bitmaps.
+Clients that open the RDP graphics pipeline get only what changed: fills, moved areas, tiles they already have and exact text. Tiles a client kept from an earlier session are not sent again. Photos arrive as a rough picture first and become exact when the line is free. Other clients get compressed bitmaps.
 
 ## Running a temporary desktop on Linux
 
