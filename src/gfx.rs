@@ -214,6 +214,8 @@ impl Painter {
             drawing: None,
             shown: Vec::new(),
             ahead: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            film: None,
             totals: Totals::default(),
             display,
             handle,
@@ -381,6 +383,9 @@ struct Work {
     /// Pictures made while the line was busy, with their place, quality and
     /// the time of the last change they contain.
     ahead: HashMap<(usize, usize), ([Vec<u8>; 3], Quality, Instant)>,
+    /// The video that plays, its place and the surface it is decoded on.
+    #[cfg(target_os = "linux")]
+    film: Option<(crate::film::Film, Rect, u16)>,
     totals: Totals,
     /// What compression leaves of the commands, for estimates.
     ratio: f64,
@@ -580,6 +585,27 @@ fn planar(canvas: &Canvas, r: Rect) -> Result<Vec<u8>> {
     Ok(best)
 }
 
+/// The command in an uncompressed message (MS-RDPEGFX 2.2.5).
+fn unwrap(message: &[u8]) -> Option<Vec<u8>> {
+    const ONE: u8 = 0xe0;
+    const SEVERAL: u8 = 0xe1;
+    const PLAIN: u8 = 0x04;
+    match message {
+        [ONE, PLAIN, command @ ..] => Some(command.to_vec()),
+        // The number of pieces and the size of all, then each with its size.
+        [SEVERAL, _, _, _, _, _, _, rest @ ..] => {
+            let (mut out, mut rest) = (Vec::new(), rest);
+            while let Some((size, more)) = rest.split_first_chunk::<4>() {
+                let (piece, more) = more.split_at_checked(u32::from_le_bytes(*size) as usize)?;
+                out.extend(piece.strip_prefix(&[PLAIN])?);
+                rest = more;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 /// Queue commands and take them out again under one lock. With each answer to
 /// the client the server sends whatever is queued, which would be too early.
 fn take(
@@ -722,6 +748,15 @@ impl Work {
                 }
                 busy = now.elapsed();
             }
+            #[cfg(target_os = "linux")]
+            if canvas.film().is_none()
+                && let Some((_, _, old)) = self.film.take()
+            {
+                self.queue(&mut batch, true, |s| {
+                    s.delete_surface(old);
+                    None
+                })?;
+            }
             let speed = self.pacer.speed();
             while batch.size < room
                 && let Next::Op(op) = canvas.next(now, speed, false)
@@ -783,15 +818,25 @@ impl Work {
             " (progressive {rough}, H.264 {}, small cache {})",
             able.avc420, able.small_cache
         );
+        #[cfg(target_os = "linux")]
+        let films = able.avc420 && crate::film::available();
         drop(server);
         let mut canvas = Canvas::new(size.width.into(), size.height.into(), slots);
         canvas.rough = rough;
+        #[cfg(target_os = "linux")]
+        {
+            canvas.films = films;
+        }
         self.resize(&mut canvas, size)?;
         Ok(canvas)
     }
 
     fn resize(&mut self, canvas: &mut Canvas, size: DesktopSize) -> Result<()> {
         canvas.resized(size.width.into(), size.height.into());
+        #[cfg(target_os = "linux")]
+        {
+            self.film = None;
+        }
         let mut batch = Batch::default();
         let (mut surface, mut hidden) = (None, None);
         self.queue(&mut batch, true, |server| {
@@ -823,12 +868,8 @@ impl Work {
         let (frame, messages) = take(&self.handle, make);
         for message in messages {
             let wrapped = encode_vec(message.as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
-            // Two bytes say that one uncompressed piece follows.
-            ensure!(
-                wrapped.starts_with(&[0xe0, 0x04]),
-                "Graphics command too large"
-            );
-            let command = &wrapped[2..];
+            let command = unwrap(&wrapped).context("Graphics command too large")?;
+            let command = &command[..];
             if [START, END].contains(&u16::from_le_bytes([command[0], command[1]])) {
                 continue;
             }
@@ -882,6 +923,16 @@ impl Work {
             batch.photos.push((picture, rect, quality));
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        if let Op::Film { area, rects } = op {
+            self.photos(batch)?;
+            if let Err(e) = self.play(batch, canvas, area, rects) {
+                // The tiles count as rough and get better the usual way.
+                eprintln!("No video any more: {e:#}");
+                canvas.no_films();
+            }
+            return Ok(());
+        }
         let time = self.started.elapsed().as_millis() as u32;
         let point = |x: usize, y: usize| Point {
             x: x as u16,
@@ -915,7 +966,7 @@ impl Work {
                 self.ahead.clear();
                 true
             }
-            Op::Photo { .. } => unreachable!(),
+            Op::Photo { .. } | Op::Film { .. } => unreachable!(),
             Op::Text(r) => {
                 let source = bytes(&canvas.pixels(r));
                 let data = self.text.encode(&source, r.w as u16, r.h as u16);
@@ -954,6 +1005,73 @@ impl Work {
         // Codec state and cache differ from the client's now. Starting again
         // is safe, going on is not.
         ensure!(sent, CLOSED);
+        Ok(())
+    }
+
+    /// The next picture of a video. It is decoded on a surface of its own and
+    /// only what changed in it is copied to the desktop.
+    #[cfg(target_os = "linux")]
+    fn play(
+        &mut self,
+        batch: &mut Batch,
+        canvas: &mut Canvas,
+        area: Rect,
+        rects: Vec<Rect>,
+    ) -> Result<()> {
+        use crate::film::{Film, size};
+        use ironrdp_egfx::pdu::Avc420Region;
+        let time = self.started.elapsed().as_millis() as u32;
+        let speed = self.pacer.speed().unwrap_or(125_000.);
+        if self.film.as_ref().is_none_or(|f| f.1 != area) {
+            let old = self.film.take();
+            let (width, height) = size(area.w, area.h);
+            let mut id = None;
+            self.queue(batch, true, |s| {
+                if let Some((_, _, old)) = old {
+                    s.delete_surface(old);
+                }
+                id = s.create_surface(width as u16, height as u16);
+                None
+            })?;
+            let film = Film::new(area.w, area.h, speed)?;
+            self.film = Some((film, area, id.context(CLOSED)?));
+        }
+        let (film, _, id) = self.film.as_mut().context("no video")?;
+        let id = *id;
+        let pixels = canvas.pixels(area);
+        let data = film.encode(pixels.chunks(area.w), speed, time.into())?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let inside = |r: &Rect| Rect {
+            x: r.x - area.x,
+            y: r.y - area.y,
+            ..*r
+        };
+        let regions: Vec<Avc420Region> = rects
+            .iter()
+            .map(|r| {
+                let e = edges(inside(r));
+                Avc420Region::new(e.left, e.top, e.right, e.bottom, 26, 100)
+            })
+            .collect();
+        let main = self.surface;
+        // Nothing in it is worth compressing.
+        let mut sent = self.queue(batch, false, |s| {
+            s.try_send_avc420_frame(id, &data, &regions, time).ok()
+        })?;
+        for r in rects {
+            let at = vec![Point {
+                x: r.x as u16,
+                y: r.y as u16,
+            }];
+            sent &= self.queue(batch, true, |s| {
+                s.try_send_surface_to_surface(id, edges(inside(&r)), main, at, time)
+                    .ok()
+            })?;
+        }
+        ensure!(sent, CLOSED);
+        batch.pictures = true;
         Ok(())
     }
 

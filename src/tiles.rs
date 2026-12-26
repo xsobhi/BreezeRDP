@@ -41,6 +41,12 @@ const LOOK: Duration = Duration::from_millis(16);
 const LATE: Duration = Duration::from_millis(250);
 /// Bytes per second until the line is measured.
 const UNMEASURED: f64 = 125_000.;
+/// So many tiles that keep changing for this long are a video.
+const FILM: usize = 4;
+const FILM_START: Duration = Duration::from_millis(500);
+/// Shortest time between its pictures, and quiet time until it is over.
+const FILM_FRAME: Duration = Duration::from_millis(40);
+const FILM_END: Duration = Duration::from_secs(1);
 /// Quiet time before the client keeps a copy of a tile.
 const KEEP: Duration = Duration::from_millis(1000);
 /// Tiles below this many runs of colour are cheaper to send than to keep.
@@ -106,6 +112,11 @@ pub enum Op {
     },
     /// Any pixels, exact.
     Exact(Rect),
+    /// The next picture of the video in `area`. Only `rects` are shown.
+    Film {
+        area: Rect,
+        rects: Vec<Rect>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -126,6 +137,7 @@ struct Tile {
     /// Rises with every large change and halves each second: video is hot.
     heat: f32,
     heated: Instant,
+    play: Play,
     touched: bool,
     kept: bool,
     /// Grows with each time a tile is sent.
@@ -136,6 +148,41 @@ struct Tile {
     newer: bool,
     /// What the visible surface has while a better picture is drawn.
     before: Quality,
+}
+
+/// Like the heat, but without what only moved.
+#[derive(Clone, Copy)]
+struct Play {
+    level: f32,
+    last: Instant,
+    since: Instant,
+}
+
+impl Play {
+    fn new(at: Instant) -> Self {
+        Self {
+            level: 0.,
+            last: at,
+            since: at,
+        }
+    }
+
+    fn now(&self, at: Instant) -> f32 {
+        self.level * 0.5f32.powf(at.saturating_duration_since(self.last).as_secs_f32())
+    }
+
+    fn warm(&mut self, at: Instant) {
+        self.level = self.now(at);
+        if self.level < 0.5 {
+            self.since = at;
+        }
+        (self.level, self.last) = (self.level + 1., at);
+    }
+
+    /// More than one and a half large changes a second.
+    fn hot(&self, at: Instant) -> bool {
+        self.now(at) > 2.5 && at.saturating_duration_since(self.since) >= FILM_START
+    }
 }
 
 /// What is drawn on the hidden surface.
@@ -150,6 +197,15 @@ struct Scene {
     /// and on a fast line the first one would be shown alone.
     quiet: bool,
     quality: Quality,
+}
+
+/// A part of the screen that keeps changing, made of whole tiles.
+// shortcut: only one at a time. Two videos side by side are sent as pictures.
+#[derive(Clone, Copy)]
+struct Film {
+    area: Rect,
+    sent: Option<Instant>,
+    changed: Instant,
 }
 
 /// What the client keeps in its bitmap cache, by content.
@@ -212,6 +268,9 @@ pub struct Canvas {
     later: Vec<u32>,
     /// First large change that waits for the end of the scene.
     held: Option<Instant>,
+    /// Both sides can do video.
+    pub films: bool,
+    film: Option<Film>,
 }
 
 impl Canvas {
@@ -225,6 +284,7 @@ impl Canvas {
             changed: Instant::now(),
             heat: 0.,
             heated: Instant::now(),
+            play: Play::new(Instant::now()),
             touched: true,
             kept: false,
             turn: 0,
@@ -252,6 +312,8 @@ impl Canvas {
             scene: None,
             later: Vec::new(),
             held: None,
+            films: false,
+            film: None,
         }
     }
 
@@ -261,6 +323,7 @@ impl Canvas {
         *self = Self {
             kept,
             rough,
+            films: self.films,
             stages: self.stages,
             ..Self::new(width, height, 0)
         };
@@ -269,6 +332,7 @@ impl Canvas {
     /// The client asks for the whole desktop again.
     pub fn forget(&mut self) {
         self.end_scene();
+        self.film = None;
         for tile in &mut self.tiles {
             tile.quality = Quality::Unknown;
             tile.touched = true;
@@ -437,6 +501,7 @@ impl Canvas {
             tile.kept = false;
         }
         let mut large: Vec<usize> = touched.iter().copied().filter(|&i| self.large(i)).collect();
+        self.watch(&mut touched, &mut large, at);
         if self.scene.is_some_and(|s| s.frozen) {
             self.hold(&mut touched, &mut large, at);
         }
@@ -446,6 +511,7 @@ impl Canvas {
             tile.heat = tile.heat * 0.5f32.powf(past) + 1.;
             tile.heated = at;
         }
+        let changed = large.clone();
         let mut added = self.cast(&touched, &large, at);
         large.retain(|&i| self.tiles[i].quality != Quality::Unknown);
         let mut copies = Vec::new();
@@ -467,8 +533,15 @@ impl Canvas {
             for copy in &copies {
                 review.extend(self.moved(copy));
             }
+            review.extend(&added);
             review.sort_unstable();
             review.dedup();
+        }
+        // While something scrolls, the row that comes into view changes each time.
+        for i in changed {
+            if copies.is_empty() && self.large(i) {
+                self.tiles[i].play.warm(at);
+            }
         }
         // What the visible surface has there is the start of the hidden one.
         added.retain(|&i| self.tiles[i].quality != Quality::Unknown || !copies.is_empty());
@@ -485,7 +558,7 @@ impl Canvas {
         // Small changes first: they are what the user is doing. Video last,
         // and what waited longest first, or its lower half would never move.
         self.queue = (0..self.tiles.len())
-            .filter(|&i| self.tiles[i].dirty.is_some())
+            .filter(|&i| self.tiles[i].dirty.is_some() && !self.filmed(i))
             .collect();
         let tiles = &self.tiles;
         let better = self.scene.is_some_and(|s| s.since.is_none());
@@ -502,6 +575,140 @@ impl Canvas {
             std::cmp::Reverse((class, tile.turn, i))
         });
         copies
+    }
+
+    /// The video takes care of this tile.
+    fn filmed(&self, i: usize) -> bool {
+        self.film.is_some_and(|f| {
+            let r = self.tile_rect(i);
+            let (x, y) = (f.area.x..f.area.x + f.area.w, f.area.y..f.area.y + f.area.h);
+            x.contains(&r.x) && y.contains(&r.y) && !self.tiles[i].staged
+        })
+    }
+
+    /// Find where a video plays. Its tiles are taken out of both lists.
+    fn watch(&mut self, touched: &mut Vec<usize>, large: &mut Vec<usize>, at: Instant) {
+        if !self.films {
+            return;
+        }
+        let hot = |i: usize| self.tiles[i].play.hot(at);
+        if let Some(film) = self.film {
+            let outside = || large.iter().filter(|&&i| !self.filmed(i));
+            let over = at.saturating_duration_since(film.changed) >= FILM_END;
+            // Another page, or the video has another place now.
+            if over || outside().count() >= MANY || outside().filter(|&&i| hot(i)).count() >= FILM {
+                let mut left: Vec<usize> = (0..self.tiles.len())
+                    .filter(|&i| self.filmed(i) && self.tiles[i].dirty.is_some())
+                    .collect();
+                touched.append(&mut left);
+                touched.sort_unstable();
+                touched.dedup();
+                self.film = None;
+                for tile in &mut self.tiles {
+                    tile.play = Play::new(at);
+                }
+            }
+        } else if self.scene.is_none_or(|s| s.since.is_none())
+            && let Some(area) = self.playing(touched, hot)
+        {
+            // An improvement on its way would be older than the video.
+            self.end_scene();
+            self.film = Some(Film {
+                area,
+                sent: None,
+                changed: at,
+            });
+        }
+        let count = touched.len();
+        touched.retain(|&i| !self.filmed(i));
+        large.retain(|&i| !self.filmed(i));
+        if let Some(film) = &mut self.film
+            && touched.len() < count
+        {
+            film.changed = at;
+        }
+    }
+
+    /// The tiles where most of a rectangle is `hot`.
+    fn playing(&self, touched: &[usize], hot: impl Fn(usize) -> bool) -> Option<Rect> {
+        let found: Vec<(usize, usize)> = (0..self.tiles.len())
+            .filter(|&i| hot(i))
+            .map(|i| (i % self.cols, i / self.cols))
+            .collect();
+        let (mut left, mut top) = (usize::MAX, usize::MAX);
+        let (mut right, mut bottom) = (0, 0);
+        for &(x, y) in &found {
+            (left, right) = (left.min(x), right.max(x));
+            (top, bottom) = (top.min(y), bottom.max(y));
+        }
+        if found.len() < FILM || found.len() * 5 < (right - left + 1) * (bottom - top + 1) * 3 {
+            return None;
+        }
+        // Its edges may cover only a little of the tiles around.
+        let also = |cols: std::ops::RangeInclusive<usize>,
+                    rows: std::ops::RangeInclusive<usize>| {
+            touched
+                .iter()
+                .any(|i| cols.contains(&(i % self.cols)) && rows.contains(&(i / self.cols)))
+        };
+        let (l, t) = (left.saturating_sub(1), top.saturating_sub(1));
+        left -= usize::from(l < left && also(l..=l, top..=bottom));
+        right += usize::from(also(right + 1..=right + 1, top..=bottom));
+        top -= usize::from(t < top && also(left..=right, t..=t));
+        bottom += usize::from(also(left..=right, bottom + 1..=bottom + 1));
+        let first = self.tile_rect(top * self.cols + left);
+        let last = self.tile_rect(bottom * self.cols + right);
+        Some(Rect {
+            x: first.x,
+            y: first.y,
+            w: last.x + last.w - first.x,
+            h: last.y + last.h - first.y,
+        })
+    }
+
+    /// It does not work. What was left to the video is looked at again.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn no_films(&mut self) {
+        (self.films, self.film) = (false, None);
+        for tile in &mut self.tiles {
+            tile.touched |= tile.dirty.is_some();
+        }
+    }
+
+    /// Where a video plays now.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn film(&self) -> Option<Rect> {
+        self.film.map(|f| f.area)
+    }
+
+    /// The next picture of the video, or the time until there may be one.
+    fn shoot(&mut self, at: Instant) -> Result<Op, Option<Duration>> {
+        let film = self.film.ok_or(None)?;
+        let dirty: Vec<usize> = (0..self.tiles.len())
+            .filter(|&i| self.tiles[i].dirty.is_some() && self.filmed(i))
+            .collect();
+        if dirty.is_empty() {
+            return Err(None);
+        }
+        let past = film.sent.map(|sent| at.saturating_duration_since(sent));
+        if let Some(wait) = past.and_then(|past| FILM_FRAME.checked_sub(past))
+            && !wait.is_zero()
+        {
+            return Err(Some(wait));
+        }
+        self.film = Some(Film {
+            sent: Some(at),
+            ..film
+        });
+        for &i in &dirty {
+            self.commit(self.tile_rect(i));
+            self.tiles[i].dirty = None;
+            self.tiles[i].quality = Quality::Rough;
+        }
+        Ok(Op::Film {
+            area: film.area,
+            rects: self.areas(&dirty),
+        })
     }
 
     /// More than a quarter of the tile changed.
@@ -557,7 +764,7 @@ impl Canvas {
                     quality: Quality::Exact,
                 });
                 let dirty: Vec<usize> = (0..self.tiles.len())
-                    .filter(|&i| self.tiles[i].dirty.is_some())
+                    .filter(|&i| self.tiles[i].dirty.is_some() && !self.filmed(i))
                     .collect();
                 if moving {
                     self.near(large, &dirty)
@@ -1006,13 +1213,24 @@ impl Canvas {
                 return Next::Op(self.send(i, dirty, speed));
             }
         }
+        // What the user does comes before a video, better pictures after it.
+        let film = match self.shoot(at) {
+            Ok(op) => return Next::Op(op),
+            Err(wait) => wait,
+        };
         if !spare {
             return Next::Nothing;
         }
-        if self.scene.is_some_and(|s| s.since.is_some()) {
-            return Next::Later(LOOK);
+        let next = if self.scene.is_some_and(|s| s.since.is_some()) {
+            Next::Later(LOOK)
+        } else {
+            self.improve(at, speed)
+        };
+        match (next, film) {
+            (Next::Later(a), Some(b)) => Next::Later(a.min(b)),
+            (Next::Nothing, Some(b)) => Next::Later(b),
+            (next, _) => next,
         }
-        self.improve(at, speed)
     }
 
     fn paste(&mut self, i: usize, whole: Rect) -> Option<Op> {
@@ -1361,9 +1579,11 @@ mod tests {
                 Op::Copy { x, y, .. } | Op::Paste { x, y, .. } => (*x, *y),
                 Op::Text(r) | Op::Exact(r) => (r.x, r.y),
                 Op::Keep { rect, .. } | Op::Photo { rect, .. } => (rect.x, rect.y),
+                Op::Film { area, .. } => (area.x, area.y),
                 Op::Stage(_) | Op::Show { .. } => unreachable!(),
             };
-            let hidden = canvas.hidden(place.0, place.1);
+            let film = matches!(op, Op::Film { .. });
+            let hidden = !film && canvas.hidden(place.0, place.1);
             if hidden {
                 std::mem::swap(&mut self.screen, &mut self.hidden);
             }
@@ -1404,6 +1624,15 @@ mod tests {
                     let pixels: Vec<u32> = canvas.pixels(rect).iter().map(|p| p ^ off).collect();
                     self.put(rect, &pixels);
                     if fine { "fine" } else { "rough" }
+                }
+                Op::Film { area, rects } => {
+                    for r in rects {
+                        assert!(r.x >= area.x && r.x + r.w <= area.x + area.w);
+                        assert!(r.y >= area.y && r.y + r.h <= area.y + area.h);
+                        let pixels: Vec<u32> = canvas.pixels(r).iter().map(|p| p ^ ROUGH).collect();
+                        self.put(r, &pixels);
+                    }
+                    "film"
                 }
                 Op::Stage(_) | Op::Show { .. } => unreachable!(),
             };
@@ -1718,20 +1947,73 @@ mod tests {
         rig.idle(SLOW);
     }
 
+    /// Its tiles are sent only as video, and nothing else is.
+    #[test]
+    fn a_video_gets_its_own_way() {
+        let mut rig = Rig::new(W, H, 100);
+        (rig.canvas.stages, rig.canvas.films) = (true, true);
+        let mut desktop = page(0);
+        rig.show(&desktop, SLOW);
+        rig.idle(SLOW);
+        // Not at the edges of tiles, and with a letter typed in between.
+        let play = |rig: &mut Rig, desktop: &mut Vec<u32>, frames: std::ops::Range<u32>| {
+            let mut used = Vec::new();
+            for seed in frames {
+                let picture = photo(seed * 2);
+                for y in 40..300 {
+                    let row = y * W + 100..y * W + 420;
+                    desktop[row.clone()].copy_from_slice(&picture[row]);
+                }
+                rig.at += Duration::from_millis(24);
+                used.extend(rig.show(desktop, SLOW));
+            }
+            used
+        };
+        assert!(
+            !play(&mut rig, &mut desktop, 10..15).contains(&"film"),
+            "too early"
+        );
+        play(&mut rig, &mut desktop, 15..60);
+        let used = play(&mut rig, &mut desktop, 60..70);
+        assert!(used.iter().all(|u| *u == "film"), "{used:?}");
+        assert!(used.len() >= 9);
+        desktop[480 * W + 300] = 0xffff_0000;
+        let used = play(&mut rig, &mut desktop, 70..71);
+        assert_eq!(used, ["fill", "film"]);
+        rig.idle(SLOW);
+        assert!(is(&rig.client.screen, &desktop));
+        // A new page over everything ends it at once.
+        play(&mut rig, &mut desktop, 71..73);
+        assert!(!rig.show(&photo(1), SLOW).contains(&"film"));
+        rig.idle(SLOW);
+
+        // What only moves is no video.
+        let long: Vec<u32> = [page(3), page(4), page(5)].concat();
+        let mut used = Vec::new();
+        for step in 0..60 {
+            rig.at += Duration::from_millis(24);
+            used.extend(rig.show(&long[step * 16 * W..][..W * H], SLOW));
+        }
+        assert!(!used.contains(&"film"), "{used:?}");
+    }
+
     /// Whatever happens, in the end the client shows the desktop.
     #[test]
     fn any_mix_settles_exactly() {
         for stages in [false, true] {
-            mix(stages);
+            for films in [false, true] {
+                mix(stages, films);
+            }
         }
     }
 
-    fn mix(stages: bool) {
+    fn mix(stages: bool, films: bool) {
         let mut random = noise(99);
         let mut rig = Rig::new(W, H, 40);
-        rig.canvas.stages = stages;
-        let mut desktop = page(0);
+        (rig.canvas.stages, rig.canvas.films) = (stages, films);
+        let (mut desktop, mut seen) = (page(0), false);
         for step in 0..120 {
+            seen |= rig.canvas.film.is_some();
             let n = |max: usize, r: u32| r as usize % max;
             let (x, y) = (n(W - 20, random()), n(H - 20, random()));
             let (w, h) = (1 + n(W - x, random()), 1 + n(H - y, random()));
@@ -1772,7 +2054,9 @@ mod tests {
                 continue;
             }
             rig.show(&desktop, if step % 3 == 0 { 1e9 } else { SLOW });
-            if step % 10 == 9 {
+            if films && step % 40 < 30 {
+                rig.at += Duration::from_millis(40);
+            } else if step % 10 == 9 {
                 rig.idle(SLOW);
             }
             if step == 60 {
@@ -1781,6 +2065,7 @@ mod tests {
             }
         }
         rig.idle(SLOW);
+        assert_eq!(seen, films);
         rig.canvas.resized(300, 200);
         rig.client = Client {
             cache: std::mem::take(&mut rig.client.cache),

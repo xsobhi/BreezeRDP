@@ -16,6 +16,8 @@ mod displays;
 // The viewers use the rest of it.
 #[allow(dead_code)]
 mod files;
+#[cfg(target_os = "linux")]
+mod film;
 mod gfx;
 #[cfg(target_os = "linux")]
 mod guests;

@@ -80,6 +80,7 @@ loginctl enable-linger   # start with the computer, without anyone signed in
 `breezerdp session code` adds a second step to that: it shows a key for an app like Google Authenticator, and from then on a page asks for the app's six digits after the password. Until they are right there is no desktop, no list of displays, no clipboard and no sound, and whoever is signed in stays. A code counts once, and five wrong ones close sign-in for that address like wrong passwords do. `--trust 10.0.0.0/8` asks nobody at those addresses, `--off` ends it. After a right code the same address is not asked again for 12 hours; `--remember 0` asks every time, another number sets the hours. The password is always needed, and restarting the host forgets all addresses. The clock of the computer has to be right.
 
 - The desktop is `~/.xsession` if you have one, otherwise LXQt or Xfce. To choose another, append `--` and the command.
+- The desktop never counts as idle, so no screensaver starts on it and it does not lock itself. It is behind the sign-in, and no monitor shows it.
 - The screen takes the size of the client's window, up to 5120×2880. Programs started after that use its scale.
 - The keyboard layout follows the client. `--keyboard us,ara` sets fixed layouts, switched with Alt+Shift.
 - If other X displays of your user are open, a page after signing in lets you choose one. Ctrl+Alt+Shift+D returns to it. Displays that BreezeRDP did not start keep their size and settings.
@@ -88,7 +89,7 @@ loginctl enable-linger   # start with the computer, without anyone signed in
 - `--udp` offers UDP on the same port to clients that support it, and needs that port open for UDP too. On a line that loses packets typing gets faster, but the first picture does not.
 - Two user services do the work: `breezerdp-desktop` holds the desktop, `breezerdp-host` lets you in. `systemctl --user restart breezerdp-host` leaves the desktop alone. `systemctl --user disable --now breezerdp-host breezerdp-desktop` ends both. Save your work first.
 
-Clients that open the RDP graphics pipeline get only what changed: fills, moved areas, tiles they already have and exact text. Tiles a client kept from an earlier session are not sent again. Photos arrive as a rough picture first and become exact when the line is free. Other clients get compressed bitmaps.
+Clients that open the RDP graphics pipeline get only what changed: fills, moved areas, tiles they already have and exact text. Tiles a client kept from an earlier session are not sent again. Photos arrive as a rough picture first and become exact when the line is free. A video goes to clients with H.264 as H.264, if this computer has the OpenH264 library (`libopenh264-7` on Ubuntu 24.04, or [Cisco's](https://github.com/cisco/openh264/releases)); it is not part of BreezeRDP. Without it a video is sent as pictures. Other clients get compressed bitmaps.
 
 ## Running a temporary desktop on Linux
 

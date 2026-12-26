@@ -41,7 +41,7 @@ def log(name):
         return f.read()
 
 
-def until(what, check, seconds=20):
+def until(what, check, seconds=20, seen=lambda: ""):
     end = time.time() + seconds
     while time.time() < end:
         if check():
@@ -52,7 +52,7 @@ def until(what, check, seconds=20):
             (w, h), rgb = picture
             with open(f"{ROOT}/{name}.ppm", "wb") as f:
                 f.write(b"P6 %d %d 255\n" % (w, h) + rgb)
-    sys.exit(f"FAILED: {what}\n--- host\n{log('host')[-3000:]}")
+    sys.exit(f"FAILED: {what} {seen()}\n--- host\n{log('host')[-3000:]}")
 
 
 def grab(display, auth=None):
@@ -221,6 +221,13 @@ def displays():
     def typed(name):
         return re.findall(r"keysym \S+, (\w+)\)", log(f"prog{name[1:]}1"))
 
+    # A fresh openbox now and then swallows its first click, without us too. And FreeRDP sends the
+    # mouse on a channel of its own, which keys can overtake while it is busy.
+    def click(name):
+        tool("xdotool", "mousemove", "300", "300", "click", "1")
+        time.sleep(1)
+        return "ButtonRelease" in log(f"prog{name[1:]}1")
+
     for i in range(3):
         bad = client("not the password", "/gfx", log=f"bad{i}")
         until("a wrong password is refused", lambda: bad.poll() is not None)
@@ -234,14 +241,7 @@ def displays():
         key(*(["Right", "Return"] if first else ["Return"]))
         until(f"a display opens by key, {way}", lambda: shows(":170") if more == ["/gfx"] else "At display :170" in log("host"))
         if first:
-            # A fresh openbox now and then swallows its first click, without us too. And FreeRDP sends the
-            # mouse on a channel of its own, which keys can overtake while it is busy.
-            def click():
-                tool("xdotool", "mousemove", "300", "300", "click", "1")
-                time.sleep(1)
-                return "ButtonRelease" in log("prog1701")
-
-            until("a click arrives", click, seconds=5)
+            until("a click arrives", lambda: click(":170"), seconds=5)
             tool("xdotool", "key", "--delay", "60", "a", "Left", "Delete", "Super_L")
             until("keys arrive", lambda: typed(":170")[::2] == ["a", "Left", "Delete", "Super_L"])
         # FreeRDP itself takes Ctrl+Alt+D, so D goes down first.
@@ -261,8 +261,9 @@ def displays():
     before_keys = typed(":170")
     tool("xdotool", "mousemove", "865", "250", "click", "1")
     until("a display opens by click", lambda: "At display :171" in log("host") and shows(":171"))
-    tool("xdotool", "mousemove", "300", "300", "click", "1", "key", "--delay", "60", "b", "Left", "Delete", "KP_Enter", "Super_L")
-    until("keys arrive under older key numbers", lambda: typed(":171")[::2] == ["b", "Left", "Delete", "KP_Enter", "Super_L"])
+    until("a click arrives there too", lambda: click(":171"), seconds=5)
+    tool("xdotool", "key", "--delay", "60", "b", "Left", "Delete", "KP_Enter", "Super_L")
+    until("keys arrive under older key numbers", lambda: typed(":171")[::2] == ["b", "Left", "Delete", "KP_Enter", "Super_L"], seen=lambda: typed(":171"))
     assert typed(":170") == before_keys, "keys went elsewhere too"
     tool("xdotool", "windowsize", window, "1200", "850")
     time.sleep(3)
@@ -307,7 +308,7 @@ else:
 
     stop(a, signal.SIGKILL)
     a = client(password, "/gfx")
-    until("back at the same display after a break", lambda: log("host").count("At display :171") == 2 and shows(":171"))
+    until("back at the same display after a break", lambda: log("host").count("At display :171") == 2 and shows(":171"), seen=lambda: (log("host").count("At display :171"), shows(":171")))
     print("ok  a client that lost its line returns to its display")
 
     stop(foreign[":171"], signal.SIGKILL)

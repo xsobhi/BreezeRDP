@@ -54,6 +54,8 @@ const FIRST_SIZE: DesktopSize = DesktopSize {
 const NO_CODES: &str = "Codes after the password work only with --system-password. Turn them off with: breezerdp session code --off";
 /// Wrong passwords in a row before sign-in is closed for a while.
 const TRIES: u32 = 5;
+/// A screensaver waits a minute at least.
+const AWAKE: Duration = Duration::from_secs(50);
 const SHUT: Duration = Duration::from_secs(60);
 const SHUT_LONGEST: Duration = Duration::from_secs(900);
 
@@ -514,7 +516,14 @@ fn desktop(command: Vec<OsString>) -> Result<()> {
         .context("Cannot start the desktop")?;
     write_private(&place, shown.as_bytes())?;
     println!("Desktop on {shown}");
+    let mut poked = Instant::now();
     let reason = loop {
+        // A screensaver would only cost bandwidth: nobody sees this screen
+        // without signing in.
+        if poked.elapsed() >= AWAKE {
+            poked = Instant::now();
+            let _ = x11::poke(&shown);
+        }
         if let Some(status) = desktop.try_wait()? {
             break format!("The desktop ended ({status})");
         }

@@ -18,6 +18,7 @@ use x11rb::{
         shm::{self, ConnectionExt as _},
         xfixes::{self, ConnectionExt as _},
         xproto::{self, ConnectionExt as _},
+        xtest::ConnectionExt as _,
     },
     rust_connection::RustConnection,
 };
@@ -422,6 +423,15 @@ pub fn resize(display: &str, size: DesktopSize, scale: u32) -> Result<DesktopSiz
         width: got.width,
         height: got.height,
     })
+}
+
+/// Move the pointer by nothing, which counts as use of the computer.
+pub fn poke(display: &str) -> Result<()> {
+    const RELATIVE: u8 = 1;
+    let (conn, _) = RustConnection::connect(Some(display))?;
+    conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, RELATIVE, 0, NONE, 0, 0, 0)?
+        .check()?;
+    Ok(())
 }
 
 /// Whether Caps Lock and Num Lock are on.
