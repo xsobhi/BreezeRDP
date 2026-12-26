@@ -2,6 +2,7 @@ use crate::{
     Profile,
     client::{self, Options, Session},
     flow::{self, Order},
+    monitors::Want,
     scene::{Scene, Shared},
 };
 use anyhow::Result;
@@ -217,7 +218,12 @@ use crate::{
 #[cfg(not(windows))]
 struct Screen;
 
-pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Result<()> {
+pub async fn open(
+    mut options: Options,
+    fixed_size: bool,
+    #[cfg_attr(not(windows), allow(unused_variables))] all_monitors: bool,
+    reconnect: bool,
+) -> Result<()> {
     #[cfg(windows)]
     crate::fullscreen::prepare();
     let profile = options.profile;
@@ -226,7 +232,7 @@ pub async fn open(mut options: Options, fixed_size: bool, reconnect: bool) -> Re
     let mut template = options.clone();
     options.password = secret.to_string();
     #[cfg(windows)]
-    let mut screen = Screen::new(options.host.clone());
+    let mut screen = Screen::new(options.host.clone(), all_monitors.then(|| profile.width()));
     #[cfg(not(windows))]
     let mut screen = Screen;
     let mut session = client::connect(options).await?;
@@ -358,12 +364,25 @@ async fn show(
     }
 }
 
+/// The desktop that suits the window as it is now.
+fn wanted(
+    window: &Window,
+    #[cfg_attr(not(windows), allow(unused_variables))] screen: &Screen,
+    profile: Profile,
+) -> Option<Want> {
+    #[cfg(windows)]
+    if let Some(places) = screen.monitors() {
+        return Some(Want::Monitors(places.to_vec()));
+    }
+    requested_size(window.get_size(), profile).map(|(w, h)| Want::Size(w, h))
+}
+
 /// The window's side: draw what came in, and pass on what the person does.
 #[allow(clippy::too_many_arguments)]
 async fn look(
     window: &mut Window,
     input: &mut Input,
-    #[cfg_attr(not(windows), allow(unused_variables))] screen: &mut Screen,
+    screen: &mut Screen,
     shared: &Shared,
     #[cfg(not(windows))] mut scene: Scene,
     orders: UnboundedSender<Order>,
@@ -371,8 +390,8 @@ async fn look(
     (profile, fixed_size, resumed): (Profile, bool, bool),
 ) -> Result<()> {
     let desktop = shared.frame().size;
-    let mut last_request = (desktop.0 as u32, desktop.1 as u32);
-    let mut last_window = window.get_size();
+    let mut last_request = Want::Size(desktop.0 as u32, desktop.1 as u32);
+    let mut last_wanted = wanted(window, screen, profile);
     let mut pending = resumed.then(Instant::now);
     let mut focused = false;
     let _ = orders.send(Order::Focus(false));
@@ -399,7 +418,10 @@ async fn look(
             #[cfg(not(windows))]
             let active = window.is_active();
             #[cfg(windows)]
-            let changed = screen.step(window, &mut events, active);
+            let changed = {
+                screen.allow(shared.monitors.load(std::sync::atomic::Ordering::Relaxed));
+                screen.step(window, &mut events, active)
+            };
             #[cfg(not(windows))]
             let changed = false;
             let events = std::mem::take(&mut events);
@@ -447,17 +469,20 @@ async fn look(
             window.update_with_buffer(&scene.pixels, scene.canvas.0, scene.canvas.1)?;
         }
 
-        if !fixed_size && size != last_window {
-            last_window = size;
-            pending = Some(Instant::now());
+        if !fixed_size {
+            let want = wanted(window, screen, profile);
+            if want != last_wanted {
+                last_wanted = want;
+                pending = Some(Instant::now());
+            }
         }
         if pending.is_some_and(|since| since.elapsed() >= Duration::from_millis(300)) {
             pending = None;
-            if let Some(size) = requested_size(last_window, profile)
-                && size != last_request
+            if let Some(want) = &last_wanted
+                && *want != last_request
             {
-                last_request = size;
-                let _ = orders.send(Order::Resize(size.0, size.1));
+                last_request = want.clone();
+                let _ = orders.send(Order::Resize(want.clone()));
             }
         }
         if let Some(notice) = shared.frame().notice.take() {

@@ -1,11 +1,11 @@
 //! The connection on a task of its own, so that neither a slow drawing nor a
 //! window that is being dragged holds up the network, the sound or the input.
-use crate::{client::Session, scene::Shared};
+use crate::{client::Session, monitors::Want, scene::Shared};
 use anyhow::Result;
 use ironrdp_input::Operation;
 use ironrdp_session::ActiveStageOutput;
 use std::{
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -21,7 +21,7 @@ pub enum Order {
     /// Scroll Lock, Num Lock and Caps Lock, as they are here.
     #[cfg(windows)]
     Locks(bool, bool, bool),
-    Resize(u32, u32),
+    Resize(Want),
     /// The window got or lost the focus.
     Focus(bool),
     /// Game mode in this part of the window, or none.
@@ -55,7 +55,9 @@ pub async fn run(
 ) -> (Result<()>, bool) {
     let result = pass(&mut session, &shared, orders).await;
     shared.ring();
-    (result, session.over_udp())
+    let over_udp = session.over_udp();
+    session.keep_pictures();
+    (result, over_udp)
 }
 
 async fn clipboard(session: &mut Session, shared: &Shared) -> Result<()> {
@@ -73,7 +75,7 @@ async fn pass(
 ) -> Result<()> {
     let mut tick = interval(Duration::from_millis(12));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut size: Option<(u32, u32, Instant)> = None;
+    let mut size: Option<(Want, Instant)> = None;
     let mut next = None;
     #[cfg(windows)]
     let mut game = crate::game::Visit::default();
@@ -89,10 +91,11 @@ async fn pass(
                 }
                 _ = tick.tick() => {
                     clipboard(session, shared).await?;
+                    shared.monitors.store(session.monitors(), Relaxed);
                     // The server may not be ready for a new size yet.
-                    if let Some((width, height, since)) = size
+                    if let Some((want, since)) = &size
                         && (since.elapsed() > Duration::from_secs(5)
-                            || session.resize(width, height).await?)
+                            || session.resize(want).await?)
                     {
                         size = None;
                     }
@@ -146,7 +149,7 @@ async fn pass(
             Some(Order::Game(pane)) => game.order(session, pane).await?,
             Some(Order::Focus(focused)) => session.focus(focused),
             Some(Order::StopFiles) => session.stop_files(),
-            Some(Order::Resize(width, height)) => size = Some((width, height, Instant::now())),
+            Some(Order::Resize(want)) => size = Some((want, Instant::now())),
             None => {}
         }
     }

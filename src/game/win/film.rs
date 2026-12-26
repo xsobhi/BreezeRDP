@@ -17,7 +17,7 @@ use crate::game::{
     run::Host,
     size::Size,
 };
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow};
 use quinn::Connection;
 use std::{
     sync::Arc,
@@ -150,24 +150,25 @@ pub fn film(
         let Some(view) = source.view() else {
             continue;
         };
-
-        if open
-            .as_ref()
-            .is_none_or(|(e, _)| e.settings.size != order.size)
-        {
+        let fits = |(e, _): &(Encoder, _)| e.settings.size == order.size;
+        let fresh = !open.as_ref().is_some_and(fits);
+        if fresh {
             // Some cards allow only a few encoders at a time.
             drop(open.take());
             let encoder = encoders.open(gpu, &order)?;
             let there = Nv12::new(gpu, (order.size.width, order.size.height))?;
             open = Some((encoder, there));
         }
-        let Some((encoder, there)) = &mut open else {
-            bail!("No encoder");
-        };
+        let (encoder, there) = open.as_mut().context("No encoder")?;
         let changed = encoder.follow(order.bitrate);
         convert.encode(gpu, view, there);
         let asked = order.repair.is_some();
         let (data, key) = match encoder.encode(gpu, there, asked) {
+            Ok((_, false)) if fresh => {
+                encoders.failed(&anyhow!("does not start with a key picture"), 1);
+                open = None;
+                continue;
+            }
             Ok(done) => done,
             Err(e) => {
                 encoders.failed(&e, 3);

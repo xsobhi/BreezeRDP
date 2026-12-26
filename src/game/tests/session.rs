@@ -88,6 +88,7 @@ pub async fn with_host<T, F: Future<Output = T>>(
         udp: false,
         clipboard: false,
         sound: false,
+        pictures: false,
     };
     let password = options.password.clone();
     let host = async {

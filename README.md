@@ -104,7 +104,7 @@ breezerdp connect workstation.example.net --user alice --domain EXAMPLE
 
 **Sign-in method.** The viewer offers NLA (CredSSP) and TLS, and the server picks. With NLA the server checks the password before it opens a desktop. A server with TLS only receives the password through the verified connection. If a computer used NLA before and stops offering it, BreezeRDP asks again. The old RDP encryption is never used.
 
-**Graphics.** The viewer offers the RDP graphics pipeline: ClearCodec, planar, RemoteFX and progressive pictures, plus a picture cache of up to 100 MB that lasts for the session. A server without the pipeline draws the older way. H.264 is offered only on Windows, and only after the decoder that comes with Windows has decoded a test picture correctly. `breezerdp check` prints whether it did.
+**Graphics.** The viewer offers the RDP graphics pipeline: ClearCodec, planar, RemoteFX and progressive pictures, plus a picture cache of up to 100 MB. A server without the pipeline draws the older way. H.264 is offered only on Windows, and only after the decoder that comes with Windows has decoded a test picture correctly. `breezerdp check` prints whether it did.
 
 **Slow lines.** With `--profile slow` the viewer asks for a desktop without wallpaper, animations and window contents while dragging, and says that the line is slow. `balanced` asks for the same plain desktop and lets the server measure the line. `native` leaves everything on. Font smoothing stays on in all three. The server decides what it follows.
 
@@ -128,9 +128,15 @@ Game mode opens a UDP port on the host, the port of the session plus one (3391),
 
 `breezerdp game test` measures what a computer can do for game mode. It covers the main screen with a moving picture of its own for about half a minute, runs host and viewer against each other, and writes the time each step takes to `breezerdp-game-test.txt`. The file has the names of the graphics cards, encoders, driver versions and numbers, no pictures.
 
+**Several monitors (Windows).** With **Use all monitors in full screen**, or `--all-monitors`, full screen covers every monitor, and the other computer gets a desktop with the same monitors in the same places. The other computer decides how many it takes. If it takes fewer, or if all of them together have more than 16.7 million pixels (two 4K screens fit, three do not), full screen stays on one monitor. The `slow` and `balanced` profiles make all monitors smaller by the same factor. A desktop shared with BreezeRDP has one monitor. Tried so far against xrdp, not yet with real monitors or a Windows server.
+
 **Sound.** The Windows viewer plays what the other computer plays: Opus, AAC, ADPCM and PCM, whichever the server lists first. About 200 ms are kept ready so that a busy line does not chop the sound, and whatever piles up beyond that during an interruption is left out, so the delay does not grow. Untick **Play sound**, or use `--no-sound`, to leave it off and save the bandwidth. The viewers for Linux and macOS have no sound, and a shared BreezeRDP desktop sends none. The microphone is not passed on.
 
-**Saved computers** keep a name, address, port, user, profile and the choices for clipboard and sound, never the password. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
+**Saved password (Windows).** Tick **Save password** and the password goes into the Windows Credential Manager once the desktop has opened with it. Windows encrypts it for your account on this computer. There is one entry for each user and address, and the next connection there needs no typing. **Forget** deletes it, and so does removing the saved computer. Without the tick nothing is saved.
+
+**Kept pictures (Windows).** With **Keep pictures here for a faster start**, or `--keep-pictures`, the picture cache stays on your computer after the session. A server that takes it back need not send those parts of the desktop again. The file is encrypted for your Windows account, holds at most 32 MB for each computer, and only the last eight computers are kept, under `%LOCALAPPDATA%\BreezeRDP\pictures`. It is on by default only where the password is saved. Unticking it, **Delete** and **Forget** remove the file.
+
+**Saved computers** keep a name, address, port, user, profile and the choices for clipboard, sound and pictures, never the password. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
 
 Automatic redirects to another server are disabled.
 
@@ -145,6 +151,8 @@ Get a packaged build from [Releases](https://github.com/xsobhi/BreezeRDP/release
 | Windows x64 | Run the `.msi` and launch BreezeRDP from Start. It installs in Program Files and adds BreezeRDP to the machine PATH. |
 | macOS | Open the `.pkg` for the matching architecture. It installs `/Applications/BreezeRDP.app` and `/usr/local/bin/breezerdp`. macOS may block unsigned packages. You can also build from source. |
 | Ubuntu 24.04 x64 | In the extracted directory, run `sudo apt install ./breezerdp_*_amd64.deb` to install `/usr/bin/breezerdp` and its dependencies. |
+
+**Updates (Windows).** **Check for updates** beside the version number asks GitHub for the latest release. It never asks by itself. A new version is offered only if it is newer and its description is signed with the project's own key, and nothing is downloaded before you choose **Install**. The installer must match that description exactly. Then BreezeRDP closes and Windows asks for permission. A copy from the ZIP gets a link to the download page instead.
 
 Run the installed command as your normal desktop user. The installers do not start a host or change firewall settings. For portable use on macOS and Linux, restore execute permission with `chmod +x breezerdp`.
 
@@ -164,7 +172,7 @@ cargo test --locked --release
 cargo build --locked --release
 ```
 
-The executable is in `target/release`. To package a release locally, run `bash packaging/unix.sh` on Ubuntu (requires `dpkg-dev`) or macOS, or `./packaging/windows.ps1` in PowerShell with WiX Toolset 3.14 on Windows x64. Packages are written to `package/`.
+The executable is in `target/release`. To package a release locally, run `bash packaging/unix.sh` on Ubuntu (requires `dpkg-dev`) or macOS, or `./packaging/windows.ps1` in PowerShell with WiX Toolset 3.14 on Windows x64. Packages are written to `package/`. `windows.ps1` signs the program and the installer if `-Certificate` names the thumbprint of a code signing certificate. `packaging/sign-update.sh` writes `update.txt` and `update.sig`, which belong in the release beside the `.msi`. Without them the program finds no update.
 
 ## Platform status
 
@@ -177,9 +185,9 @@ The executable is in `target/release`. To package a release locally, run `bash p
 
 Windows capture requires a connected desktop. If `check` reports a solid-color frame, open a window on the shared desktop, unlock it, and keep the outer Remote Desktop window visible if applicable. Run the check again before relying on remote control.
 
-One primary display and one viewer are supported. Restart the host after changing display topology. Common physical keys use the host keyboard layout. International input, shortcuts reserved by the OS, multi-monitor coordinates and high-DPI scaling need more testing.
+One primary display and one viewer are supported. Restart the host after changing display topology. Common physical keys use the host keyboard layout. International input, shortcuts reserved by the OS, several monitors and high-DPI scaling need more testing.
 
-Files on the clipboard work in the Windows viewer only. Microphone, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard, sound, UDP or H.264. The picture cache is not kept between sessions. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
+Files on the clipboard work in the Windows viewer only. Microphone, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard, sound, UDP or H.264. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
 
 ## Project components
 

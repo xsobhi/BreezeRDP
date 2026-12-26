@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_session::image::DecodedImage;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicU32};
 
 #[derive(Default)]
 pub struct Frame {
@@ -24,6 +24,8 @@ pub struct Frame {
 
 #[derive(Default)]
 pub struct Shared {
+    /// How many monitors the server's desktop may have. 0: not known yet.
+    pub monitors: AtomicU32,
     frame: Mutex<Frame>,
     #[cfg(windows)]
     pub wake: crate::surface::Bell,
