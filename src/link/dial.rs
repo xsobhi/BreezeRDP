@@ -5,7 +5,6 @@ use super::{
     carry::Session,
     hello::{Kind, hello},
     net::{self, Net},
-    pass::{PASS, Pass},
     way::{self, FIRST, No},
 };
 use anyhow::{Context, Result, bail};
@@ -31,8 +30,8 @@ pub const UNKNOWN: u8 = 1;
 pub const REFUSED: u8 = 2;
 /// again, id, attempt, got
 pub const OPENING: usize = 29;
-/// status, got, a fresh pass
-pub const ANSWER: usize = 9 + PASS;
+/// status, got
+pub const ANSWER: usize = 9;
 
 /// What a person may want to know.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,7 +63,6 @@ pub struct Far {
     pub home: PublicKey,
     pub server: String,
     pub udp: bool,
-    pub pass: Pass,
 }
 
 struct Dial<'a> {
@@ -81,14 +79,13 @@ struct Dial<'a> {
 }
 
 /// Carries one connection of the program here, until one end is done or the
-/// session is lost. `renew` gets each new pass for the meeting server.
+/// session is lost.
 pub async fn run(
     far: Far,
     device: &SecretKey,
     from: impl AsyncRead + Send + Unpin + 'static,
     to: impl AsyncWrite + Send + Unpin + 'static,
     tell: &watch::Sender<State>,
-    renew: impl Fn(Pass),
 ) -> Result<()> {
     let session = Arc::new(Session::new());
     let here = session.clone();
@@ -107,7 +104,7 @@ pub async fn run(
     };
     let end = loop {
         let begin = Instant::now();
-        match d.once(&renew).await {
+        match d.once().await {
             Ok(()) => break Ok(()),
             Err(e) if e.is::<No>() || d.worked.elapsed() > d.limit() => break Err(e),
             Err(_) => sleep(Duration::from_millis(100).saturating_sub(begin.elapsed())).await,
@@ -122,18 +119,18 @@ impl Dial<'_> {
         if self.started { LOST } else { FIRST }
     }
 
-    async fn once(&mut self, renew: &impl Fn(Pass)) -> Result<()> {
+    async fn once(&mut self) -> Result<()> {
         let begin = Instant::now();
         let left = self.limit().saturating_sub(self.worked.elapsed());
         let (e, key) = way::meet(&self.net, &self.far, self.device, left).await?;
         // How long that took also says how slow the line is.
         self.patience = Duration::from_millis(2200).max(begin.elapsed() * 2);
-        let end = self.over(&e, key, renew).await;
+        let end = self.over(&e, key).await;
         net::close(e);
         end
     }
 
-    async fn over(&mut self, e: &Endpoint, key: PublicKey, renew: &impl Fn(Pass)) -> Result<()> {
+    async fn over(&mut self, e: &Endpoint, key: PublicKey) -> Result<()> {
         let c = way::connect(e, &self.net, self.far.home, self.patience).await?;
         self.attempt += 1;
         let mut opening = vec![u8::from(self.started)];
@@ -147,12 +144,10 @@ impl Dial<'_> {
         match answer[0] {
             OK => self
                 .session
-                .resume(u64::from_be_bytes(array(&answer[1..9])?))?,
+                .resume(u64::from_be_bytes(array(&answer[1..])?))?,
             UNKNOWN => bail!(No("The other computer has ended the session.")),
             _ => bail!(No(BUSY)),
         }
-        self.far.pass = Pass::read(&array(&answer[9..])?);
-        renew(self.far.pass);
         self.started = true;
         let end = tokio::select! {
             end = self.session.carry(&mut tx, &mut rx, || net::line(&c), true) => end,

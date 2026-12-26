@@ -236,7 +236,7 @@ fn show(folder: &Path) -> Result<()> {
     let link = Link {
         home: home.public(),
         secret: pair::offer(folder)?,
-        pass: Pass::sign(&home, None, now()),
+        pass: Pass::sign(&home, now()),
         server: settings.server,
         udp: settings.udp,
         name: settings.name,

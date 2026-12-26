@@ -1,6 +1,6 @@
 //! The devices that may come in. One line each: key, since when, name.
-use super::{keys, now};
-use anyhow::Result;
+use super::{keys, now, pass::DEVICES};
+use anyhow::{Result, ensure};
 use iroh_base::PublicKey;
 use std::path::Path;
 
@@ -40,6 +40,7 @@ pub fn load(folder: &Path) -> Result<Vec<Device>> {
     Ok(String::from_utf8_lossy(&bytes)
         .lines()
         .filter_map(line)
+        .take(DEVICES)
         .collect())
 }
 
@@ -54,6 +55,10 @@ pub fn add(folder: &Path, key: PublicKey, name: &str) -> Result<String> {
     let _lock = keys::lock(folder)?;
     let mut list = load(folder)?;
     list.retain(|d| d.key != key);
+    ensure!(
+        list.len() < DEVICES,
+        "There are {DEVICES} devices already. Remove one of them first"
+    );
     let wanted = clean(name);
     let mut name = wanted.clone();
     let mut number = 2;

@@ -4,6 +4,7 @@
 //! them. It listens on this machine only, for a web server with a certificate
 //! in front, and serves only the computers its owner has added.
 mod door;
+mod front;
 mod homes;
 // Signing is for the other end.
 #[allow(dead_code)]
@@ -14,11 +15,8 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use homes::Homes;
 use iroh_base::RelayUrl;
-use iroh_relay::{
-    http::ProtocolVersion,
-    server::{ClientRateLimit, RelayConfig, RelayUrls, Server, ServerConfig},
-};
-use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf};
+use tokio::net::TcpListener;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -67,9 +65,14 @@ fn main() -> Result<()> {
     let homes = Homes(args.folder.map_or_else(folder, Ok)?.join("computers"));
     match args.command {
         Command::Run { url, listen, mbit } => tokio::runtime::Runtime::new()?.block_on(async {
-            let _server = serve(homes, &url, listen, mbit).await?;
+            ensure!(
+                listen.ip().is_loopback(),
+                "This server has no certificate. It listens on this machine only, behind a web server."
+            );
+            homes.load()?;
+            let listener = TcpListener::bind(listen).await?;
             println!("Serving {url} on {listen}");
-            std::future::pending().await
+            front::serve(homes, &url, listener, mbit).await
         }),
         Command::Add { name, url } => {
             ensure!(url.scheme() == "https", "The address starts with https://");
@@ -83,26 +86,8 @@ fn main() -> Result<()> {
         }
         Command::Remove { name } => {
             homes.remove(&name)?;
-            println!("Removed. Restart this server to end a connection {name} has now.");
+            println!("Removed. What {name} has open now ends within a second.");
             Ok(())
         }
     }
-}
-
-async fn serve(homes: Homes, url: &RelayUrl, listen: SocketAddr, mbit: u32) -> Result<Server> {
-    ensure!(
-        listen.ip().is_loopback(),
-        "This server has no certificate. It listens on this machine only, behind a web server."
-    );
-    homes.load()?;
-    let mut relay = RelayConfig::new(listen);
-    relay.access = Arc::new(door::Door::new(homes));
-    // Whoever connects signs for this very address, so nobody can stand between.
-    relay.relay_urls = Some(RelayUrls::new([url.clone()])?);
-    relay.min_protocol_version = ProtocolVersion::V3;
-    let bytes = NonZeroU32::new(mbit * 125_000).context("No bandwidth")?;
-    relay.limits.client_rx = Some(ClientRateLimit::new(bytes));
-    let mut config = ServerConfig::default();
-    config.relay = Some(relay);
-    Ok(Server::spawn(config).await?)
 }

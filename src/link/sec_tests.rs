@@ -1,6 +1,7 @@
-//! Security review of 26 December 2026. Tests marked `ignore` say what should
-//! hold and does not yet; the name in the mark is the finding. Run each alone:
-//! cargo test sec_tests::NAME -- --ignored --nocapture
+//! What strangers, guests and removed devices can do to the far computer and
+//! to the viewer. The names in brackets are those of the security review of
+//! 26 December 2026. Memory is measured for the whole process, attacker and
+//! meeting server included, so they run one at a time.
 use super::{
     ALPN,
     carry::Session,
@@ -8,10 +9,10 @@ use super::{
     gate,
     hello::{Kind, hello},
     keys, list,
-    net::Net,
+    net::{self, AGAIN, Net},
     now,
     pair::{self, Link, SECRET},
-    pass::Pass,
+    pass::{Pass, Token},
     resume::{HEAD, MOST, PIECE, Side},
     settings::Settings,
     target::Target,
@@ -32,7 +33,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{net::UdpSocket, time::sleep};
+use tokio::{
+    net::UdpSocket,
+    time::{sleep, timeout},
+};
 
 /// UDP ports that this process has open.
 fn ports() -> HashSet<u16> {
@@ -40,7 +44,14 @@ fn ports() -> HashSet<u16> {
         .unwrap()
         .flatten()
         .filter_map(|f| std::fs::read_link(f.path()).ok())
-        .filter_map(|l| Some(l.to_str()?.strip_prefix("socket:[")?.trim_end_matches(']').into()))
+        .filter_map(|l| {
+            Some(
+                l.to_str()?
+                    .strip_prefix("socket:[")?
+                    .trim_end_matches(']')
+                    .into(),
+            )
+        })
         .collect();
     let text = std::fs::read_to_string("/proc/self/net/udp").unwrap();
     let port = |l: &str| {
@@ -54,7 +65,12 @@ fn ports() -> HashSet<u16> {
 fn memory() -> usize {
     let text = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = text.lines().find(|l| l.starts_with("VmRSS")).unwrap();
-    line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() / 1024
+    line.split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<usize>()
+        .unwrap()
+        / 1024
 }
 
 struct Home {
@@ -63,23 +79,30 @@ struct Home {
     server: String,
     /// Where a stranger on the internet or in the same network finds it.
     at: SocketAddr,
-    _relay: Server,
+    _relay: Option<Server>,
 }
 
 impl Home {
     async fn new() -> Result<Self> {
         let mut config = ServerConfig::default();
         let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
-        relay.access = Arc::new(Door);
+        relay.access = Arc::new(Door::default());
         config.relay = Some(relay);
         let relay = Server::spawn(config).await?;
         let server = format!("http://{}/", relay.http_addr().unwrap());
+        let mut home = Self::at(server, "word".into()).await?;
+        home._relay = Some(relay);
+        Ok(home)
+    }
+
+    /// Meets at a server that runs already.
+    async fn at(server: String, word: String) -> Result<Self> {
         let folder = scratch();
         let before = ports();
         let settings = Settings {
             server: server.clone(),
             udp: false,
-            word: "word".into(),
+            word,
             to: Target::Port(desk().await?),
             name: "Home".into(),
         };
@@ -91,7 +114,7 @@ impl Home {
             folder,
             server,
             at: (Ipv4Addr::LOCALHOST, port).into(),
-            _relay: relay,
+            _relay: None,
         })
     }
 
@@ -99,17 +122,31 @@ impl Home {
     async fn device(&self, name: &str) -> Result<(Far, SecretKey)> {
         let device = SecretKey::generate();
         list::add(&self.folder, device.public(), name)?;
-        sleep(Duration::from_millis(700)).await;
-        Ok((self.far(&device), device))
+        // Until the meeting server knows.
+        sleep(Duration::from_millis(1500)).await;
+        Ok((self.far(), device))
     }
 
-    fn far(&self, device: &SecretKey) -> Far {
+    fn far(&self) -> Far {
         Far {
             home: self.key.public(),
             server: self.server.clone(),
             udp: false,
-            pass: Pass::sign(&self.key, Some(&device.public()), now()),
         }
+    }
+
+    /// Somebody with a link of this computer that may be used up.
+    async fn guest(&self) -> Result<Endpoint> {
+        let who = || {
+            let (home, pass) = (self.key.public(), Pass::sign(&self.key, now()));
+            (SecretKey::generate(), Token::Guest { home, pass })
+        };
+        Ok(Net::new(&self.server, false)?.meet(|| AGAIN, who).await)
+    }
+
+    async fn dial(&self, e: &Endpoint) -> Result<Connection> {
+        let to = Net::new(&self.server, false)?.address(self.key.public());
+        Ok(timeout(Duration::from_secs(5), e.connect(to, ALPN)).await??)
     }
 
     fn direct(&self) -> EndpointAddr {
@@ -137,7 +174,6 @@ async fn works(far: &Far, device: &SecretKey) -> Result<Duration> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "H1: 16 datagrams nobody has to answer for take all places for 10 s"]
 async fn silent_datagrams_keep_no_device_out() -> Result<()> {
     let home = Home::new().await?;
     let (far, device) = home.device("Laptop").await?;
@@ -147,7 +183,7 @@ async fn silent_datagrams_keep_no_device_out() -> Result<()> {
     let to = EndpointAddr::new(home.key.public()).with_ip_addr(trap.local_addr()?);
     let mut first = Vec::new();
     let mut b = [0; 2000];
-    for _ in 0..16 * 25 {
+    for _ in 0..16 * 5 {
         let (e, to) = (e.clone(), to.clone());
         let one = tokio::spawn(async move { e.connect(to, ALPN).await.map(drop) });
         let n = trap.recv_from(&mut b).await?.0;
@@ -155,8 +191,15 @@ async fn silent_datagrams_keep_no_device_out() -> Result<()> {
         one.abort();
         while trap.try_recv_from(&mut b).is_ok() {}
     }
-    let ids: HashSet<_> = first.iter().map(|d| (d[0] >> 4, d.len(), d[6..14].to_vec())).collect();
-    println!("{} different first datagrams, like {:?}", ids.len(), ids.iter().next());
+    let ids: HashSet<_> = first
+        .iter()
+        .map(|d| (d[0] >> 4, d.len(), d[6..14].to_vec()))
+        .collect();
+    println!(
+        "{} different first datagrams, like {:?}",
+        ids.len(),
+        ids.iter().next()
+    );
     let at = home.at;
     let flood = tokio::spawn(async move {
         for sixteen in first.chunks(16) {
@@ -173,47 +216,85 @@ async fn silent_datagrams_keep_no_device_out() -> Result<()> {
     let during = works(&far, &device).await;
     println!("during 16 datagrams a second: {during:?}");
     flood.abort();
-    sleep(Duration::from_secs(12)).await;
-    println!("12 s after the last one: {:?}", works(&far, &device).await);
     during.map(drop)
 }
 
+/// Every device comes through the meeting server first.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "H2: a stranger makes the computer keep 250 MB for each connection"]
-async fn a_stranger_fills_no_memory() -> Result<()> {
+async fn a_stranger_at_the_open_port_gets_no_answer() -> Result<()> {
     let home = Home::new().await?;
     let e = stranger().await?;
-    let c = e.connect(home.direct(), ALPN).await?;
-    // Never says who it is: the first message stays unfinished.
-    let (mut tx, _rx) = c.open_bi().await?;
-    tx.write_all(b"B").await?;
-    let before = memory();
-    let piece = Arc::new(vec![7; 1_200_000]);
-    let mut all = tokio::task::JoinSet::new();
-    for i in 0..199 {
-        let (c, piece) = (c.clone(), piece.clone());
-        all.spawn(async move {
-            let mut tx = match i % 2 {
-                0 => c.open_uni().await?,
-                _ => c.open_bi().await?.0,
-            };
-            tx.write_all(&piece).await?;
-            sleep(Duration::from_secs(60)).await;
-            anyhow::Ok(())
-        });
+    let end = timeout(Duration::from_secs(3), e.connect(home.direct(), ALPN)).await;
+    assert!(end.is_err(), "{end:?}");
+    Ok(())
+}
+
+/// Guests that dial several times at once. A later one of the same endpoint
+/// would go straight to the open port, where nobody answers.
+async fn crowd(home: &Home, guests: usize, each: usize) -> Result<Vec<(Endpoint, Connection)>> {
+    let mut all = Vec::new();
+    for _ in 0..guests {
+        let e = home.guest().await?;
+        let dials = futures_util::future::join_all((0..each).map(|_| home.dial(&e)));
+        let his: Vec<_> = dials.await.into_iter().flatten().collect();
+        assert!(his.len() <= gate::EACH, "{}", his.len());
+        all.extend(his.into_iter().map(|c| (e.clone(), c)));
     }
+    Ok(all)
+}
+
+/// (H1) As many as fit, each with as much as it may send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_fills_no_memory() -> Result<()> {
+    let home = Home::new().await?;
+    let before = memory();
+    let crowd = crowd(&home, 6, gate::EACH).await?;
+    let mut all = tokio::task::JoinSet::new();
+    let mut lines = Vec::new();
+    for (_, c) in &crowd {
+        // Never says who it is: the first message stays unfinished.
+        let (mut tx, rx) = c.open_bi().await?;
+        tx.write_all(b"B").await?;
+        lines.push((tx, rx));
+        for i in 0..100 {
+            let c = c.clone();
+            all.spawn(async move {
+                let (mut tx, _rx) = match i % 2 {
+                    0 => (c.open_uni().await?, None),
+                    _ => c.open_bi().await.map(|(tx, rx)| (tx, Some(rx)))?,
+                };
+                tx.write_all(&[7; 50_000]).await?;
+                sleep(Duration::from_secs(60)).await;
+                anyhow::Ok(())
+            });
+        }
+    }
+    let open = || {
+        let open = crowd.iter().filter(|c| c.1.close_reason().is_none());
+        open.count()
+    };
+    let begin = open();
     let mut most = 0;
-    for _ in 0..90 {
+    for _ in 0..60 {
         sleep(Duration::from_millis(100)).await;
         most = most.max(memory().saturating_sub(before));
     }
-    println!("one unproven connection: {most} MB more after 9 s, sent {}", c.stats().udp_tx.bytes);
-    assert!(most < 40, "{most} MB");
+    println!("{begin} unproven connections, both ends of them: {most} MB");
+    assert!(begin == gate::UNPROVEN && most < 32, "{begin}, {most} MB");
+    // None of them stays.
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(open(), 0);
     Ok(())
 }
 
 async fn pairing(c: &Connection, e: &Endpoint, home: &Home, more: &[u8]) -> Result<()> {
-    let first = hello(Kind::Pair, &SecretKey::generate(), &e.id(), &home.key.public(), more);
+    let first = hello(
+        Kind::Pair,
+        &SecretKey::generate(),
+        &e.id(),
+        &home.key.public(),
+        more,
+    );
     let (mut tx, rx) = c.open_bi().await?;
     tx.write_all(&first).await?;
     tokio::spawn(async move {
@@ -223,70 +304,112 @@ async fn pairing(c: &Connection, e: &Endpoint, home: &Home, more: &[u8]) -> Resu
     Ok(())
 }
 
+/// (M1)
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "M1: whoever says `pair` is not counted any more"]
 async fn guests_count_as_unproven() -> Result<()> {
     let home = Home::new().await?;
-    let e = stranger().await?;
-    let mut all = Vec::new();
-    for _ in 0..80 {
-        let c = e.connect(home.direct(), ALPN).await?;
-        pairing(&c, &e, &home, &[]).await?;
-        all.push(c);
+    let all = crowd(&home, 8, gate::EACH + 1).await?;
+    for (e, c) in &all {
+        let _ = pairing(c, e, &home, &[]).await;
     }
-    let open = all.iter().filter(|c| c.close_reason().is_none()).count();
-    println!("{open} connections of one stranger at a time, with no link shown");
-    assert!(open <= gate::UNPROVEN);
+    sleep(Duration::from_millis(500)).await;
+    let open = all.iter().filter(|c| c.1.close_reason().is_none()).count();
+    println!("{open} connections of 8 guests at a time, with no link shown");
+    assert!((gate::EACH..=gate::UNPROVEN).contains(&open));
     Ok(())
 }
 
+/// (M2)
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "M2: five wrong tries of anybody end the owner's link"]
 async fn a_stranger_cannot_end_a_link() -> Result<()> {
     let home = Home::new().await?;
     let link = Link {
         home: home.key.public(),
         secret: pair::offer(&home.folder)?,
-        pass: Pass::sign(&home.key, None, now()),
+        pass: Pass::sign(&home.key, now()),
         server: home.server.clone(),
         udp: false,
         name: "Home".into(),
     };
-    let e = stranger().await?;
-    for _ in 0..5 {
-        let c = e.connect(home.direct(), ALPN).await?;
+    let e = home.guest().await?;
+    let begin = Instant::now();
+    for _ in 0..6 {
+        let c = home.dial(&e).await?;
         pairing(&c, &e, &home, &[0; SECRET + 1]).await?;
         c.closed().await;
     }
+    assert!(begin.elapsed() > Duration::from_secs(12), "not slow");
     let end = way::pair(&link, &SecretKey::generate(), "Laptop").await;
     println!("the owner's own device: {end:?}");
-    end.map(drop)
+    assert_eq!(end?, "Home");
+    // Once is all, also for whoever saw it.
+    assert!(
+        way::pair(&link, &SecretKey::generate(), "Thief")
+            .await
+            .is_err()
+    );
+    Ok(())
 }
 
+/// A guest who says he is a device.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "M3: a removed device still learns the computer's addresses"]
-async fn nobody_unproven_learns_the_addresses() -> Result<()> {
+async fn a_guest_gets_no_session() -> Result<()> {
     let home = Home::new().await?;
-    // Not on the list, only a pass for the meeting server from long ago.
-    let gone = SecretKey::generate();
-    let (far, net) = (home.far(&gone), Net::new(&home.server, false)?);
-    let (e, _) = way::meet(&net, &far, &gone, Duration::from_secs(5)).await?;
-    let c = way::connect(&e, &net, far.home, Duration::from_secs(5)).await?;
-    let mut seen = HashSet::new();
-    for _ in 0..80 {
-        sleep(Duration::from_millis(100)).await;
-        for p in c.paths().iter().filter(|p| !p.is_relay()) {
-            seen.insert(format!("{:?}", p.remote_addr()));
-        }
+    let e = home.guest().await?;
+    let c = home.dial(&e).await?;
+    let me = SecretKey::generate();
+    let what = hello(
+        Kind::Session,
+        &me,
+        &e.id(),
+        &home.key.public(),
+        &opening(false, [1; 16], 1, 0),
+    );
+    let end = way::ask::<ANSWER>(&c, &what).await.unwrap_err();
+    assert!(end.is::<way::No>(), "{end:#}");
+    Ok(())
+}
+
+/// (M3) Pairs, works, is removed, and is nobody from then on. `sec` runs it
+/// with our own meeting server.
+pub async fn removed_is_out(server: String, word: String) -> Result<()> {
+    let home = Home::at(server, word).await?;
+    let (far, device) = home.device("Laptop").await?;
+    let (_, other) = home.device("Phone").await?;
+    println!("a session takes {:?}", works(&far, &device).await?);
+    let (mut line, end, _) = session(&far, &device);
+    talk(&mut line, 1000).await?;
+    // It also has a connection to the meeting server alone.
+    let net = Net::new(&home.server, false)?;
+    let (e, _) = way::meet(&net, &far, &device, Duration::from_secs(5)).await?;
+    assert!(net::met(&e));
+
+    let begin = Instant::now();
+    assert!(list::remove(&home.folder, "laptop")?);
+    let end = timeout(Duration::from_secs(3), end).await??;
+    println!("removed: {} after {:?}", end.unwrap_err(), begin.elapsed());
+    while net::met(&e) {
+        assert!(begin.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(20)).await;
     }
-    println!("without a word it was told {} addresses that work: {seen:?}", seen.len());
-    assert!(seen.is_empty());
+    println!("out of the meeting server after {:?}", begin.elapsed());
+    let (dial, meet) = tokio::join!(
+        home.dial(&e),
+        way::meet(&net, &far, &device, Duration::from_secs(5))
+    );
+    assert!(dial.is_err() && meet.is_err());
+    println!("the other device: {:?}", works(&far, &other).await?);
     Ok(())
 }
 
 /// What a device says after its first message.
 fn opening(again: bool, id: [u8; 16], attempt: u32, got: u64) -> Vec<u8> {
-    let parts = [&[u8::from(again)][..], &id, &attempt.to_be_bytes(), &got.to_be_bytes()];
+    let parts = [
+        &[u8::from(again)][..],
+        &id,
+        &attempt.to_be_bytes(),
+        &got.to_be_bytes(),
+    ];
     parts.concat()
 }
 
@@ -338,7 +461,11 @@ fn a_hostile_end_breaks_nothing_and_fills_little() {
             let mut head = [0; HEAD];
             head[0] = rand::random::<u8>() % 7;
             head[1..9].copy_from_slice(&place.to_be_bytes());
-            let n = if head[0] == 1 { rand::random::<u16>() % 9000 } else { 0 };
+            let n = if head[0] == 1 {
+                rand::random::<u16>() % 9000
+            } else {
+                0
+            };
             head[9..].copy_from_slice(&n.to_be_bytes());
             if let Ok(n) = Side::length(&head) {
                 assert!(n <= PIECE);
@@ -361,11 +488,17 @@ fn a_hostile_end_breaks_nothing_and_fills_little() {
     assert!(MOST == 4 << 20 && size_of::<Session>() < 1000);
 }
 
-/// RUSTSEC-2026-0524, with noq. Only who sees the first datagram can do this:
-/// the meeting server, or the line when a device dials over plain UDP.
+/// (L1) RUSTSEC-2026-0524. Only who sees the first datagram can do this: the
+/// meeting server, or the line when a device dials over plain UDP.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "L1: a long Retry token breaks the end that dials"]
 async fn a_long_retry_token_does_no_harm() -> Result<()> {
+    for token in [20, 1000, 1090, 1100, 1110, 1120, 1130, 1140, 1150, 1300] {
+        retry(token).await?;
+    }
+    Ok(())
+}
+
+async fn retry(token: usize) -> Result<()> {
     use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     let trap = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let e = stranger().await?;
@@ -382,7 +515,6 @@ async fn a_long_retry_token_does_no_harm() -> Result<()> {
     retry.extend(src);
     retry.push(8);
     retry.extend([5; 8]);
-    let token = std::env::var("TOKEN").map_or(1300, |t| t.parse().unwrap());
     retry.extend(vec![7; token]);
     let key = [
         0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8,
@@ -394,11 +526,16 @@ async fn a_long_retry_token_does_no_harm() -> Result<()> {
     let all = [&[dst.len() as u8][..], dst, &retry].concat();
     let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &key).unwrap());
     let nonce = Nonce::assume_unique_for_key(nonce);
-    let tag = key.seal_in_place_separate_tag(nonce, Aad::from(all), &mut []).unwrap();
+    let tag = key
+        .seal_in_place_separate_tag(nonce, Aad::from(all), &mut [])
+        .unwrap();
     retry.extend(tag.as_ref());
     trap.send_to(&retry, from).await?;
-    let end = tokio::time::timeout(Duration::from_secs(5), dial).await;
-    println!("dialling ends with {end:?}, memory {} MB", memory());
+    let end = timeout(Duration::from_secs(1), dial).await;
+    println!(
+        "{token}: dialling ends with {end:?}, memory {} MB",
+        memory()
+    );
     assert!(!matches!(end, Ok(Err(_))), "a panic");
     // Still sending as it should: small, or nothing.
     while let Ok(n) = trap.try_recv_from(&mut b) {

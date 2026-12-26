@@ -17,6 +17,12 @@ use tokio::{
 /// While somebody waits, tries start this often.
 pub const AGAIN: Duration = Duration::from_millis(1200);
 
+/// What the far computer keeps of a visitor who has not shown yet who he is:
+/// the first message has 160 bytes at most.
+const FIRST: u32 = 8 << 10;
+/// And of a device's session. noq lets one stream have as much.
+const SESSION: u32 = 1_250_000;
+
 /// The way to our meeting server.
 #[derive(Clone)]
 pub struct Net {
@@ -49,6 +55,14 @@ impl Net {
             .default_path_keep_alive_interval(Duration::from_secs(1))
             // A lost first packet is sent again after 0.3 s, not 1 s.
             .initial_rtt(Duration::from_millis(100))
+            // A connection has one stream, and the viewer opens it.
+            .max_concurrent_bidi_streams(1u32.into())
+            .max_concurrent_uni_streams(0u32.into())
+            .datagram_receive_buffer_size(None)
+            .receive_window(match token {
+                Token::Home { .. } => FIRST.into(),
+                _ => SESSION.into(),
+            })
             .congestion_controller_factory(Arc::new(Floor));
         let udp = self.udp.then(RelayQuicConfig::default);
         let server = RelayConfig::new(self.server.clone(), udp).with_auth_token(token.text());
@@ -114,6 +128,11 @@ where
             }
         }
     }
+}
+
+/// The other side is a device on the list.
+pub fn known(c: &Connection) {
+    c.set_receive_window(SESSION.into());
 }
 
 pub fn met(e: &Endpoint) -> bool {

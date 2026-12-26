@@ -4,7 +4,6 @@ use super::{
     carry::Session,
     dial::{ANSWER, LOST, OK, OPENING, REFUSED, UNKNOWN},
     net,
-    pass::Pass,
     target::Target,
 };
 use anyhow::{Result, ensure};
@@ -87,7 +86,6 @@ impl Sessions {
         mut tx: SendStream,
         mut rx: RecvStream,
         device: PublicKey,
-        pass: Pass,
     ) -> Result<()> {
         let mut h = [0; OPENING];
         timeout(Duration::from_secs(5), rx.read_exact(&mut h)).await??;
@@ -95,8 +93,10 @@ impl Sessions {
         let attempt = u32::from_be_bytes(array(&h[17..21])?);
         let far_got = u64::from_be_bytes(array(&h[21..])?);
         let answer = |status: u8, got: u64| -> [u8; ANSWER] {
-            let parts = [&[status][..], &got.to_be_bytes(), &pass.bytes()];
-            parts.concat().try_into().unwrap()
+            [&[status][..], &got.to_be_bytes()]
+                .concat()
+                .try_into()
+                .unwrap()
         };
         let held = match self.find(id, device, again).await {
             Ok(held) => held,

@@ -1,43 +1,49 @@
-//! What the meeting server asks for. It knows the computers that may use it.
-//! Each of them signs passes for its own devices, so the server needs no list
-//! of devices, and nothing in here lets anybody into a computer.
-//! This file is also part of the meeting server.
+//! What the meeting server asks for. It knows the computers that may use it,
+//! and each of them tells it which devices it has. Nothing in here lets
+//! anybody into a computer. This file is also part of the meeting server.
+use data_encoding::BASE64URL_NOPAD;
 use iroh_base::{PublicKey, SecretKey, Signature};
 
 pub const PASS: usize = 72;
-/// A device comes back within this time or is paired again.
-pub const LONG: u64 = 400 * 24 * 3600;
-/// For pairing. Longer than the link itself is good for, as clocks differ.
+/// A pass is for pairing. Longer than the link itself is good for, as clocks
+/// differ.
 pub const SHORT: u64 = 20 * 60;
+/// Paired devices of one computer. All of them have to fit into one header.
+pub const DEVICES: usize = 64;
 
+/// Lets whoever has the pairing link use the meeting server for a while.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pass {
     until: u64,
     signature: [u8; 64],
 }
 
-/// `device`: None is whoever has the pairing link.
-fn text(home: &PublicKey, device: Option<&PublicKey>, until: u64) -> Vec<u8> {
-    let device = device.map_or([0; 32], |d| *d.as_bytes());
-    let until = until.to_be_bytes();
-    [&b"breezerdp pass 1"[..], home.as_bytes(), &device, &until].concat()
+fn text(home: &PublicKey, until: u64) -> Vec<u8> {
+    [
+        &b"breezerdp pass 1"[..],
+        home.as_bytes(),
+        &until.to_be_bytes(),
+    ]
+    .concat()
 }
 
 impl Pass {
-    pub fn sign(home: &SecretKey, device: Option<&PublicKey>, now: u64) -> Self {
-        let until = now + if device.is_some() { LONG } else { SHORT };
-        let signature = home.sign(&text(&home.public(), device, until)).to_bytes();
+    pub fn sign(home: &SecretKey, now: u64) -> Self {
+        let until = now + SHORT;
+        let signature = home.sign(&text(&home.public(), until)).to_bytes();
         Self { until, signature }
     }
 
-    pub fn holds(&self, home: &PublicKey, device: Option<&PublicKey>, now: u64) -> bool {
-        let long = if device.is_some() { LONG } else { SHORT };
+    fn holds(&self, home: &PublicKey, now: u64) -> bool {
         // Twice, as the computer's clock may be ahead.
-        let fits = (now..=now.saturating_add(2 * long)).contains(&self.until);
+        let fits = (now..=now.saturating_add(2 * SHORT)).contains(&self.until);
         let signature = Signature::from_bytes(&self.signature);
-        fits && home
-            .verify(&text(home, device, self.until), &signature)
-            .is_ok()
+        fits && home.verify(&text(home, self.until), &signature).is_ok()
+    }
+
+    /// Tells one link of a computer from another.
+    pub fn until(&self) -> u64 {
+        self.until
     }
 
     pub fn bytes(&self) -> [u8; PASS] {
@@ -79,12 +85,16 @@ pub fn proven(d: &PublicKey, proof: &[u8; 64], session: &PublicKey, home: &Publi
 /// What the server gets with a connection, as text for an HTTP header.
 #[derive(Debug, PartialEq)]
 pub enum Token {
-    /// The computer itself, with the word the server's owner gave it.
-    Home(String),
+    /// The computer itself, with the word the server's owner gave it, and
+    /// everybody who may come to it. Nobody else is let through.
+    Home {
+        word: String,
+        devices: Vec<PublicKey>,
+    },
     Device {
         home: PublicKey,
         device: PublicKey,
-        pass: Pass,
+        session: PublicKey,
         proof: [u8; 64],
     },
     Guest {
@@ -94,64 +104,80 @@ pub enum Token {
 }
 
 impl Token {
+    pub fn device(device: &SecretKey, session: PublicKey, home: PublicKey) -> Self {
+        Self::Device {
+            home,
+            device: device.public(),
+            session,
+            proof: prove(device, &session, &home),
+        }
+    }
+
     pub fn text(&self) -> String {
         let (kind, bytes) = match self {
-            Self::Home(word) => return format!("home.{word}"),
+            Self::Home { word, devices } => {
+                let keys: Vec<_> = devices.iter().flat_map(|d| *d.as_bytes()).collect();
+                return format!("home.{word}.{}", BASE64URL_NOPAD.encode(&keys));
+            }
             Self::Device {
                 home,
                 device,
-                pass,
+                session,
                 proof,
             } => {
-                let parts = [
-                    &home.as_bytes()[..],
-                    &pass.bytes(),
-                    device.as_bytes(),
-                    proof,
-                ];
-                ("device", parts.concat())
+                let keys = [home, device, session].map(|k| *k.as_bytes());
+                ("device", [&keys.concat()[..], proof].concat())
             }
             Self::Guest { home, pass } => ("guest", [&home.as_bytes()[..], &pass.bytes()].concat()),
         };
-        format!("{kind}.{}", data_encoding::BASE64URL_NOPAD.encode(&bytes))
+        format!("{kind}.{}", BASE64URL_NOPAD.encode(&bytes))
     }
 
     pub fn read(text: &str) -> Option<Self> {
         let (kind, rest) = text.split_once('.')?;
-        if kind == "home" {
-            return Some(Self::Home(rest.into()));
-        }
-        let bytes = data_encoding::BASE64URL_NOPAD
-            .decode(rest.as_bytes())
-            .ok()?;
+        let (word, rest) = match kind {
+            "home" => rest.split_once('.')?,
+            _ => ("", rest),
+        };
+        let bytes = BASE64URL_NOPAD.decode(rest.as_bytes()).ok()?;
         let key = |b: &[u8]| PublicKey::from_bytes(b.try_into().ok()?).ok();
-        let home = key(bytes.get(..32)?)?;
-        let pass = Pass::read(bytes.get(32..32 + PASS)?.try_into().ok()?);
-        match (kind, &bytes[32 + PASS..]) {
-            ("guest", []) => Some(Self::Guest { home, pass }),
-            ("device", rest) if rest.len() == 96 => Some(Self::Device {
-                home,
-                device: key(&rest[..32])?,
-                pass,
-                proof: rest[32..].try_into().ok()?,
+        match (kind, bytes.len()) {
+            ("home", n) if n % 32 == 0 && n <= 32 * DEVICES => Some(Self::Home {
+                word: word.into(),
+                devices: bytes.chunks(32).map(key).collect::<Option<_>>()?,
+            }),
+            ("guest", n) if n == 32 + PASS => Some(Self::Guest {
+                home: key(&bytes[..32])?,
+                pass: Pass::read(bytes[32..].try_into().ok()?),
+            }),
+            ("device", 160) => Some(Self::Device {
+                home: key(&bytes[..32])?,
+                device: key(&bytes[32..64])?,
+                session: key(&bytes[64..96])?,
+                proof: bytes[96..].try_into().ok()?,
             }),
             _ => None,
         }
     }
 
-    /// Whether this holds for a connection with the key `session`. What a
-    /// `Home` says only the server's own list can tell.
-    pub fn holds(&self, session: &PublicKey, now: u64) -> bool {
+    /// Whether the signature in it is right. Only the server's own lists can
+    /// tell what a `Home` says, and whether a device is still one.
+    pub fn holds(&self, now: u64) -> bool {
         match self {
-            Self::Home(_) => false,
-            Self::Guest { home, pass } => pass.holds(home, None, now),
+            Self::Home { .. } => false,
+            Self::Guest { home, pass } => pass.holds(home, now),
             Self::Device {
                 home,
                 device,
-                pass,
+                session,
                 proof,
-            } => proven(device, proof, session, home) && pass.holds(home, Some(device), now),
+            } => proven(device, proof, session, home),
         }
+    }
+
+    /// Whether it belongs to a connection with the key `session`.
+    pub fn fits(&self, key: &PublicKey) -> bool {
+        !matches!(self, Self::Device { session, .. } if session != key)
     }
 }
 
@@ -160,65 +186,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pass_is_for_one_device_one_computer_and_a_time() {
-        let [home, other, device, thief] = [1, 2, 3, 4].map(|n| SecretKey::from_bytes(&[n; 32]));
-        let (h, o, d, t) = (
-            home.public(),
-            other.public(),
-            device.public(),
-            thief.public(),
-        );
-        let pass = Pass::read(&Pass::sign(&home, Some(&d), 1000).bytes());
-        assert!(pass.holds(&h, Some(&d), 1000) && pass.holds(&h, Some(&d), 1000 + LONG));
-        for wrong in [
-            pass.holds(&o, Some(&d), 1000),
-            pass.holds(&h, Some(&t), 1000),
-            pass.holds(&h, None, 1000),
-            pass.holds(&h, Some(&d), 1001 + LONG),
-            Pass {
-                until: pass.until + 1,
-                ..pass
-            }
-            .holds(&h, Some(&d), 1000),
-        ] {
-            assert!(!wrong);
-        }
-        let guest = Pass::sign(&home, None, 1000);
-        assert!(guest.holds(&h, None, 1000) && !guest.holds(&h, None, 1001 + SHORT));
-        assert!(!guest.holds(&h, Some(&d), 1000));
+    fn a_pass_is_for_one_computer_and_a_time() {
+        let [home, other] = [1, 2].map(|n| SecretKey::from_bytes(&[n; 32]));
+        let (h, o) = (home.public(), other.public());
+        let pass = Pass::read(&Pass::sign(&home, 1000).bytes());
+        assert!(pass.holds(&h, 1000) && pass.holds(&h, 1000 + SHORT));
+        let later = Pass {
+            until: pass.until + 1,
+            ..pass
+        };
+        assert!(!pass.holds(&o, 1000) && !pass.holds(&h, 1001 + SHORT) && !later.holds(&h, 1000));
     }
 
     #[test]
-    fn a_token_is_worth_nothing_with_another_session_key() {
+    fn a_token_comes_back_and_is_worth_nothing_with_another_key() {
         let [home, device, session, thief] = [1, 3, 5, 6].map(|n| SecretKey::from_bytes(&[n; 32]));
-        let (home_key, session) = (home.public(), session.public());
-        let pass = Pass::sign(&home, Some(&device.public()), 1000);
-        let token = |by: &SecretKey| Token::Device {
-            home: home_key,
-            device: device.public(),
-            pass,
-            proof: prove(by, &session, &home_key),
+        let (h, d, s) = (home.public(), device.public(), session.public());
+        let token = Token::read(&Token::device(&device, s, h).text()).unwrap();
+        assert_eq!(token, Token::device(&device, s, h));
+        assert!(token.holds(0) && token.fits(&s) && !token.fits(&thief.public()));
+        // Somebody who only knows the device's public key.
+        let stolen = Token::Device {
+            home: h,
+            device: d,
+            session: thief.public(),
+            proof: prove(&thief, &thief.public(), &h),
         };
-        let read = Token::read(&token(&device).text()).unwrap();
-        assert_eq!(read, token(&device));
-        assert!(read.holds(&session, 1000) && !read.holds(&thief.public(), 1000));
-        assert!(!token(&thief).holds(&session, 1000));
+        assert!(!stolen.holds(0));
         let guest = Token::Guest {
-            home: home_key,
-            pass: Pass::sign(&home, None, 1000),
+            home: h,
+            pass: Pass::sign(&home, 1000),
         };
         assert_eq!(Token::read(&guest.text()).unwrap(), guest);
-        assert!(guest.holds(&session, 1000));
+        assert!(guest.holds(1000));
+        let of = |n| Token::Home {
+            word: "word".into(),
+            devices: vec![d; n],
+        };
+        for n in [0, 1, DEVICES] {
+            assert_eq!(Token::read(&of(n).text()).unwrap(), of(n));
+            assert!(!of(n).holds(0) && of(n).text().len() < 4096);
+        }
         for text in [
             "",
             "guest",
             "guest.",
+            "home.word",
+            "home.word.AAAA",
             "device.AAAA",
             "guest.!!",
+            &of(DEVICES + 1).text(),
             &guest.text().replace("guest", "device"),
         ] {
             assert!(Token::read(text).is_none(), "{text}");
         }
-        assert!(!Token::read("home.word").unwrap().holds(&session, 1000));
     }
 }

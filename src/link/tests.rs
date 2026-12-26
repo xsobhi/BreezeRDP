@@ -10,9 +10,14 @@ use super::{
     way::{self, No},
 };
 use anyhow::Result;
-use iroh_base::SecretKey;
+use iroh_base::{PublicKey, SecretKey};
 use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig};
-use std::{net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, split},
     net::TcpListener,
@@ -29,20 +34,29 @@ pub fn link(name: &str) -> Link {
     Link {
         home: home.public(),
         secret: [7; 16],
-        pass: Pass::sign(&home, None, 5),
+        pass: Pass::sign(&home, 5),
         server: "https://meet.example/".into(),
         udp: true,
         name: name.into(),
     }
 }
 
-#[derive(Debug)]
-pub struct Door;
+/// Stands in for the one in `meet`, without its limits.
+#[derive(Debug, Default)]
+pub struct Door(Mutex<Vec<PublicKey>>);
 impl AccessControl for Door {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let token = request.auth_token().and_then(|t| Token::read(&t));
-        let fine = token.is_some_and(|t| {
-            t == Token::Home("word".into()) || t.holds(&request.endpoint_id(), super::now())
+        let mut list = self.0.lock().unwrap();
+        let fine = token.is_some_and(|t| match t {
+            Token::Home { word, devices } => {
+                *list = devices;
+                word == "word"
+            }
+            Token::Device { device, .. } => {
+                list.contains(&device) && t.holds(0) && t.fits(&request.endpoint_id())
+            }
+            Token::Guest { .. } => t.holds(super::now()),
         });
         if fine {
             Access::Allow
@@ -77,7 +91,7 @@ pub fn session(far: &Far, device: &SecretKey) -> (DuplexStream, End, watch::Rece
     let (here, there) = tokio::io::duplex(4096);
     let (tell, told) = watch::channel(State::Opening);
     let (far, device, (r, w)) = (far.clone(), device.clone(), split(there));
-    let end = tokio::spawn(async move { dial::run(far, &device, r, w, &tell, |_| ()).await });
+    let end = tokio::spawn(async move { dial::run(far, &device, r, w, &tell).await });
     (here, end, told)
 }
 
@@ -95,7 +109,7 @@ pub async fn talk(line: &mut DuplexStream, amount: usize) -> Result<()> {
 async fn a_device_is_paired_works_and_is_removed() -> Result<()> {
     let mut config = ServerConfig::default();
     let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
-    relay.access = Arc::new(Door);
+    relay.access = Arc::new(Door::default());
     config.relay = Some(relay);
     let relay = Server::spawn(config).await?;
     let server = format!("http://{}/", relay.http_addr().unwrap());
@@ -114,7 +128,7 @@ async fn a_device_is_paired_works_and_is_removed() -> Result<()> {
 
     // A wrong secret, then the right one, then the same again.
     let device = SecretKey::generate();
-    let pass = Pass::sign(&home, None, super::now());
+    let pass = Pass::sign(&home, super::now());
     let secret = pair::offer(&folder)?;
     let link = Link {
         home: home.public(),
@@ -135,7 +149,7 @@ async fn a_device_is_paired_works_and_is_removed() -> Result<()> {
             .is::<No>()
     );
     assert!(list::load(&folder)?.is_empty());
-    let (pass, name) = way::pair(&link, &device, "Laptop").await?;
+    let name = way::pair(&link, &device, "Laptop").await?;
     assert_eq!(
         (name.as_str(), list::load(&folder)?[0].name.as_str()),
         ("Home", "Laptop")
@@ -153,45 +167,27 @@ async fn a_device_is_paired_works_and_is_removed() -> Result<()> {
         home: home.public(),
         server,
         udp: false,
-        pass,
     };
-    let (mut one, _one, told) = session(&far, &device);
+    let (mut one, one_ends, told) = session(&far, &device);
     let (mut two, two_ends, _) = session(&far, &device);
     tokio::try_join!(talk(&mut one, 300_000), talk(&mut two, 300_000))?;
     assert!(matches!(*told.borrow(), State::Direct | State::Server));
     drop(two);
     timeout(Duration::from_secs(5), two_ends).await???;
 
-    // Somebody else with a pass of his own making, or none that holds.
-    let false_pass = Pass::sign(&thief, Some(&thief.public()), super::now());
-    let stolen = Far {
-        pass: false_pass,
-        ..far.clone()
-    };
-    let (mut line, end, _) = session(&stolen, &thief);
+    // Somebody the meeting server does not know from this computer.
+    let (mut line, end, _) = session(&far, &thief);
     assert!(talk(&mut line, 10).await.is_err());
     assert!(timeout(Duration::from_secs(30), end).await??.is_err());
-
-    // A real pass for the server alone opens nothing.
-    let known_there = Far {
-        pass: Pass::sign(&home, Some(&thief.public()), super::now()),
-        ..far.clone()
-    };
-    let (mut line, end, _) = session(&known_there, &thief);
-    let end = timeout(Duration::from_secs(10), end).await??;
-    assert!(end.unwrap_err().is::<No>() && talk(&mut line, 10).await.is_err());
 
     // Removed: the open session ends at once, and a new one does not begin.
     assert!(list::remove(&folder, "laptop")?);
     let ends = timeout(Duration::from_secs(3), one.read(&mut [0; 10])).await?;
     assert!(matches!(ends, Ok(0) | Err(_)));
+    let end = timeout(Duration::from_secs(5), one_ends).await??;
+    assert!(end.unwrap_err().is::<No>());
     let (_line, end, _) = session(&far, &device);
-    assert!(
-        timeout(Duration::from_secs(10), end)
-            .await??
-            .unwrap_err()
-            .is::<No>()
-    );
+    assert!(timeout(Duration::from_secs(30), end).await??.is_err());
 
     gate.abort();
     std::fs::remove_dir_all(folder)?;

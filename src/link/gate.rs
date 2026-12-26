@@ -7,35 +7,66 @@ use super::{
     home::Sessions,
     keys, list,
     net::{self, AGAIN, Net},
-    now, pair,
-    pass::{Pass, Token},
+    pair,
+    pass::Token,
     settings::Settings,
 };
 use anyhow::{Context, Result, bail};
 use iroh::{
     Endpoint,
-    endpoint::{Connection, Incoming, RecvStream, SendStream},
+    endpoint::{Connection, Incoming, IncomingAddr, RecvStream, SendStream},
 };
 use iroh_base::{PublicKey, SecretKey};
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Mutex as Turn, watch},
     time::{sleep, timeout},
 };
 
-/// Connections that have not shown yet who they are.
+/// Connections that have not shown yet who they are, and how many of them one
+/// visitor of the meeting server may have: a slow one tries again meanwhile.
 pub const UNPROVEN: usize = 16;
+pub const EACH: usize = 3;
+/// How long a wrong link has to wait for the answer.
+const SLOW: Duration = Duration::from_secs(2);
+
+type Places = Arc<Mutex<Vec<PublicKey>>>;
+
+struct Place(Places, PublicKey);
+
+impl Place {
+    fn take(all: &Places, who: PublicKey) -> Option<Self> {
+        let mut now = all.lock().unwrap();
+        let his = now.iter().filter(|w| **w == who).count();
+        (now.len() < UNPROVEN && his < EACH).then(|| {
+            now.push(who);
+            Self(all.clone(), who)
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut now = self.0.lock().unwrap();
+        if let Some(i) = now.iter().position(|w| *w == self.1) {
+            now.swap_remove(i);
+        }
+    }
+}
+
 struct Gate {
     folder: PathBuf,
     name: String,
     key: SecretKey,
     sessions: Sessions,
-    unproven: Arc<Semaphore>,
+    unproven: Places,
+    /// Held while a new device gets its answer.
+    pairing: Turn<()>,
     /// Who may come in at this moment.
     list: watch::Sender<HashSet<PublicKey>>,
 }
@@ -49,14 +80,20 @@ pub async fn run(folder: PathBuf, settings: Settings) -> Result<()> {
         name: settings.name,
         key: key.clone(),
         sessions: Sessions::new(settings.to),
-        unproven: Arc::new(Semaphore::new(UNPROVEN)),
+        unproven: Places::default(),
+        pairing: Turn::default(),
         list: watch::Sender::default(),
     });
     gate.look();
     let word = settings.word;
     let serve = async {
+        let mut list = gate.list.subscribe();
         loop {
-            let who = || (key.clone(), Token::Home(word.clone()));
+            let devices: Vec<_> = list.borrow_and_update().iter().copied().collect();
+            let who = || {
+                let (word, devices) = (word.clone(), devices.clone());
+                (key.clone(), Token::Home { word, devices })
+            };
             let every = || {
                 if gate.sessions.quiet().is_some() {
                     AGAIN
@@ -64,10 +101,19 @@ pub async fn run(folder: PathBuf, settings: Settings) -> Result<()> {
                     Duration::from_secs(10)
                 }
             };
-            let e = net.meet(every, who).await;
+            // The meeting server learns the list with a new connection only.
+            let e = tokio::select! {
+                e = net.meet(every, who) => e,
+                _ = list.changed() => continue,
+            };
             tokio::select! {
                 () = gate.clone().accept(&e) => {}
                 () = gate.silence(&e) => {}
+                _ = list.changed() => {
+                    drop(gate.pairing.lock().await);
+                    // Whoever was removed is told so before this connection ends.
+                    sleep(Duration::from_millis(200)).await;
+                }
             }
             net::close(e);
         }
@@ -102,17 +148,26 @@ impl Gate {
 
     async fn accept(self: Arc<Self>, e: &Endpoint) {
         while let Some(incoming) = e.accept().await {
-            let Ok(place) = self.unproven.clone().try_acquire_owned() else {
+            // Every device dials through the meeting server, which lets only
+            // paired ones and guests in. Nobody else gets an answer.
+            let IncomingAddr::Relay { endpoint_id, .. } = incoming.remote_addr() else {
+                incoming.ignore();
+                continue;
+            };
+            let Some(place) = Place::take(&self.unproven, endpoint_id) else {
                 incoming.refuse();
                 continue;
             };
             let gate = self.clone();
             tokio::spawn(async move {
                 let end = timeout(Duration::from_secs(10), gate.meet(incoming)).await;
-                drop(place);
                 let (c, tx, rx, kind, device) = end.ok()?.ok()?;
                 let end = match kind {
-                    Kind::Session => gate.serve(&c, tx, rx, device).await,
+                    Kind::Session => {
+                        drop(place);
+                        net::known(&c);
+                        gate.serve(&c, tx, rx, device).await
+                    }
                     Kind::Pair => gate.pair(&c, tx, rx, device).await,
                 };
                 end.map_err(|e| eprintln!("Device {}: {e:#}", device.fmt_short()))
@@ -148,9 +203,8 @@ impl Gate {
         device: PublicKey,
     ) -> Result<()> {
         let mut list = self.list.subscribe();
-        let pass = Pass::sign(&self.key, Some(&device), now());
         tokio::select! {
-            end = self.sessions.serve(c, tx, rx, device, pass) => end,
+            end = self.sessions.serve(c, tx, rx, device) => end,
             _ = list.wait_for(|l| !l.contains(&device)) => {
                 c.close(STRANGER.into(), b"");
                 // Perhaps it was let in while the list changed.
@@ -178,14 +232,15 @@ impl Gate {
             .await
             .context("Too slow")??;
         if !pair::redeem(&self.folder, &array(&more[..pair::SECRET])?)? {
+            sleep(SLOW).await;
             c.close(WRONG.into(), b"");
             bail!("A wrong or used pairing link");
         }
+        let _turn = self.pairing.lock().await;
         let name = list::add(&self.folder, device, &String::from_utf8_lossy(&name))?;
         self.look();
         println!("Paired: {name}");
-        tx.write_all(&Pass::sign(&self.key, Some(&device), now()).bytes())
-            .await?;
+        tx.write_all(&[1]).await?;
         tx.write_all(self.name.as_bytes()).await?;
         tx.finish()?;
         let _ = timeout(Duration::from_secs(5), c.closed()).await;

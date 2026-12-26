@@ -2,19 +2,20 @@
 //! viewer. In the viewer such a computer is called `<its key>.link`, so its
 //! certificate and a saved password belong to that key, whatever its address.
 use super::{
-    array,
     dial::{self, Far, State},
     keys,
     pair::Link,
-    pass::Pass,
-    way::{self, No},
+    way::{self, GONE, No},
 };
 use anyhow::{Context, Result, bail, ensure};
 use iroh_base::{PublicKey, SecretKey};
 use std::{
     net::Ipv4Addr,
     path::Path,
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -26,6 +27,9 @@ const END: &str = ".link";
 
 /// How the line of this viewer is. One process has one window.
 static NOW: Mutex<Option<watch::Receiver<State>>> = Mutex::new(None);
+/// It was told that this device is not paired any more. The meeting server
+/// would only be silent from now on.
+static REMOVED: AtomicBool = AtomicBool::new(false);
 
 /// None: this viewer does not use Link.
 pub fn state() -> Option<State> {
@@ -50,28 +54,19 @@ pub fn is(host: &str) -> bool {
 type Known = (Far, String);
 
 fn line((far, name): &Known) -> String {
-    let pass = data_encoding::BASE64URL_NOPAD.encode(&far.pass.bytes());
     let udp = if far.udp { "udp" } else { "tcp" };
-    format!(
-        "{}\t{}\t{udp}\t{pass}\t{name}\n",
-        far.home.to_z32(),
-        far.server
-    )
+    format!("{}\t{}\t{udp}\t{name}\n", far.home.to_z32(), far.server)
 }
 
 fn parse(line: &str) -> Option<Known> {
     let fields: Vec<&str> = line.split('\t').collect();
-    let [home, server, udp, pass, name] = fields[..] else {
+    let [home, server, udp, name] = fields[..] else {
         return None;
     };
-    let pass = data_encoding::BASE64URL_NOPAD
-        .decode(pass.as_bytes())
-        .ok()?;
     let far = Far {
         home: PublicKey::from_z32(home).ok()?,
         server: server.into(),
         udp: udp == "udp",
-        pass: Pass::read(&array(&pass).ok()?),
     };
     Some((far, name.into()))
 }
@@ -119,12 +114,11 @@ fn device(folder: &Path) -> Result<SecretKey> {
 /// calls it, and its name for people.
 pub async fn add(link: Link) -> Result<(String, String)> {
     let folder = super::folder()?;
-    let (pass, name) = way::pair(&link, &device(&folder)?, &super::computer_name()).await?;
+    let name = way::pair(&link, &device(&folder)?, &super::computer_name()).await?;
     let far = Far {
         home: link.home,
         server: link.server,
         udp: link.udp,
-        pass,
     };
     store(&folder, &link.home, Some(&(far, name.clone())))?;
     Ok((host(&link.home), name))
@@ -133,10 +127,13 @@ pub async fn add(link: Link) -> Result<(String, String)> {
 /// A connection to a paired computer. It looks like any other to the viewer
 /// and stays when the network changes. Returns when the far computer answers.
 pub async fn open(host: &str) -> Result<TcpStream> {
+    if REMOVED.load(Relaxed) {
+        bail!(No(GONE));
+    }
     let folder = super::folder()?;
     let home = key_of(host).context("Not a paired computer")?;
     let known = load(&folder)?.into_iter().find(|k| k.0.home == home);
-    let (far, name) =
+    let (far, _) =
         known.context("This device is not paired with that computer. Open its link first.")?;
     let device = device(&folder)?;
     let (ours, inner) = private_pair().await?;
@@ -144,18 +141,12 @@ pub async fn open(host: &str) -> Result<TcpStream> {
     *NOW.lock().unwrap_or_else(PoisonError::into_inner) = Some(now.clone());
     let mut line = tokio::spawn(async move {
         let (from, to) = inner.into_split();
-        let renew = |pass| {
-            let fresh = Far {
-                pass,
-                ..far.clone()
-            };
-            if let Err(e) = store(&folder, &home, Some(&(fresh, name.clone()))) {
-                eprintln!("{e:#}");
-            }
-        };
-        let end = dial::run(far.clone(), &device, from, to, &tell, renew).await;
+        let end = dial::run(far, &device, from, to, &tell).await;
         if let Err(e) = &end {
             eprintln!("{e:#}");
+            if e.downcast_ref::<No>().is_some_and(|no| no.0 == GONE) {
+                REMOVED.store(true, Relaxed);
+            }
         }
         end
     });
@@ -196,22 +187,17 @@ mod tests {
     #[test]
     fn computers_come_back_and_names_are_told_apart() {
         let folder = scratch();
-        let far = |n: u8| {
-            let key = SecretKey::from_bytes(&[n; 32]);
-            let pass = Pass::sign(&key, None, n.into());
-            Far {
-                home: key.public(),
-                server: "https://meet.example/".into(),
-                udp: n == 1,
-                pass,
-            }
+        let far = |n: u8| Far {
+            home: SecretKey::from_bytes(&[n; 32]).public(),
+            server: "https://meet.example/".into(),
+            udp: n == 1,
         };
         let known = |n: u8| (far(n), format!("Computer {n}"));
         for n in [1, 2] {
             store(&folder, &far(n).home, Some(&known(n))).unwrap();
         }
         let mut fresh = known(1);
-        fresh.0.pass = far(9).pass;
+        fresh.0.server = "https://other.example/".into();
         store(&folder, &fresh.0.home, Some(&fresh)).unwrap();
         assert_eq!(load(&folder).unwrap(), [known(2), fresh.clone()]);
         store(&folder, &far(2).home, None).unwrap();

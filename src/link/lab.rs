@@ -12,13 +12,12 @@ use tokio::{net::TcpListener, sync::watch};
 pub async fn run(link: &str, listen: &str) -> Result<()> {
     let link = Link::read(link)?;
     let device = keys::key(&super::folder()?.join("device.key"))?;
-    let (pass, name) = way::pair(&link, &device, "Lab").await?;
+    let name = way::pair(&link, &device, "Lab").await?;
     println!("paired with {name}");
     let far = Far {
         home: link.home,
         server: link.server,
         udp: link.udp,
-        pass,
     };
     let listener = TcpListener::bind(listen).await?;
     loop {
@@ -38,7 +37,7 @@ pub async fn run(link: &str, listen: &str) -> Result<()> {
         });
         let (far, device) = (far.clone(), device.clone());
         tokio::spawn(async move {
-            let end = dial::run(far, &device, from, to, &tell, |_| ()).await;
+            let end = dial::run(far, &device, from, to, &tell).await;
             println!("ends: {end:?}");
         });
     }

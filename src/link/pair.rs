@@ -12,7 +12,6 @@ use std::path::Path;
 
 const FILE: &str = "offer";
 const GOOD_FOR: u64 = 10 * 60;
-const TRIES: u8 = 5;
 pub const START: &str = "breezerdp://link/";
 pub const SECRET: usize = 16;
 
@@ -68,28 +67,24 @@ impl Link {
 pub fn offer(folder: &Path) -> Result<[u8; SECRET]> {
     let _lock = keys::lock(folder)?;
     let secret: [u8; SECRET] = rand::random();
-    save(
-        folder,
-        now() + GOOD_FOR,
-        TRIES,
-        &Sha256::digest(secret).into(),
-    )?;
+    save(folder, now() + GOOD_FOR, &Sha256::digest(secret).into())?;
     Ok(secret)
 }
 
-fn save(folder: &Path, until: u64, tries: u8, hash: &[u8; 32]) -> Result<()> {
-    let bytes = [&until.to_be_bytes()[..], &[tries], hash].concat();
+fn save(folder: &Path, until: u64, hash: &[u8; 32]) -> Result<()> {
+    let bytes = [&until.to_be_bytes()[..], hash].concat();
     keys::write(&folder.join(FILE), &bytes, false)
 }
 
-fn load(folder: &Path) -> Result<Option<(u64, u8, [u8; 32])>> {
+/// The hash of the secret, while the link is good.
+fn load(folder: &Path) -> Result<Option<[u8; 32]>> {
     let Some(b) = keys::read(&folder.join(FILE))? else {
         return Ok(None);
     };
-    ensure!(b.len() == 41, "The offer to pair is damaged");
+    ensure!(b.len() == 40, "The offer to pair is damaged");
     let until = u64::from_be_bytes(array(&b[..8])?);
-    let good = b[8] > 0 && (now()..=now() + GOOD_FOR).contains(&until);
-    Ok(good.then_some((until, b[8], array(&b[9..])?)))
+    let good = (now()..=now() + GOOD_FOR).contains(&until);
+    good.then(|| array(&b[8..])).transpose()
 }
 
 /// Whether the link shown last can still be used.
@@ -109,17 +104,14 @@ fn shut(folder: &Path) -> Result<()> {
     }
 }
 
-/// Right only once. Every wrong one counts, before anybody hears about it.
+/// Right only once. A wrong one changes nothing: nobody guesses 128 bits in
+/// ten minutes, and it must not end the link of somebody else.
 pub fn redeem(folder: &Path, secret: &[u8; SECRET]) -> Result<bool> {
     let _lock = keys::lock(folder)?;
-    let Some((until, tries, hash)) = load(folder)? else {
-        return Ok(false);
-    };
     // Hashes: how long the comparison takes tells nothing about the secret.
-    let right = Sha256::digest(secret)[..] == hash;
-    match right || tries == 1 {
-        true => shut(folder)?,
-        false => save(folder, until, tries - 1, &hash)?,
+    let right = load(folder)?.is_some_and(|hash| Sha256::digest(secret)[..] == hash);
+    if right {
+        shut(folder)?;
     }
     Ok(right)
 }
@@ -130,21 +122,15 @@ mod tests {
     use crate::link::tests::scratch;
 
     #[test]
-    fn a_link_works_once_and_five_wrong_tries_end_it() {
+    fn a_link_works_once_and_wrong_tries_do_not_end_it() {
         let folder = scratch();
         assert!(!open(&folder) && !redeem(&folder, &[0; SECRET]).unwrap());
         let secret = offer(&folder).unwrap();
-        for _ in 1..TRIES {
+        for _ in 0..50 {
             assert!(!redeem(&folder, &[0; SECRET]).unwrap());
         }
         assert!(open(&folder) && redeem(&folder, &secret).unwrap());
         assert!(!open(&folder) && !redeem(&folder, &secret).unwrap());
-
-        let secret = offer(&folder).unwrap();
-        for _ in 0..TRIES {
-            assert!(!redeem(&folder, &[0; SECRET]).unwrap());
-        }
-        assert!(!redeem(&folder, &secret).unwrap());
 
         // A new link ends the old one, and time ends each.
         let old = offer(&folder).unwrap();
@@ -152,7 +138,7 @@ mod tests {
         assert!(!redeem(&folder, &old).unwrap());
         let hash = Sha256::digest(new).into();
         for until in [now() - 1, now() + 2 * GOOD_FOR] {
-            save(&folder, until, TRIES, &hash).unwrap();
+            save(&folder, until, &hash).unwrap();
             assert!(!open(&folder) && !redeem(&folder, &new).unwrap());
         }
         std::fs::remove_dir_all(folder).unwrap();

@@ -31,8 +31,9 @@ mod start;
 mod target;
 mod way;
 
-#[cfg(test)]
-mod sec_tests;
+/// Run by the crate `sec`, which measures memory and needs a process alone.
+#[cfg(all(test, feature = "lab"))]
+pub mod sec_tests;
 #[cfg(test)]
 pub mod tests;
 

@@ -1,31 +1,38 @@
 //! Who may use this server, and how much of it.
 use crate::{homes::Homes, pass::Token};
+use http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use iroh_base::{EndpointId, PublicKey};
 use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId};
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv6Addr},
-    sync::{Mutex, MutexGuard, PoisonError},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Set by the web server in front, which has to replace what a visitor sends.
 const ADDRESS: &str = "x-real-ip";
 const ALL: usize = 2000;
+/// Visitors with a right token at a time whose sign-in is not over, in all and
+/// of each computer, device or link. The relay may keep 1 MB for each.
+const COMING: usize = 48;
+const EACH: usize = 12;
 /// Lines about refused visitors in the log, for each address and minute.
 const LINES: u32 = 3;
+/// Pairing takes a moment, and a guest has no business here after that.
+const PAIRING: Duration = Duration::from_secs(60);
 
+/// Nothing is counted for all devices of a computer together: one of them
+/// must not be able to keep the others out.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Who {
     /// An IPv4 address, or the network of an IPv6 address.
     Address(IpAddr),
     /// A computer that is reached.
     Home(PublicKey),
-    /// All devices of that computer together.
-    Devices(PublicKey),
-    /// Everybody with a pairing link of that computer.
-    Guests(PublicKey),
     Device(PublicKey),
+    /// Everybody with the same pairing link: the computer, and until when.
+    Guests(PublicKey, u64),
 }
 
 impl Who {
@@ -33,29 +40,49 @@ impl Who {
     /// starts one every 1.2 s for each open desktop, and gives each 8 s.
     fn limits(self) -> (usize, u32) {
         match self {
-            Self::Address(_) => (100, 600),
+            Self::Address(_) => (40, 300),
             Self::Home(_) => (16, 120),
-            Self::Devices(_) => (100, 600),
-            Self::Guests(_) => (8, 60),
             Self::Device(_) => (32, 240),
+            Self::Guests(..) => (4, 60),
+        }
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            Self::Home(_) => "the computer",
+            Self::Guests(..) => "pairing",
+            _ => "a device",
         }
     }
 }
 
 #[derive(Debug)]
 struct Open {
-    /// Everybody this connection counts for.
-    who: Vec<Who>,
+    key: EndpointId,
+    from: Who,
+    who: Who,
     /// The name of the computer it is for.
     name: String,
     since: Instant,
 }
 
+#[derive(Debug)]
+struct Known {
+    key: PublicKey,
+    devices: Vec<PublicKey>,
+}
+
+/// The name of a computer, and who comes. None: that computer itself, whose
+/// key only the sign-in shows.
+type Aim = (String, Option<Who>);
+
 #[derive(Debug, Default)]
 struct State {
-    /// Each computer that has been here since the start. A device may come
-    /// back before its computer does, and then waits for it here.
-    known: HashMap<String, PublicKey>,
+    /// Each computer that has been here since the start, and what it said last
+    /// about its devices. A device may come back before its computer does, and
+    /// then waits for it here.
+    known: HashMap<String, Known>,
+    coming: Vec<Aim>,
     open: HashMap<ConnectionId, Open>,
     /// New connections in this minute.
     tries: HashMap<Who, u32>,
@@ -63,16 +90,16 @@ struct State {
 }
 
 impl State {
-    fn count(&self, who: Who) -> usize {
-        self.open.values().filter(|o| o.who.contains(&who)).count()
-    }
-
-    /// False: too many.
-    fn room(&mut self, who: Who) -> bool {
-        let (open, tries) = who.limits();
+    /// False: too many in this minute.
+    fn try_again(&mut self, who: Who) -> bool {
         let n = self.tries.entry(who).or_default();
         *n = n.saturating_add(1);
-        *n <= tries && self.count(who) < open
+        *n <= who.limits().1
+    }
+
+    fn room(&self, who: Who) -> bool {
+        let his = |o: &&Open| o.from == who || o.who == who;
+        self.open.values().filter(his).count() < who.limits().0
     }
 }
 
@@ -80,6 +107,22 @@ impl State {
 pub struct Door {
     homes: Homes,
     state: Mutex<State>,
+}
+
+/// A visitor with a right token, until his key is proven or it took too long.
+#[derive(Debug)]
+pub struct Visit {
+    door: Arc<Door>,
+    aim: Aim,
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        let mut state = self.door.state();
+        if let Some(i) = state.coming.iter().position(|a| *a == self.aim) {
+            state.coming.swap_remove(i);
+        }
+    }
 }
 
 /// For the log, which has no full addresses.
@@ -107,21 +150,92 @@ fn network(address: IpAddr) -> IpAddr {
     }
 }
 
+fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |n| n.as_secs())
+}
+
+/// Where a visitor is, and what he shows.
+fn read(headers: &HeaderMap) -> Option<(IpAddr, Option<Token>)> {
+    let from = headers.get(ADDRESS)?.to_str().ok()?.trim().parse().ok()?;
+    let token = headers.get(AUTHORIZATION).and_then(|t| t.to_str().ok());
+    let token = token.and_then(|t| Token::read(t.strip_prefix("Bearer ")?));
+    Some((from, token))
+}
+
 impl Door {
     pub fn new(homes: Homes) -> Self {
         let state = Mutex::default();
         Self { homes, state }
     }
 
-    /// The name of a computer that has been here and may still come.
-    fn name(&self, state: &State, home: PublicKey) -> Option<String> {
-        let mut known = state.known.iter();
-        let name = known.find(|k| *k.1 == home)?.0;
-        self.homes.has(name).then(|| name.clone())
-    }
-
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Who has this token. Only what the key of the connection proves is still
+    /// open.
+    fn check(&self, state: &State, token: &Token, now: u64) -> Result<Aim, String> {
+        let find = |home: &PublicKey| {
+            let (name, known) = state.known.iter().find(|k| k.1.key == *home)?;
+            self.homes.has(name).then_some((name, known))
+        };
+        let aim = match token {
+            Token::Home { word, .. } => {
+                let name = self.homes.find(word).ok_or("an unknown computer")?;
+                return Ok((name, None));
+            }
+            Token::Device { home, device, .. } => {
+                let (name, known) = find(home).ok_or("a device of an unknown computer")?;
+                if !known.devices.contains(device) {
+                    return Err(format!("{name}: a device that is not paired"));
+                }
+                (name.clone(), Some(Who::Device(*device)))
+            }
+            Token::Guest { home, pass } => {
+                let (name, _) = find(home).ok_or("a guest of an unknown computer")?;
+                (name.clone(), Some(Who::Guests(*home, pass.until())))
+            }
+        };
+        let holds = token.holds(now).then_some(aim);
+        holds.ok_or("a token that does not hold".into())
+    }
+
+    /// Before the relay hears of a visitor. Strangers end here.
+    pub fn first(self: &Arc<Self>, headers: &HeaderMap) -> Result<Arc<Visit>, StatusCode> {
+        let Some((from, token)) = read(headers) else {
+            eprintln!("Refused: the web server in front has to set X-Real-IP");
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        self.visit(from, token.as_ref(), now()).map_err(|why| {
+            self.log(from, &why);
+            StatusCode::FORBIDDEN
+        })
+    }
+
+    fn visit(
+        self: &Arc<Self>,
+        from: IpAddr,
+        token: Option<&Token>,
+        now: u64,
+    ) -> Result<Arc<Visit>, String> {
+        let mut state = self.state();
+        if state.minute != now / 60 {
+            state.minute = now / 60;
+            state.tries.clear();
+        }
+        let at = Who::Address(network(from));
+        if !state.try_again(at) || !state.room(at) {
+            return Err("too much from one address".into());
+        }
+        let aim = self.check(&state, token.ok_or("a stranger")?, now)?;
+        let his = state.coming.iter().filter(|a| **a == aim).count();
+        if his >= EACH || state.coming.len() >= COMING {
+            return Err(format!("{}: too many at once", aim.0));
+        }
+        state.coming.push(aim.clone());
+        let door = self.clone();
+        Ok(Arc::new(Visit { door, aim }))
     }
 
     /// `key` is proven already. Returns a line for the log.
@@ -133,88 +247,86 @@ impl Door {
         from: IpAddr,
         now: u64,
     ) -> Result<String, String> {
-        let from = network(from);
         let mut state = self.state();
-        if state.minute != now / 60 {
-            state.minute = now / 60;
-            state.tries.clear();
-        }
-        let at = Who::Address(from);
-        if !state.room(at) {
-            return Err("too much from one address".into());
-        }
-        if state.open.len() >= ALL {
-            return Err("the server is full".into());
+        let at = Who::Address(network(from));
+        if !state.room(at) || state.open.len() >= ALL {
+            return Err("the server or the address is full".into());
         }
         let token = token.ok_or("a stranger")?;
-        let (who, name, what) = match token {
-            Token::Home(ref word) => {
-                let name = self.homes.find(word).ok_or("an unknown computer")?;
-                let other =
-                    |o: &Open| o.name == name && matches!(o.who[1], Who::Home(k) if k != key);
-                if state.open.values().any(other) {
-                    return Err(format!("{name}: its word is in use on another computer"));
-                }
-                (vec![at, Who::Home(key)], name, "the computer")
+        // Once more: a device may have been removed since the first look.
+        let (name, who) = self.check(&state, &token, now)?;
+        let who = who.unwrap_or(Who::Home(key));
+        if !token.fits(&key) {
+            return Err("the token of somebody else".into());
+        }
+        if matches!(token, Token::Home { .. }) {
+            let other = |o: &Open| o.name == name && matches!(o.who, Who::Home(k) if k != key);
+            if state.open.values().any(other) {
+                return Err(format!("{name}: its word is in use on another computer"));
             }
-            _ if !token.holds(&key, now) => return Err("a pass that does not hold".into()),
-            Token::Device { home, device, .. } => {
-                let name = self
-                    .name(&state, home)
-                    .ok_or("a device of an unknown computer")?;
-                let who = vec![at, Who::Devices(home), Who::Device(device)];
-                (who, name, "a device")
-            }
-            Token::Guest { home, .. } => {
-                let name = self
-                    .name(&state, home)
-                    .ok_or("a guest of an unknown computer")?;
-                (vec![at, Who::Guests(home)], name, "pairing")
-            }
+        }
+        if !state.try_again(who) || !state.room(who) {
+            return Err(format!("{name}: too much from {}", who.what()));
+        }
+        if let Token::Home { devices, .. } = token {
+            state.known.insert(name.clone(), Known { key, devices });
+        }
+        let line = format!("{name}: {} is here, from {}", who.what(), short(from));
+        let open = Open {
+            key,
+            from: at,
+            who,
+            name,
+            since: Instant::now(),
         };
-        for &one in &who[1..] {
-            if !state.room(one) {
-                return Err(format!("{name}: too much from {what}"));
-            }
-        }
-        if let Who::Home(key) = who[1] {
-            state.known.insert(name.clone(), key);
-        }
-        let line = format!("{name}: {what} is here, from {}", short(from));
-        let since = Instant::now();
-        state.open.insert(id, Open { who, name, since });
+        state.open.insert(id, open);
         Ok(line)
     }
 
+    /// Connections that have to end: of removed devices, of removed computers,
+    /// and of guests that stay.
+    pub fn over(&self) -> Vec<(EndpointId, ConnectionId)> {
+        let Ok(homes) = self.homes.load() else {
+            return Vec::new();
+        };
+        let state = self.state();
+        let ends = |o: &&Open| {
+            let known = state.known.get(&o.name);
+            !homes.iter().any(|h| h.name == o.name)
+                || match o.who {
+                    Who::Device(d) => !known.is_some_and(|k| k.devices.contains(&d)),
+                    Who::Guests(..) => o.since.elapsed() > PAIRING,
+                    _ => false,
+                }
+        };
+        let open = state.open.iter().filter(|(_, o)| ends(o));
+        open.map(|(id, o)| (o.key, *id)).collect()
+    }
+
     /// Strangers must not be able to fill the log.
-    fn quiet(&self, from: IpAddr) -> bool {
+    fn log(&self, from: IpAddr, why: &str) {
         let tries = self
             .state()
             .tries
             .get(&Who::Address(network(from)))
             .copied();
-        tries.unwrap_or_default() > LINES
+        if tries.unwrap_or_default() <= LINES {
+            println!("Refused {}: {why}", short(from));
+        }
     }
 }
 
 impl AccessControl for Door {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
-        let from = request.headers().get(ADDRESS);
-        let from = from.and_then(|a| a.to_str().ok()?.trim().parse().ok());
-        let Some(from) = from else {
-            eprintln!("Refused: the web server in front has to set X-Real-IP");
+        // The first look has seen the same headers.
+        let Some((from, token)) = read(request.headers()) else {
             return Access::Deny { reason: None };
         };
-        let token = request.auth_token().and_then(|t| Token::read(&t));
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let now = now.map_or(0, |n| n.as_secs());
-        let id = request.connection_id();
-        match self.admit(id, request.endpoint_id(), token, from, now) {
+        let (id, key) = (request.connection_id(), request.endpoint_id());
+        match self.admit(id, key, token, from, now()) {
             Ok(line) => println!("{line}"),
             Err(why) => {
-                if !self.quiet(from) {
-                    println!("Refused {}: {why}", short(from));
-                }
+                self.log(from, &why);
                 return Access::Deny { reason: None };
             }
         }
@@ -223,13 +335,8 @@ impl AccessControl for Door {
 
     fn on_disconnect(&self, _: EndpointId, id: ConnectionId) {
         if let Some(open) = self.state().open.remove(&id) {
-            let what = match open.who[1] {
-                Who::Home(_) => "the computer",
-                Who::Guests(_) => "pairing",
-                _ => "a device",
-            };
             let after = open.since.elapsed().as_secs();
-            println!("{}: {what} is gone after {after} s", open.name);
+            println!("{}: {} is gone after {after} s", open.name, open.who.what());
         }
     }
 }
@@ -237,10 +344,7 @@ impl AccessControl for Door {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        homes::scratch,
-        pass::{Pass, prove},
-    };
+    use crate::{homes::scratch, pass::Pass};
     use iroh_base::SecretKey;
     use iroh_relay::http::ProtocolVersion;
 
@@ -253,7 +357,7 @@ mod tests {
     }
 
     struct Case {
-        door: Door,
+        door: Arc<Door>,
         word: String,
         home: SecretKey,
     }
@@ -263,38 +367,50 @@ mod tests {
             let homes = scratch();
             let word = homes.add("Home").unwrap();
             Self {
-                door: Door::new(homes),
+                door: Arc::new(Door::new(homes)),
                 word,
                 home: SecretKey::generate(),
             }
         }
 
+        /// Both looks, one after the other.
         fn come(&self, key: PublicKey, token: Token, from: &str) -> Result<ConnectionId, String> {
-            let id = id();
-            let line = self
-                .door
-                .admit(id, key, Some(token), from.parse().unwrap(), NOW)?;
+            self.come_at(key, token, from, NOW)
+        }
+
+        fn come_at(
+            &self,
+            key: PublicKey,
+            token: Token,
+            from: &str,
+            now: u64,
+        ) -> Result<ConnectionId, String> {
+            let (id, at) = (id(), from.parse().unwrap());
+            let _visit = self.door.visit(at, Some(&token), now)?;
+            let line = self.door.admit(id, key, Some(token), at, now)?;
             assert!(!line.contains(from));
             Ok(id)
         }
 
-        fn computer(&self) -> Result<ConnectionId, String> {
-            self.come(
-                self.home.public(),
-                Token::Home(self.word.clone()),
-                "198.51.100.7",
-            )
+        fn is_here(&self, devices: &[&SecretKey]) -> Result<ConnectionId, String> {
+            let token = Token::Home {
+                word: self.word.clone(),
+                devices: devices.iter().map(|d| d.public()).collect(),
+            };
+            self.come(self.home.public(), token, "198.51.100.7")
         }
 
         fn device(&self, device: &SecretKey, from: &str) -> Result<ConnectionId, String> {
-            let (session, home) = (SecretKey::generate().public(), self.home.public());
-            let token = Token::Device {
-                home,
-                device: device.public(),
-                pass: Pass::sign(&self.home, Some(&device.public()), NOW),
-                proof: prove(device, &session, &home),
-            };
+            let session = SecretKey::generate().public();
+            let token = Token::device(device, session, self.home.public());
             self.come(session, token, from)
+        }
+
+        fn guest(&self, by: &SecretKey, now: u64) -> Token {
+            Token::Guest {
+                home: self.home.public(),
+                pass: Pass::sign(by, now),
+            }
         }
     }
 
@@ -307,54 +423,67 @@ mod tests {
     #[test]
     fn only_known_computers_and_their_devices_come_in() {
         let c = Case::new();
-        let device = SecretKey::generate();
-        // Before its computer is here a device has nobody to meet.
+        let (device, anybody) = (SecretKey::generate(), SecretKey::generate());
+        // Before its computer is here nobody knows a device.
         assert!(c.device(&device, "203.0.113.5").is_err());
-        let computer = c.computer().unwrap();
+        let computer = c.is_here(&[&device]).unwrap();
         c.device(&device, "203.0.113.5").unwrap();
-        let guest = |by: &SecretKey| Token::Guest {
-            home: by.public(),
-            pass: Pass::sign(by, None, NOW),
+        assert!(c.device(&anybody, "203.0.113.5").is_err());
+        let guest = c.guest(&c.home, NOW);
+        c.come(anybody.public(), guest, "203.0.113.9").unwrap();
+        // Somebody who makes himself a computer, a word, a pass, or has a
+        // device's token without the key of that connection.
+        let word = |word: &str| Token::Home {
+            word: word.into(),
+            devices: vec![anybody.public()],
         };
-        let anybody = SecretKey::generate();
-        c.come(anybody.public(), guest(&c.home), "203.0.113.9")
-            .unwrap();
-        // Somebody who makes himself a computer, a word or a pass.
         for token in [
-            guest(&anybody),
-            Token::Home("x".repeat(24)),
-            Token::Guest {
-                home: c.home.public(),
-                pass: Pass::sign(&anybody, None, NOW),
-            },
+            word(&"x".repeat(24)),
+            word(&c.word),
+            c.guest(&anybody, NOW),
+            c.guest(&c.home, NOW - 3600),
+            Token::device(&device, device.public(), c.home.public()),
         ] {
             assert!(c.come(anybody.public(), token, "203.0.113.9").is_err());
         }
-        let nothing = c
-            .door
-            .admit(id(), anybody.public(), None, "::1".parse().unwrap(), NOW);
-        assert!(nothing.is_err());
-        // The word of a computer that is here is no use to another one.
-        let word = || Token::Home(c.word.clone());
-        assert!(c.come(anybody.public(), word(), "203.0.113.9").is_err());
+        assert!(c.door.visit("::1".parse().unwrap(), None, NOW).is_err());
         // It is away for a moment: its devices may wait for it here.
         c.door.on_disconnect(c.home.public(), computer);
         c.device(&device, "203.0.113.5").unwrap();
-        // Set up anew, or removed: the old devices have no computer any more.
-        let anew = c.come(anybody.public(), word(), "203.0.113.9").unwrap();
+        // Set up anew: the old devices have no computer any more.
+        c.come(anybody.public(), word(&c.word), "203.0.113.9")
+            .unwrap();
         assert!(c.device(&device, "203.0.113.5").is_err());
-        c.door.on_disconnect(anybody.public(), anew);
-        c.computer().unwrap();
-        c.device(&device, "203.0.113.5").unwrap();
+    }
+
+    #[test]
+    fn who_is_removed_is_out_at_once() {
+        let c = Case::new();
+        let (gone, stays) = (SecretKey::generate(), SecretKey::generate());
+        let first = c.is_here(&[&gone, &stays]).unwrap();
+        let open = c.device(&gone, "203.0.113.5").unwrap();
+        c.device(&stays, "203.0.113.5").unwrap();
+        assert!(c.door.over().is_empty());
+        // The computer comes with a new list, then goes away for good.
+        let second = c.is_here(&[&stays]).unwrap();
+        for id in [first, second] {
+            c.door.on_disconnect(c.home.public(), id);
+        }
+        let over: Vec<_> = c.door.over().iter().map(|o| o.1).collect();
+        assert_eq!(over, [open]);
+        assert!(c.device(&gone, "203.0.113.5").is_err());
+        let new = c.device(&stays, "203.0.113.5").unwrap();
+        // The computer itself is removed here.
         c.door.homes.remove("Home").unwrap();
-        assert!(c.device(&device, "203.0.113.5").is_err());
+        assert!(c.device(&stays, "203.0.113.5").is_err());
+        assert!(c.door.over().iter().any(|o| o.1 == new));
     }
 
     #[test]
     fn everybody_has_limits() {
         let c = Case::new();
-        c.computer().unwrap();
         let (one, two) = (SecretKey::generate(), SecretKey::generate());
+        c.is_here(&[&one, &two]).unwrap();
         let (most, _) = Who::Device(one.public()).limits();
         let open: Vec<_> = (0..most)
             .map(|_| c.device(&one, "203.0.113.5").unwrap())
@@ -366,57 +495,70 @@ mod tests {
 
         // New ones in a minute, also when none of them stays.
         let (_, tries) = Who::Address("203.0.113.8".parse().unwrap()).limits();
-        let try_it = |now| {
-            let token = Some(Token::Home("no".into()));
-            let from = "2001:db8::7".parse().unwrap();
-            c.door
-                .admit(id(), two.public(), token, from, now)
-                .unwrap_err()
-        };
+        let from: IpAddr = "2001:db8::7".parse().unwrap();
+        let try_it = |now| c.door.visit(from, None, now).unwrap_err();
         for _ in 0..tries {
-            assert!(try_it(NOW).contains("unknown"));
+            assert!(try_it(NOW).contains("stranger"));
         }
-        assert!(try_it(NOW).contains("too much") && c.door.quiet("2001:db8::9".parse().unwrap()));
-        assert!(try_it(NOW + 60).contains("unknown"));
-        assert!(!c.door.quiet("2001:db8:0:1::9".parse().unwrap()));
+        assert!(try_it(NOW).contains("too much"));
+        assert!(try_it(NOW + 60).contains("stranger"));
     }
 
-    /// Security review: `cargo test NAME -- --ignored`, fails until M5 is cured.
     #[test]
-    #[ignore = "M5: refused tries of one device count against all others"]
+    fn sign_ins_that_hang_keep_only_their_own_kind_out() {
+        let c = Case::new();
+        let (slow, owner) = (SecretKey::generate(), SecretKey::generate());
+        c.is_here(&[&slow, &owner]).unwrap();
+        let from = "203.0.113.5".parse().unwrap();
+        let visit = |by: &SecretKey| {
+            let session = SecretKey::generate().public();
+            let token = Token::device(by, session, c.home.public());
+            c.door.visit(from, Some(&token), NOW)
+        };
+        let mut hang: Vec<_> = (0..EACH).map(|_| visit(&slow).unwrap()).collect();
+        assert!(visit(&slow).is_err());
+        c.device(&owner, "203.0.113.5").unwrap();
+        hang.pop();
+        visit(&slow).unwrap();
+    }
+
+    #[test]
     fn one_device_does_not_shut_out_the_others() {
         let c = Case::new();
-        c.computer().unwrap();
-        let (gone, owner) = (SecretKey::generate(), SecretKey::generate());
-        for n in 0..600 {
-            // Two addresses, so that neither has too many.
-            let _ = c.device(&gone, ["203.0.113.5", "203.0.113.6"][n % 2]);
+        let (hostile, gone, owner) = (
+            SecretKey::generate(),
+            SecretKey::generate(),
+            SecretKey::generate(),
+        );
+        c.is_here(&[&hostile, &owner]).unwrap();
+        for n in 0..2000 {
+            // Many addresses, so that none has too many.
+            let from = format!("203.0.113.{}", n % 20);
+            let _ = c.device(&hostile, &from);
+            let _ = c.device(&gone, &from);
         }
         c.device(&owner, "198.51.100.9").unwrap();
     }
 
-    /// Security review.
     #[test]
-    #[ignore = "M6: an old pairing link keeps new guests away for as long as it likes"]
     fn an_old_link_does_not_keep_new_guests_away() {
         let c = Case::new();
-        c.computer().unwrap();
-        let guest = |now| {
-            let pass = Pass::sign(&c.home, None, now);
-            move |home| Some(Token::Guest { home, pass })
-        };
-        let old = guest(NOW);
-        let come = |token, now| {
-            let key = SecretKey::generate().public();
-            let from = "203.0.113.5".parse().unwrap();
-            c.door.admit(id(), key, token, from, now)
-        };
-        for _ in 0..8 {
-            come(old(c.home.public()), NOW).unwrap();
+        c.is_here(&[]).unwrap();
+        let key = || SecretKey::generate().public();
+        let old = || c.guest(&c.home, NOW);
+        for _ in 0..4 {
+            c.come(key(), old(), "203.0.113.5").unwrap();
         }
-        // A day later the owner shows a new link.
-        let day = NOW + 24 * 3600;
-        come(guest(day)(c.home.public()), day).unwrap();
+        assert!(c.come(key(), old(), "203.0.113.6").is_err());
+        // A minute later the owner shows a new link.
+        let new = c.guest(&c.home, NOW + 60);
+        c.come_at(key(), new, "203.0.113.5", NOW + 60).unwrap();
+        assert!(c.door.over().is_empty());
+        let begin = Instant::now().checked_sub(PAIRING * 2).unwrap();
+        for open in c.door.state().open.values_mut() {
+            open.since = begin;
+        }
+        assert_eq!(c.door.over().len(), 5);
     }
 
     #[test]

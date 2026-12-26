@@ -1,6 +1,8 @@
 #![allow(dead_code, unexpected_cfgs)]
 #[path = "../../meet/src/door.rs"]
 mod door;
+#[path = "../../meet/src/front.rs"]
+mod front;
 #[path = "../../meet/src/homes.rs"]
 mod homes;
 #[path = "../../src/link/mod.rs"]
