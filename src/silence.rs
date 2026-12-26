@@ -200,7 +200,7 @@ mod tests {
         // A still desktop, a long line, one that loses two answers of three.
         assert_eq!(run(600_000, false, true, |_| Some(60)).0, None);
         assert_eq!(run(600_000, true, true, |_| Some(900)).0, None);
-        let lossy = |at: u64| (at / 500 % 3 == 0).then_some(200);
+        let lossy = |at: u64| ((at / 500).is_multiple_of(3)).then_some(200);
         assert_eq!(run(600_000, true, true, lossy).0, None);
         // The whole line is gone: TCP decides.
         assert_eq!(
