@@ -1,5 +1,9 @@
 # IronRDP RDP-UDP
 
+This is a copy of version 0.1.2 with changes by BreezeRDP, listed in
+`breezerdp.patch` and marked "BreezeRDP" in the source. The licences are
+IronRDP's own.
+
 Reliable UDP transport implemented as described in [MS-RDPEUDP] and
 [MS-RDPEUDP2].
 
