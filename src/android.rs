@@ -265,6 +265,10 @@ export!(Java_io_github_xsobhi_breezerdp_Native_saveFile(env, handle: jlong, inde
     u8::from(unsafe { desktop(handle) }.save_file(index.max(0) as usize, out))
 });
 
+export!(Java_io_github_xsobhi_breezerdp_Native_stopSaving(env, handle: jlong) {
+    unsafe { desktop(handle) }.stop_saving();
+});
+
 /// Where the core failed, for the person to photograph. The message is left
 /// out: it could hold an address or a name.
 fn record_panics(file: PathBuf) {

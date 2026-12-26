@@ -60,7 +60,7 @@
     <string name="save_downloads">Save to phone</string>
     <string name="not_now">Not now</string>
     <string name="send_files">Send files</string>
-    <string name="saving">Saving %1$s… %2$d %%</string>
+    <string name="saving">Saving %1$s… %2$d %%  ·  Stop</string>
     <string name="saved_files">Saved to Downloads: %1$d of %2$d</string>
     <string name="save_failed">Not saved. Copy the files on the computer again.</string>
     <string name="offered">Paste on the computer (Ctrl+V)</string>

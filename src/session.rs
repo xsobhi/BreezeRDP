@@ -182,6 +182,10 @@ impl Desktop {
         self.phone.save(index, out)
     }
 
+    pub fn stop_saving(&self) {
+        self.phone.stop_saving();
+    }
+
     /// Waits up to `wait` for the next event.
     pub fn event(&self, wait: Duration) -> Option<Event> {
         match self.events.lock().unwrap().recv_timeout(wait) {
@@ -289,6 +293,7 @@ impl Worker {
             };
             let known = Store::load(trusted.clone())?.get(&address);
             self.keys_only = known.is_some_and(|k| !k.nla);
+            let began = Instant::now();
             match self.show(&mut session, &mut inbox).await {
                 Ok(End::Asked) => {
                     let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
@@ -299,6 +304,11 @@ impl Worker {
                     template.udp = udp;
                 }
                 Err(e) => {
+                    // Three tries for one loss: a phone loses its line many
+                    // times in a long session.
+                    if began.elapsed() > Duration::from_secs(60) {
+                        attempts = 0;
+                    }
                     let lost_udp = template.udp && lost_udp(session.over_udp(), &e);
                     if !(lost_udp || interrupted(&e)) || attempts >= 3 {
                         return Err(e);
@@ -380,7 +390,11 @@ impl Worker {
                     }
                 },
                 _ = clipboard.tick() => {
-                    session.clipboard().await?;
+                    // A write into a dead line would hold up everything, the
+                    // reconnect command included.
+                    tokio::time::timeout(Duration::from_secs(20), session.clipboard())
+                        .await
+                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
                     if self.phone.arrived() && !self.told {
                         self.send(Event::Clipboard);
                     }

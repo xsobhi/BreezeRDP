@@ -157,6 +157,11 @@ impl Phone {
         self.0.lock().unwrap().download.is_some()
     }
 
+    /// Give up the save under way: it ends as not whole.
+    pub fn stop_saving(&self) {
+        self.0.lock().unwrap().finish(false);
+    }
+
     /// What happened to files since the last call.
     pub fn news(&self) -> Vec<News> {
         let mut state = self.0.lock().unwrap();
@@ -254,7 +259,16 @@ impl CliprdrBackend for Backend {
     }
     fn on_remote_file_list(&mut self, list: &[FileDescriptor], _: Option<u32>) {
         let mut state = self.0.0.lock().unwrap();
-        state.remote = files::offered(list);
+        // Folders keep their place: the name says it.
+        state.remote = files::offered_tree(list)
+            .into_iter()
+            .filter_map(|(path, file)| {
+                file.map(|mut file| {
+                    file.name = path.join("/");
+                    file
+                })
+            })
+            .collect();
         state.listed = !state.remote.is_empty();
     }
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {

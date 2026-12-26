@@ -62,9 +62,14 @@ fn main() -> anyhow::Result<()> {
             "resize" => desktop.resize(n() as u32, n() as u32, n() as u32),
             "reconnect" => desktop.reconnect(),
             "send" => {
-                let file = std::fs::File::open(rest)?;
-                println!("offered: {}", desktop.send_files(vec![(rest.into(), file)]));
+                let mut files = Vec::new();
+                for path in rest.split('|') {
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    files.push((name.into(), std::fs::File::open(path)?));
+                }
+                println!("offered: {}", desktop.send_files(files));
             }
+            "cancel" => desktop.stop_saving(),
             "files" => println!("files: {:?}", desktop.remote_files()),
             "fetch" => {
                 let (index, path) = rest.split_once(' ').unwrap_or_default();

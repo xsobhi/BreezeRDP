@@ -98,6 +98,9 @@ class DesktopActivity : Activity(), Session.Listener {
             setBackgroundColor(0xCC000000.toInt())
             setPadding(dp(16), dp(8), dp(16), dp(8))
             visibility = View.GONE
+            minHeight = dp(48)
+            gravity = Gravity.CENTER
+            setOnClickListener { saver.stop(); session?.stopSaving() }
         }
         val screen = FrameLayout(this).apply {
             addView(view)

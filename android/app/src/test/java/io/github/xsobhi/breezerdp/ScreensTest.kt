@@ -69,6 +69,7 @@ class FakeNative {
     }
     @Implementation fun remoteFiles(handle: Long) = arrayOf("report.pdf", "1200", "photo.jpg", "")
     @Implementation fun saveFile(handle: Long, index: Int, fd: Int): Boolean { sent += "save $index"; return false }
+    @Implementation fun stopSaving(handle: Long) {}
     @Implementation fun close(handle: Long) { sent += "close" }
     @Implementation fun free(handle: Long) {}
 }
@@ -230,5 +231,11 @@ class ScreensTest {
         all(list.window.decorView).filterIsInstance<TextView>().first { it.text == "pc.example" }.let { (it.parent as View).performClick() }
         val dialog = ShadowDialog.getLatestDialog() as AlertDialog
         assertEquals(1, all(dialog.window!!.decorView).filterIsInstance<android.widget.EditText>().size)
+    }
+
+    @Test @Config(sdk = [28]) fun copiedFoldersKeepTheirPlace() {
+        val app = RuntimeEnvironment.getApplication()
+        Incoming(app, "Folder/sub/a.txt").apply { file.close(); finish(true) }
+        assertTrue(File(app.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS), "Folder/sub/a.txt").isFile)
     }
 }

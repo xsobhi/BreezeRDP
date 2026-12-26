@@ -99,6 +99,10 @@ class Session(target: Target, trusted: String, private val listener: Listener) {
         return Native.saveFile(handle, index, out.detachFd())
     }
 
+    fun stopSaving() {
+        if (handle != 0L) Native.stopSaving(handle)
+    }
+
     fun reconnect() {
         if (handle != 0L) Native.reconnect(handle)
     }

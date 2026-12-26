@@ -49,26 +49,30 @@ fun Context.openFiles(uris: List<Uri>): List<Picked> =
     }
 
 /**
- * One file on its way into Downloads. Before Android 10 that folder needs a
- * permission, so there it goes into the app's own download folder.
+ * One file on its way into Downloads, `path` with the folders it was copied in
+ * (made safe by the core). Before Android 10 that folder needs a permission, so
+ * there it goes into the app's own download folder.
  */
-class Incoming(private val context: Context, name: String) {
+class Incoming(private val context: Context, path: String) {
     private var uri: Uri? = null
     private var plain: File? = null
     val file: ParcelFileDescriptor
 
     init {
+        val name = path.substringAfterLast('/')
+        val folders = path.substringBeforeLast('/', "")
         if (Build.VERSION.SDK_INT >= 29) {
             val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
                 put(MediaStore.Downloads.MIME_TYPE, type ?: "application/octet-stream")
                 put(MediaStore.Downloads.IS_PENDING, 1)
+                if (folders.isNotEmpty()) put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$folders")
             }
             uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
             file = context.contentResolver.openFileDescriptor(uri!!, "w")!!
         } else {
-            val folder = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)!!
+            val folder = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)!!, folders).apply { mkdirs() }
             plain = generateSequence(1) { it + 1 }.map { File(folder, if (it == 1) name else "$it $name") }.first { !it.exists() }
             file = ParcelFileDescriptor.open(plain, ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_WRITE_ONLY)
         }
@@ -109,7 +113,8 @@ class Saver(
 
     private fun fetch() {
         val name = names.getOrNull(next) ?: return end()
-        val target = runCatching { Incoming(context, name) }.getOrNull() ?: return end()
+        // A name the phone will not take is left out, the others still come.
+        val target = runCatching { Incoming(context, name) }.getOrNull() ?: run { next++; return fetch() }
         now = target
         percent(0)
         // Refused: the computer has something else on its clipboard by now.
@@ -117,7 +122,7 @@ class Saver(
     }
 
     fun percent(value: Int) {
-        if (busy) progress(context.getString(R.string.saving, names[next], value))
+        if (busy) progress(context.getString(R.string.saving, names[next].substringAfterLast('/'), value))
     }
 
     fun result(ok: Boolean) {
