@@ -22,6 +22,8 @@ mod list;
 mod names;
 mod net;
 pub mod pair;
+// Reading and checking is for the other end.
+#[cfg_attr(not(test), allow(dead_code))]
 mod pass;
 mod resume;
 #[cfg(windows)]
