@@ -170,13 +170,10 @@ impl Desktop {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(!self.target.shared, |ui| {
                     if look::button(ui, "Save", 96.).clicked() {
-                        result = self.save_computer().map(|()| {
-                            self.info = format!("Saved as {}.", self.name);
-                            self.error.clear();
-                        });
+                        result = self.save_computer();
                     }
                     if look::button(ui, "Save as…", 96.).clicked() {
-                        self.naming = Some(self.name.clone());
+                        self.naming = Some(String::new());
                         self.focus = true;
                     }
                 });

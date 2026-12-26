@@ -478,7 +478,10 @@ impl Desktop {
                 Some(old) => *old = saved,
                 None => list.push(saved),
             },
-        )
+        )?;
+        self.error.clear();
+        self.info = format!("Saved as {}.", self.name);
+        Ok(())
     }
 
     fn remove_computer(&mut self, gone: &Computer) -> Result<()> {
