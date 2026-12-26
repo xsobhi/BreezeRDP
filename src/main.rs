@@ -99,6 +99,10 @@ enum Command {
         #[cfg(windows)]
         #[arg(long)]
         game: bool,
+        /// Game mode only when you choose it, not by itself for a full screen over there
+        #[cfg(windows)]
+        #[arg(long)]
+        no_auto_game: bool,
         /// Keep pictures of the desktop on this computer, encrypted, for a faster next start
         #[cfg(windows)]
         #[arg(long)]
@@ -240,6 +244,8 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             game,
             #[cfg(windows)]
+            no_auto_game,
+            #[cfg(windows)]
             keep_pictures,
             #[cfg(windows)]
             all_monitors,
@@ -296,6 +302,8 @@ fn main() -> Result<()> {
             };
             #[cfg(windows)]
             native::GAME.set(game);
+            #[cfg(windows)]
+            native::BY_HAND.set(no_auto_game);
             #[cfg(not(windows))]
             let all_monitors = false;
             let open = viewer::open(options, fixed_size, all_monitors, reconnect);

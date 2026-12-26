@@ -119,8 +119,8 @@ fn merge<T>(events: Vec<(i32, T)>, grabs: Vec<(i32, T)>) -> Vec<T> {
 
 #[cfg(windows)]
 pub use window::{
-    DISPLAY_CHANGED, FULL, GAME, GRABBED, MOUSE, NUMBERS, STOP_FILES, WANTED, WINDOW, dpi, events,
-    focused, handle, hook, locks, work_area,
+    BY_HAND, DISPLAY_CHANGED, FULL, GAME, GRABBED, MOUSE, NUMBERS, STOP_FILES, WANTED, WINDOW, dpi,
+    events, focused, handle, hook, locks, work_area,
 };
 
 // The window library drops Alt, AltGr and other keys, keeps only the last
@@ -189,6 +189,8 @@ mod window {
         /// Chosen in the window's menu.
         pub static STOP_FILES: Cell<bool> = const { Cell::new(false) };
         pub static GAME: Cell<bool> = const { Cell::new(false) };
+        /// Game mode never switches itself on.
+        pub static BY_HAND: Cell<bool> = const { Cell::new(false) };
         pub static NUMBERS: Cell<bool> = const { Cell::new(false) };
         /// Give the mouse to the game, or take it back.
         pub static MOUSE: Cell<bool> = const { Cell::new(false) };

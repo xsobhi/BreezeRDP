@@ -571,7 +571,7 @@ fn play(
     orders: &UnboundedSender<Order>,
     size: (usize, usize),
 ) {
-    let itself = shared.game.lock().unwrap().take();
+    let itself = (shared.game.lock().unwrap().take()).filter(|_| !crate::native::BY_HAND.get());
     let chosen = crate::native::GAME.take();
     let want = match game {
         _ if chosen => Some(game.is_none()),
