@@ -721,7 +721,7 @@ mod system {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Profile, auth, capture, client, layout::Layout};
+    use crate::{Profile, auth, capture, client, layout::Layout, monitors::Want};
     use ironrdp_cliprdr::backend::CliprdrBackendFactory;
     use ironrdp_cliprdr::pdu::FileContentsFlags;
     use ironrdp_server::{
@@ -1081,7 +1081,7 @@ mod tests {
             assert_eq!(remote.pasted(), Some(None));
 
             // A new desktop size keeps the channel.
-            while !session.resize(400, 240).await.unwrap() {
+            while !session.resize(&Want::Size(400, 240)).await.unwrap() {
                 let outputs = session.read().await.unwrap();
                 session.outputs(outputs).await.unwrap();
             }

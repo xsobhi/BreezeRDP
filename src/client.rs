@@ -2,6 +2,7 @@ use crate::{
     Profile, auth,
     clipboard::Clipboard,
     late::Late,
+    monitors::{self, Want},
     pictures::{self, Pictures},
     sound,
     trust::{self, Seen, Store},
@@ -960,8 +961,26 @@ impl Session {
         Ok(notice)
     }
 
-    pub async fn resize(&mut self, width: u32, height: u32) -> Result<bool> {
-        let Some(batch) = self.stage.prepare_resize(width, height, None, None) else {
+    /// How many monitors its desktop may have, 0 if the server has not said.
+    pub fn monitors(&self) -> u32 {
+        let told = self.stage.display_control_capabilities();
+        told.map_or(0, |told| told.max_num_monitors())
+    }
+
+    /// False: too early, try again.
+    pub async fn resize(&mut self, want: &Want) -> Result<bool> {
+        let batch = match want {
+            Want::Size(width, height) => self.stage.prepare_resize(*width, *height, None, None),
+            Want::Monitors(places) => {
+                let layout = monitors::layout(places)?;
+                match self.stage.prepare_monitor_layout(&layout) {
+                    // More pixels than this server takes. Its desktop stays.
+                    Some(Err(_)) => return Ok(true),
+                    batch => batch,
+                }
+            }
+        };
+        let Some(batch) = batch else {
             return Ok(false);
         };
         self.send_channel(batch?).await?;

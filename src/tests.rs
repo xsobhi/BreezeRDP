@@ -3,6 +3,7 @@ use crate::{
     Profile, auth,
     capture::{Display, Source},
     client, host,
+    monitors::Want,
 };
 use anyhow::{Context, Result, ensure};
 use ironrdp_input::{MousePosition, Operation, Scancode};
@@ -242,7 +243,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
         if case == Case::Resize {
             for (width, height) in [(400, 240), (640, 384)] {
                 loop {
-                    if session.resize(width, height).await? {
+                    if session.resize(&Want::Size(width, height)).await? {
                         break;
                     }
                     let outputs = session.read().await?;

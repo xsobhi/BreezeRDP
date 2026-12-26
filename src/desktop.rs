@@ -3,7 +3,7 @@
 use crate::{
     Profile, auth, capture, client,
     host::{self, Control, Status},
-    pictures,
+    monitors, pictures,
     trust::{self, Doubt, Question, Store},
     vault,
 };
@@ -50,6 +50,8 @@ struct Target {
     apart: bool,
     /// Its sound stays off.
     mute: bool,
+    /// Full screen covers all monitors.
+    all: bool,
     /// Keep pictures between sessions. Not chosen: if its password is saved.
     pictures: Option<bool>,
 }
@@ -169,6 +171,9 @@ impl Target {
         if self.mute {
             args.push("--no-sound".into());
         }
+        if self.all && !self.shared && !self.fixed && monitors::here().len() > 1 {
+            args.push("--all-monitors".into());
+        }
         Ok(args)
     }
 }
@@ -184,10 +189,12 @@ struct Computer {
     apart: bool,
     mute: bool,
     pictures: Option<bool>,
+    all: bool,
 }
 
 const APART: &str = "no clipboard";
 const MUTE: &str = "no sound";
+const ALL: &str = "all monitors";
 const PICTURES: [&str; 2] = ["no pictures", "pictures"];
 
 impl Computer {
@@ -208,13 +215,14 @@ impl Computer {
             pictures: [false, true]
                 .into_iter()
                 .find(|on| rest.contains(&PICTURES[usize::from(*on)])),
+            all: rest.contains(&ALL),
         })
     }
 
     fn line(&self) -> String {
         let field = |s: &str| s.replace(char::is_control, " ").trim().to_string();
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             field(&self.name),
             field(&self.host),
             self.port,
@@ -222,7 +230,8 @@ impl Computer {
             self.profile.label(),
             if self.apart { APART } else { "clipboard" },
             if self.mute { MUTE } else { "sound" },
-            self.pictures.map_or("", |on| PICTURES[usize::from(on)])
+            self.pictures.map_or("", |on| PICTURES[usize::from(on)]),
+            if self.all { ALL } else { "" }
         )
     }
 }
@@ -555,6 +564,7 @@ impl Desktop {
             apart: self.target.apart,
             mute: self.target.mute,
             pictures: self.target.pictures,
+            all: self.target.all,
         };
         self.name = saved.name.clone();
         self.store_computers(
@@ -585,6 +595,7 @@ impl Desktop {
         self.target.apart = computer.apart;
         self.target.mute = computer.mute;
         self.target.pictures = computer.pictures;
+        self.target.all = computer.all;
         self.profile = computer.profile;
         self.name = computer.name;
         self.keep = false;
@@ -1098,6 +1109,12 @@ impl Desktop {
                     ui.checkbox(&mut self.keep, "Save password");
                 }
             });
+            if !self.target.shared && monitors::here().len() > 1 {
+                ui.add_enabled(
+                    !self.target.fixed,
+                    egui::Checkbox::new(&mut self.target.all, "Use all monitors in full screen"),
+                );
+            }
             if vault::HERE && !self.target.shared {
                 ui.horizontal(|ui| {
                     let mut keep = self.keeps_pictures();
@@ -1503,6 +1520,7 @@ mod tests {
             apart: true,
             mute: true,
             pictures: Some(false),
+            all: true,
         };
         let line = saved.line();
         assert_eq!(line.lines().count(), 1);
@@ -1510,10 +1528,10 @@ mod tests {
         assert_eq!(back.name, "Desk at work");
         assert_eq!((back.port, back.profile), (3389, Profile::Slow));
         assert_eq!((back.host, back.user), (saved.host, saved.user));
-        assert!(back.apart && back.mute && back.pictures == Some(false));
+        assert!(back.apart && back.mute && back.all && back.pictures == Some(false));
         // As version 0.4.0 wrote it: the clipboard is shared.
         let old = Computer::parse("desk\thost\t3389\tuser\tSlow").unwrap();
-        assert!(!old.apart && !old.mute && old.pictures.is_none());
+        assert!(!old.apart && !old.mute && !old.all && old.pictures.is_none());
         assert_eq!(Computer::parse(old.line().trim_end()).unwrap(), old);
         assert!(Computer::parse("desk\thost\tport\tuser\tSlow").is_none());
     }

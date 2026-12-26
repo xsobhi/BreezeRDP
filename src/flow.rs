@@ -1,11 +1,11 @@
 //! The connection on a task of its own, so that neither a slow drawing nor a
 //! window that is being dragged holds up the network, the sound or the input.
-use crate::{client::Session, scene::Shared};
+use crate::{client::Session, monitors::Want, scene::Shared};
 use anyhow::Result;
 use ironrdp_input::Operation;
 use ironrdp_session::ActiveStageOutput;
 use std::{
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -22,7 +22,7 @@ pub enum Order {
     /// Scroll Lock, Num Lock and Caps Lock, as they are here.
     #[cfg(windows)]
     Locks(bool, bool, bool),
-    Resize(u32, u32),
+    Resize(Want),
     /// The window got or lost the focus.
     Focus(bool),
     /// No more of the files that are under way.
@@ -73,7 +73,7 @@ async fn pass(
 ) -> Result<()> {
     let mut tick = interval(Duration::from_millis(12));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut size: Option<(u32, u32, Instant)> = None;
+    let mut size: Option<(Want, Instant)> = None;
     let mut next = None;
     loop {
         let order = match next.take() {
@@ -87,10 +87,11 @@ async fn pass(
                 }
                 _ = tick.tick() => {
                     clipboard(session, shared).await?;
+                    shared.monitors.store(session.monitors(), Relaxed);
                     // The server may not be ready for a new size yet.
-                    if let Some((width, height, since)) = size
+                    if let Some((want, since)) = &size
                         && (since.elapsed() > Duration::from_secs(5)
-                            || session.resize(width, height).await?)
+                            || session.resize(want).await?)
                     {
                         size = None;
                     }
@@ -137,7 +138,7 @@ async fn pass(
             Some(Order::Locks(scroll, num, caps)) => session.locks(scroll, num, caps).await?,
             Some(Order::Focus(focused)) => session.focus(focused),
             Some(Order::StopFiles) => session.stop_files(),
-            Some(Order::Resize(width, height)) => size = Some((width, height, Instant::now())),
+            Some(Order::Resize(want)) => size = Some((want, Instant::now())),
             None => {}
         }
     }
