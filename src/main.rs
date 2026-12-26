@@ -21,6 +21,7 @@ mod host;
 mod input;
 mod late;
 mod layout;
+mod meter;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod monitors;
 #[cfg(any(windows, test))]
@@ -47,7 +48,7 @@ mod viewer;
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::atomic::Ordering::Relaxed};
 
 #[derive(Parser)]
 #[command(version, about = "Share your desktop or connect to an RDP host")]
@@ -99,6 +100,10 @@ enum Command {
         // Off until the cause is known.
         #[arg(long)]
         udp: bool,
+        /// At most 10 pictures a second, and no wallpaper or animations. Add --no-sound
+        /// to save more
+        #[arg(long)]
+        data_saver: bool,
         /// Keep pictures of the desktop on this computer, encrypted, for a faster next start
         #[cfg(windows)]
         #[arg(long)]
@@ -208,6 +213,7 @@ fn main() -> Result<()> {
             no_clipboard,
             no_sound,
             udp,
+            data_saver,
             #[cfg(windows)]
             keep_pictures,
             #[cfg(windows)]
@@ -262,11 +268,15 @@ fn main() -> Result<()> {
                 pictures: keep_pictures,
                 #[cfg(not(windows))]
                 pictures: false,
+                saver: data_saver,
             };
             #[cfg(not(windows))]
             let all_monitors = false;
             let open = viewer::open(options, fixed_size, all_monitors, reconnect);
-            rt.block_on(Box::pin(open))
+            rt.spawn(meter::tell());
+            let result = rt.block_on(Box::pin(open));
+            eprintln!("{}", meter::words(meter::USED.load(Relaxed)));
+            result
         }
     }
 }

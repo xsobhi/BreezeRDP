@@ -3,7 +3,7 @@
 use crate::{
     Profile, auth, capture, client,
     host::{self, Control, Status},
-    monitors, pictures,
+    meter, monitors, pictures,
     trust::{self, Doubt, Question, Store},
     vault,
 };
@@ -14,7 +14,7 @@ use egui_winit as _; // Native copy/paste for the local form.
 use std::{
     io::{BufRead, BufReader, Write},
     net::{IpAddr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -58,6 +58,8 @@ struct Target {
     all: bool,
     /// Keep pictures between sessions. Not chosen: if its password is saved.
     pictures: Option<bool>,
+    /// Fewer pictures and effects.
+    saver: bool,
 }
 
 /// What is saved for the computer and user in the form.
@@ -175,6 +177,9 @@ impl Target {
         if self.mute {
             args.push("--no-sound".into());
         }
+        if self.saver && !self.shared {
+            args.push("--data-saver".into());
+        }
         if self.all && !self.shared && !self.fixed && monitors::here().len() > 1 {
             args.push("--all-monitors".into());
         }
@@ -194,11 +199,17 @@ struct Computer {
     mute: bool,
     pictures: Option<bool>,
     all: bool,
+    fixed: bool,
+    reconnect: bool,
+    saver: bool,
 }
 
 const APART: &str = "no clipboard";
 const MUTE: &str = "no sound";
 const ALL: &str = "all monitors";
+const FIXED: &str = "fixed size";
+const RECONNECT: &str = "reconnect";
+const SAVER: &str = "data saver";
 const PICTURES: [&str; 2] = ["no pictures", "pictures"];
 
 impl Computer {
@@ -220,13 +231,16 @@ impl Computer {
                 .into_iter()
                 .find(|on| rest.contains(&PICTURES[usize::from(*on)])),
             all: rest.contains(&ALL),
+            fixed: rest.contains(&FIXED),
+            reconnect: rest.contains(&RECONNECT),
+            saver: rest.contains(&SAVER),
         })
     }
 
     fn line(&self) -> String {
         let field = |s: &str| s.replace(char::is_control, " ").trim().to_string();
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             field(&self.name),
             field(&self.host),
             self.port,
@@ -235,14 +249,40 @@ impl Computer {
             if self.apart { APART } else { "clipboard" },
             if self.mute { MUTE } else { "sound" },
             self.pictures.map_or("", |on| PICTURES[usize::from(on)]),
-            if self.all { ALL } else { "" }
+            if self.all { ALL } else { "" },
+            if self.fixed { FIXED } else { "" },
+            if self.reconnect { RECONNECT } else { "" },
+            if self.saver { SAVER } else { "" }
         )
     }
 }
 
-fn load_computers(path: &Path) -> Result<Vec<Computer>> {
+/// The computers, and a copy of the file if a part of it could not be read:
+/// the next save writes only what was understood.
+fn load_computers(path: &Path) -> Result<(Vec<Computer>, Option<PathBuf>)> {
     let text = trust::read(path)?;
-    Ok(text.lines().filter_map(Computer::parse).collect())
+    let lines = || text.lines().filter(|l| !l.trim().is_empty());
+    let list: Vec<_> = lines().filter_map(Computer::parse).collect();
+    let is_text = std::fs::read(path).is_ok_and(|bytes| String::from_utf8(bytes).is_ok());
+    if list.len() == lines().count() && (is_text || text.is_empty()) {
+        return Ok((list, None));
+    }
+    let aside = (1..)
+        .map(|n| path.with_extension(format!("damaged-{n}.txt")))
+        .find(|p| !p.exists())
+        .context("No name left")?;
+    std::fs::copy(path, &aside)
+        .with_context(|| format!("Cannot copy {} to {}", path.display(), aside.display()))?;
+    let text: String = list.iter().map(Computer::line).collect();
+    trust::write(path, &text)?;
+    Ok((list, Some(aside)))
+}
+
+fn damaged(aside: &Path) -> String {
+    format!(
+        "A part of the saved computers could not be read. The file was kept as {}",
+        aside.display()
+    )
 }
 
 struct Sharing {
@@ -432,6 +472,8 @@ struct Desktop {
     /// A thread will ask for the next drawing.
     waiting: Arc<AtomicBool>,
     info: String,
+    /// What the running viewer said about it last.
+    used: String,
     error: String,
 }
 
@@ -469,6 +511,7 @@ impl Default for Desktop {
             viewer: None,
             waiting: Arc::default(),
             info: String::new(),
+            used: String::new(),
             error: String::new(),
         }
     }
@@ -576,6 +619,9 @@ impl Desktop {
             mute: self.target.mute,
             pictures: self.target.pictures,
             all: self.target.all,
+            fixed: self.target.fixed,
+            reconnect: self.target.reconnect,
+            saver: self.target.saver,
         };
         self.name = saved.name.clone();
         self.store_computers(
@@ -589,12 +635,12 @@ impl Desktop {
     // Read again before writing: another window may have saved something.
     fn store_computers(&mut self, change: impl FnOnce(&mut Vec<Computer>)) -> Result<()> {
         let path = trust::config_file("computers.txt")?;
-        let mut list = load_computers(&path)?;
+        let (mut list, aside) = load_computers(&path)?;
         change(&mut list);
         let text: String = list.iter().map(Computer::line).collect();
         trust::write(&path, &text)?;
         self.computers = list;
-        Ok(())
+        aside.map_or(Ok(()), |aside| Err(anyhow::Error::msg(damaged(&aside))))
     }
 
     fn choose(&mut self, computer: Computer) {
@@ -607,6 +653,9 @@ impl Desktop {
         self.target.mute = computer.mute;
         self.target.pictures = computer.pictures;
         self.target.all = computer.all;
+        self.target.fixed = computer.fixed;
+        self.target.reconnect = computer.reconnect;
+        self.target.saver = computer.saver;
         self.profile = computer.profile;
         self.name = computer.name;
         self.keep = false;
@@ -629,6 +678,7 @@ impl Desktop {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // No second console for the viewer.
         }
+        self.used.clear();
         let mut child = cmd
             .args(args)
             .stdin(Stdio::piped())
@@ -640,6 +690,7 @@ impl Desktop {
         thread::spawn(move || {
             for line in reader.lines().map_while(Result::ok) {
                 if line == "Desktop ready"
+                    || line.starts_with(meter::TOLD)
                     || line.starts_with("Reconnecting ")
                     || line.starts_with("Error:")
                 {
@@ -805,6 +856,8 @@ impl Desktop {
             for line in viewer.output.try_iter() {
                 if let Some(message) = line.strip_prefix("Error: ") {
                     self.error = message.to_string();
+                } else if line.starts_with(meter::TOLD) {
+                    self.used = line;
                 } else {
                     if line == "Desktop ready"
                         && let Some((entry, password)) = viewer.password.take()
@@ -823,7 +876,7 @@ impl Desktop {
                     self.error = "The viewer ended unexpectedly.".into();
                 }
                 self.info = if status.success() {
-                    "Viewer closed.".into()
+                    format!("Viewer closed. {}", self.used)
                 } else {
                     String::new()
                 };
@@ -1097,7 +1150,7 @@ impl Desktop {
             );
         } else {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.target.fixed, "Keep the remote resolution fixed");
+                ui.checkbox(&mut self.target.fixed, "Fixed resolution");
                 // A desktop shared with BreezeRDP has no clipboard and no sound to offer.
                 if !self.target.shared {
                     let mut share = !self.target.apart;
@@ -1106,6 +1159,13 @@ impl Desktop {
                     let mut play = !self.target.mute;
                     ui.checkbox(&mut play, "Play sound");
                     self.target.mute = !play;
+                    let saver = ui.checkbox(&mut self.target.saver, "Data saver");
+                    let saver = saver.on_hover_text(
+                        "At most 10 pictures a second, no wallpaper, animations or sound.",
+                    );
+                    if saver.changed() {
+                        self.target.mute = self.target.saver;
+                    }
                 }
             });
             ui.horizontal(|ui| {
@@ -1189,7 +1249,11 @@ impl Desktop {
                     .show_ui(ui, |ui| {
                         for computer in &self.computers {
                             let here = computer.name == self.name.trim();
-                            if ui.selectable_label(here, &computer.name).clicked() {
+                            let row = format!(
+                                "{}    {} at {}",
+                                computer.name, computer.user, computer.host
+                            );
+                            if ui.selectable_label(here, row).clicked() {
                                 chosen = Some(computer.clone());
                             }
                         }
@@ -1334,6 +1398,9 @@ impl Desktop {
         } else if self.viewer.is_some() || self.check.is_some() {
             ui.label(Text::new(&self.target.host).size(20.).strong().color(INK));
             ui.label(&self.info);
+            if self.viewer.is_some() {
+                note(ui, &self.used);
+            }
             if self.check.is_some() && self.check_since.elapsed() > Duration::from_secs(4) {
                 ui.add_space(6.);
                 ui.label(Text::new("No answer yet.").strong());
@@ -1350,7 +1417,7 @@ impl Desktop {
             ) {
                 self.viewer = None;
                 self.check = None;
-                self.info = "Viewer closed.".into();
+                self.info = format!("Viewer closed. {}", self.used);
             }
         } else {
             ui.push_id(self.page, |ui| self.form(ui));
@@ -1468,7 +1535,10 @@ pub fn run() -> Result<()> {
         style(&ctx);
         let mut app = Desktop::default();
         match trust::config_file("computers.txt").and_then(|path| load_computers(&path)) {
-            Ok(list) => app.computers = list,
+            Ok((list, aside)) => {
+                app.computers = list;
+                app.error = aside.map_or(String::new(), |aside| damaged(&aside));
+            }
             Err(e) => app.error = format!("{e:#}"),
         }
         app
@@ -1554,6 +1624,9 @@ mod tests {
             mute: true,
             pictures: Some(false),
             all: true,
+            fixed: true,
+            reconnect: true,
+            saver: true,
         };
         let line = saved.line();
         assert_eq!(line.lines().count(), 1);
@@ -1562,11 +1635,42 @@ mod tests {
         assert_eq!((back.port, back.profile), (3389, Profile::Slow));
         assert_eq!((back.host, back.user), (saved.host, saved.user));
         assert!(back.apart && back.mute && back.all && back.pictures == Some(false));
+        assert!(back.fixed && back.reconnect && back.saver);
         // As version 0.4.0 wrote it: the clipboard is shared.
         let old = Computer::parse("desk\thost\t3389\tuser\tSlow").unwrap();
         assert!(!old.apart && !old.mute && !old.all && old.pictures.is_none());
+        assert!(!old.fixed && !old.reconnect && !old.saver);
         assert_eq!(Computer::parse(old.line().trim_end()).unwrap(), old);
         assert!(Computer::parse("desk\thost\tport\tuser\tSlow").is_none());
+    }
+
+    #[test]
+    fn old_files_load_and_a_damaged_one_is_kept() {
+        let folder = std::env::temp_dir().join(format!("breezerdp-{:x}", rand::random::<u64>()));
+        let path = folder.join("computers.txt");
+        assert_eq!(load_computers(&path).unwrap(), (Vec::new(), None));
+        // As 0.7.2 wrote it, and before it 0.4.0.
+        let old = "desk\tdesk.example\t3389\tWORK\\alex\tSlow\tno clipboard\tsound\tpictures\tall monitors\n\
+                   lab\t10.0.0.5\t3390\tsam\tNative\n";
+        trust::write(&path, old).unwrap();
+        let (list, aside) = load_computers(&path).unwrap();
+        assert!(aside.is_none() && std::fs::read_to_string(&path).unwrap() == old);
+        assert_eq!((list.len(), list[0].user.as_str()), (2, "WORK\\alex"));
+        assert!(list[0].apart && list[0].all && list[0].pictures == Some(true));
+        // Each of these must stay on the disk as it was.
+        let half = [old.as_bytes(), b"new\tpc.example\t33"].concat();
+        let bytes = [old.as_bytes(), b"caf\xe9\tpc\t3389\tsam\tSlow\n"].concat();
+        let wide: Vec<u8> = old.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for (n, (broken, good)) in [(half, 2), (bytes, 3), (wide, 0)].into_iter().enumerate() {
+            trust::write(&path, &broken).unwrap();
+            let (list, aside) = load_computers(&path).unwrap();
+            assert_eq!(list.len(), good);
+            let aside = aside.unwrap();
+            assert!(aside.ends_with(format!("computers.damaged-{}.txt", n + 1)));
+            assert_eq!(std::fs::read(&aside).unwrap(), broken);
+            assert_eq!(load_computers(&path).unwrap(), (list, None));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

@@ -2,6 +2,7 @@ use crate::{
     Profile, auth,
     clipboard::Clipboard,
     late::Late,
+    meter::Line,
     monitors::{self, Want},
     paint::{Inlet, Painted, Painter},
     pictures::{self, Pictures},
@@ -65,6 +66,8 @@ pub struct Options {
     pub sound: bool,
     /// Keep the server's picture cache on this computer for the next session.
     pub pictures: bool,
+    /// Fewer pictures and effects.
+    pub saver: bool,
 }
 
 impl Options {
@@ -162,9 +165,13 @@ impl GraphicsPipelineHandler for Graphics {
     }
 }
 
+/// The data saver confirms pictures no faster than this, so that no more come.
+const SAVER_PACE: Duration = Duration::from_millis(100);
+
 fn channels(
     decoder: Option<Box<dyn H264Decoder>>,
     pictures: Option<Pictures>,
+    pace: Duration,
 ) -> (ironrdp_dvc::DrdynvcClient, Painter) {
     let avc = decoder.is_some();
     let graphics = GraphicsPipelineClient::new(Box::new(Graphics { avc }), decoder)
@@ -174,7 +181,7 @@ fn channels(
         None => graphics,
     };
     let display = ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new()));
-    let (painter, inlet): (_, Inlet) = Painter::new(graphics);
+    let (painter, inlet): (_, Inlet) = Painter::new(graphics, pace);
     let channels = ironrdp_dvc::DrdynvcClient::new()
         .with_dynamic_channel(display)
         .with_dynamic_channel(inlet);
@@ -183,7 +190,12 @@ fn channels(
 
 #[allow(deprecated)]
 fn config(opts: Options) -> Result<conn::Config> {
-    let (connection_type, performance_flags) = experience(opts.profile);
+    let quality = if opts.saver {
+        Profile::Slow
+    } else {
+        opts.profile
+    };
+    let (connection_type, performance_flags) = experience(quality);
     let codecs = client_codecs_capabilities(&[]).map_err(anyhow::Error::msg)?;
     Ok(conn::Config {
         desktop_size: first_size(opts.profile, opts.size),
@@ -284,7 +296,7 @@ pub struct Session {
     activation: conn::connection_activation::ConnectionActivationFactory,
     refresh: bool,
     suppress: bool,
-    socket: TokioFramed<TlsStream<TcpStream>>,
+    socket: TokioFramed<TlsStream<Line>>,
     stage: ActiveStage,
     early: VecDeque<(Action, Vec<u8>)>,
     udp: udp::Channel,
@@ -355,7 +367,7 @@ async fn negotiate(
     options: Options,
     channels: impl Future<Output = Result<ironrdp_dvc::DrdynvcClient>>,
     clipboard: Option<ironrdp_cliprdr::CliprdrClient>,
-) -> Result<(TcpStream, ClientConnector, rdp::ShouldUpgrade, bool)> {
+) -> Result<(Line, ClientConnector, rdp::ShouldUpgrade, bool)> {
     let open = TcpStream::connect((options.host.clone(), options.port));
     let tcp = timeout(Duration::from_secs(12), open)
         .await
@@ -372,7 +384,7 @@ async fn negotiate(
     if sound {
         sound::attach(&mut machine);
     }
-    let mut socket = TokioFramed::new(tcp);
+    let mut socket = TokioFramed::new(Line(tcp));
     let start = rdp::connect_begin(&mut socket, &mut machine)
         .await
         .map_err(negotiation_error)?;
@@ -390,7 +402,7 @@ async fn negotiate(
 }
 
 fn leaf(
-    tls: &TlsStream<TcpStream>,
+    tls: &TlsStream<Line>,
 ) -> Result<&tokio_rustls::rustls::pki_types::CertificateDer<'static>> {
     let certs = tls.get_ref().1.peer_certificates();
     certs
@@ -417,6 +429,7 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
             clipboard: false,
             sound: false,
             pictures: false,
+            saver: false,
         };
         let none = async { Ok(ironrdp_dvc::DrdynvcClient::new()) };
         let (tcp, _, _, nla) = negotiate(options, none, None).await?;
@@ -442,7 +455,7 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
 /// on the side: its answer goes out later, from the running session.
 async fn finalize(
     mut machine: ClientConnector,
-    socket: &mut TokioFramed<TlsStream<TcpStream>>,
+    socket: &mut TokioFramed<TlsStream<Line>>,
     name: String,
     leaf: Vec<u8>,
     channel: &mut udp::Channel,
@@ -462,7 +475,7 @@ async fn finalize(
     }
     loop {
         if let Some(request) = machine.multitransport_request().cloned() {
-            let peer = socket.get_inner().0.get_ref().0.peer_addr();
+            let peer = socket.get_inner().0.get_ref().0.0.peer_addr();
             if machine.multitransport_soft_sync_negotiated() == Some(true)
                 && peer.is_ok_and(|peer| channel.start(request, peer, leaf.clone()))
             {
@@ -601,11 +614,16 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
     // Starting the decoder takes a moment, about as long as reaching the server.
     let decoder = tokio::task::spawn_blocking(tested_h264);
     let sound = options.sound;
+    let pace = if options.saver {
+        SAVER_PACE
+    } else {
+        Duration::ZERO
+    };
     let entry = options.pictures.then(|| options.entry());
     let pictures = entry.and_then(|entry| pictures::open(&entry).ok());
     let mut painter = None;
     let channels = async {
-        let (channels, drawing) = channels(decoder.await?, pictures);
+        let (channels, drawing) = channels(decoder.await?, pictures, pace);
         painter = Some(drawing);
         Ok(if sound {
             sound::dynamic(channels)
@@ -822,8 +840,8 @@ impl Session {
             let packet = self.stage.encode_dvc_messages(answers.into_messages())?;
             outputs.push(ActiveStageOutput::ResponseFrame(packet));
         }
-        self.anew |= drawn.reset;
-        if let Some(mut area) = drawn.region {
+        self.anew |= drawn.as_ref().is_some_and(|drawn| drawn.reset);
+        if let Some(mut area) = drawn.and_then(|drawn| drawn.region) {
             if std::mem::take(&mut self.anew) {
                 (area.left, area.top) = (0, 0);
                 (area.right, area.bottom) = (self.image.width() - 1, self.image.height() - 1);
@@ -1001,7 +1019,7 @@ impl Session {
         if !self.over_udp() || !self.refresh {
             return Ok(());
         }
-        let tcp = self.socket.get_inner().0.get_ref().0;
+        let tcp = &self.socket.get_inner().0.get_ref().0.0;
         match self.silence.next(Instant::now(), || silence::clear(tcp)) {
             silence::Act::Nothing => {}
             silence::Act::Ask => {
@@ -1163,6 +1181,7 @@ mod tests {
             clipboard: false,
             sound: false,
             pictures: false,
+            saver: false,
         };
         let list = Store::load(store.path().into());
         let (result, (_, sent)) = tokio::join!(

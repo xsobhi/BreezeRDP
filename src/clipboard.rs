@@ -1020,6 +1020,7 @@ mod tests {
                 clipboard: true,
                 sound: false,
                 pictures: false,
+                saver: false,
                 udp: false,
             };
             let mut session = Box::pin(client::connect(options)).await.unwrap();

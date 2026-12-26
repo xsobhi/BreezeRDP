@@ -130,7 +130,9 @@ What you copy, text and pictures included, is announced only while the viewer ha
 
 **Kept pictures (Windows).** With **Keep pictures here for a faster start**, or `--keep-pictures`, the picture cache stays on your computer after the session. A server that takes it back need not send those parts of the desktop again. The file is encrypted for your Windows account, holds at most 32 MB for each computer, and only the last eight computers are kept, under `%LOCALAPPDATA%\BreezeRDP\pictures`. It is on by default only where the password is saved. Unticking it, **Delete** and **Forget** remove the file.
 
-**Saved computers** keep a name, address, port, user, profile and the choices for clipboard, sound and pictures, never the password. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
+**Data saver.** One switch for each computer, or `--data-saver`. The viewer then confirms at most 10 pictures a second, so that the other computer sends no more, and asks it to leave out wallpaper, animations and window contents while dragging. The switch also unticks **Play sound**. How much a session has used is shown in the window you connected from, and at the end of `breezerdp connect` in a terminal. It counts both directions on TCP with the encryption, and over UDP only the content that arrived.
+
+**Saved computers** keep a name, address, port, user, profile and all the choices below them, never the password. If a part of the file cannot be read, the whole file is kept beside it as `computers.damaged-1.txt`, and the rest stays usable. They are in `computers.txt`, and trusted certificates in `trusted.txt`, in the `BreezeRDP` folder under `%APPDATA%` on Windows, `~/Library/Application Support` on macOS and `~/.config` on Linux.
 
 Automatic redirects to another server are disabled.
 

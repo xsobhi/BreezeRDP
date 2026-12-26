@@ -1,7 +1,7 @@
 //! Pictures of the graphics channel are decoded beside the connection. A large one
 //! takes a slow computer a tenth of a second, and behind it on the same line wait
 //! sound and the answers to what a person does.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ironrdp_dvc::{
     DvcClientProcessor, DvcMessage, DvcMessageBatch, DvcProcessor, encode_dvc_messages,
 };
@@ -11,10 +11,11 @@ use ironrdp_egfx::{
 };
 use ironrdp_pdu::PduResult;
 use ironrdp_session::{CompositedGraphics, composite_graphics_pipeline, image::DecodedImage};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::{JoinHandle, spawn_blocking},
+    time::{Instant, sleep_until},
 };
 
 /// Above this the line has to wait. The server stops long before, because it gets
@@ -73,22 +74,31 @@ pub struct Painter {
     waiting: VecDeque<(u32, Job)>,
     /// Bytes in `waiting`.
     size: usize,
+    /// At least this long between two acknowledgements.
+    pace: Duration,
+    /// Answers that wait for that, and when each may go.
+    held: VecDeque<(Instant, DvcMessageBatch)>,
+    last: Instant,
 }
 
 /// What one message of the server led to.
 pub struct Painted {
-    pub drawn: CompositedGraphics,
+    /// None: only an answer whose time has come.
+    pub drawn: Option<CompositedGraphics>,
     pub answers: DvcMessageBatch,
 }
 
 impl Painter {
-    pub fn new(graphics: GraphicsPipelineClient) -> (Self, Inlet) {
+    pub fn new(graphics: GraphicsPipelineClient, pace: Duration) -> (Self, Inlet) {
         let (put, inlet) = unbounded_channel();
         let painter = Self {
             state: State::Idle(Box::new(graphics)),
             inlet,
             waiting: VecDeque::new(),
             size: 0,
+            pace,
+            held: VecDeque::new(),
+            last: Instant::now(),
         };
         (painter, Inlet(put))
     }
@@ -134,34 +144,57 @@ impl Painter {
             }
             self.state = State::Busy(spawn_blocking(move || work(graphics, id, job)));
         }
-        let State::Busy(task) = &mut self.state else {
-            return std::future::pending().await;
+        let due = self.held.front().map(|(at, _)| *at);
+        let done = tokio::select! {
+            () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                let (_, answers) = self.held.pop_front().context("no answer waits")?;
+                return Ok(Painted { drawn: None, answers });
+            }
+            done = async {
+                match &mut self.state {
+                    State::Busy(task) => task.await,
+                    _ => std::future::pending().await,
+                }
+            } => done,
         };
-        let done = task.await;
         self.state = State::Gone;
         let (mut graphics, id, answers) = done?;
         let drawn = composite_graphics_pipeline(&mut graphics, image)?;
         self.state = State::Idle(graphics);
         self.collect();
         let mut answers = answers?;
+        let mut shown = false;
         for answer in &mut answers {
-            tell_depth(answer, self.size)?;
+            shown |= tell_depth(answer, self.size)?;
         }
         let answers = encode_dvc_messages(id, answers, ironrdp_svc::ChannelFlags::empty())?;
-        let answers = DvcMessageBatch::try_new(id, answers)?;
-        Ok(Painted { drawn, answers })
+        let mut answers = DvcMessageBatch::try_new(id, answers)?;
+        let now = Instant::now();
+        if shown {
+            self.last = now.max(self.last + self.pace);
+        }
+        if shown && self.last > now {
+            let none = DvcMessageBatch::try_new(id, Vec::new())?;
+            let answers = std::mem::replace(&mut answers, none);
+            self.held.push_back((self.last, answers));
+        }
+        Ok(Painted {
+            drawn: Some(drawn),
+            answers,
+        })
     }
 }
 
 /// IronRDP acknowledges a picture without saying how much still waits. The
-/// server sends less when it knows.
-fn tell_depth(answer: &mut DvcMessage, waiting: usize) -> Result<()> {
+/// server sends less when it knows. True: it was such an answer.
+fn tell_depth(answer: &mut DvcMessage, waiting: usize) -> Result<bool> {
     let bytes = ironrdp_core::encode_vec(answer.as_ref())?;
     if let Ok(GfxPdu::FrameAcknowledge(mut ack)) = ironrdp_core::decode(&bytes) {
         ack.queue_depth = QueueDepth::from_u32(waiting.try_into()?);
         *answer = Box::new(GfxPdu::FrameAcknowledge(ack));
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn work(mut graphics: Box<GraphicsPipelineClient>, id: u32, job: Job) -> Done {
@@ -181,9 +214,8 @@ mod tests {
     use super::*;
     use ironrdp_egfx::{
         client::GraphicsPipelineHandler,
-        pdu::{CapabilitySet, FrameAcknowledgePdu},
+        pdu::{CapabilitySet, EndFramePdu, FrameAcknowledgePdu},
     };
-    use std::time::Duration;
     use tokio::time::{sleep, timeout};
 
     /// Takes long, as a large picture does.
@@ -203,7 +235,7 @@ mod tests {
             total_frames_decoded: 9,
         };
         let mut answer: DvcMessage = Box::new(GfxPdu::FrameAcknowledge(ack.clone()));
-        tell_depth(&mut answer, 70_000).unwrap();
+        assert!(tell_depth(&mut answer, 70_000).unwrap());
         let bytes = ironrdp_core::encode_vec(answer.as_ref()).unwrap();
         let told = FrameAcknowledgePdu {
             queue_depth: QueueDepth::AvailableBytes(70_000),
@@ -216,8 +248,10 @@ mod tests {
     // One thread, so whatever blocks it blocks the clock too.
     #[tokio::test]
     async fn a_slow_picture_holds_up_nothing_else() {
-        let (mut painter, mut inlet) =
-            Painter::new(GraphicsPipelineClient::new(Box::new(Slow), None));
+        let (mut painter, mut inlet) = Painter::new(
+            GraphicsPipelineClient::new(Box::new(Slow), None),
+            Duration::ZERO,
+        );
         let format = ironrdp_server::PixelFormat::RgbA32;
         let mut image = DecodedImage::new(format, 64, 64);
         assert!(painter.done());
@@ -235,5 +269,29 @@ mod tests {
         assert_eq!(first.answers.messages().len(), 1);
         painter.forget();
         assert!(painter.done() && painter.room());
+    }
+
+    #[tokio::test]
+    async fn the_data_saver_confirms_slowly_and_draws_at_once() {
+        let pace = Duration::from_millis(100);
+        let (mut painter, mut inlet) =
+            Painter::new(GraphicsPipelineClient::new(Box::new(Slow), None), pace);
+        let mut image = DecodedImage::new(ironrdp_server::PixelFormat::RgbA32, 64, 64);
+        for frame_id in 0..5 {
+            let end = GfxPdu::EndFrame(EndFramePdu { frame_id });
+            let end = ironrdp_core::encode_vec(&end).unwrap();
+            let end = ironrdp_graphics::zgfx::wrap_uncompressed(&end);
+            inlet.process(7, &end).unwrap();
+        }
+        let started = Instant::now();
+        let (mut drawn, mut confirmed) = (0, 0);
+        while confirmed < 5 {
+            let next = painter.next(&mut image).await.unwrap();
+            drawn += usize::from(next.drawn.is_some());
+            confirmed += next.answers.messages().len();
+            assert!(started.elapsed() >= pace * (confirmed as u32).saturating_sub(1));
+            assert!(confirmed < 3 || drawn == 5);
+        }
+        assert!(painter.done());
     }
 }
