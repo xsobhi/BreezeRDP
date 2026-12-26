@@ -46,8 +46,13 @@ impl Silence {
     pub fn heard(&mut self, now: Instant) {
         if let Some((first, ..)) = self.asked.take() {
             let wait = now - first;
-            self.usual =
-                (wait < self.deadline()).then(|| self.usual.map_or(wait, |usual| usual.max(wait)));
+            // A late answer comes from a computer that fell behind. That it
+            // answers at all stays known.
+            self.usual = if wait < self.deadline() {
+                Some(self.usual.map_or(wait, |usual| usual.max(wait)))
+            } else {
+                self.usual.map(|_| PATIENCE)
+            };
         }
         (self.heard, self.input, self.arrived) = (now, false, false);
     }
@@ -193,6 +198,22 @@ mod tests {
         let (lost, asks) = run(60_000, false, true, |at| (at < 30_000).then_some(60));
         assert!(lost.unwrap() - 30_000 < 7000);
         assert!(asks < 12);
+    }
+
+    #[test]
+    fn noticed_also_after_answers_that_came_late() {
+        let start = Instant::now();
+        let mut silence = Silence::new(start);
+        let after = |ms| start + Duration::from_millis(ms);
+        assert_eq!(silence.next(after(5000), || true), Act::Ask);
+        silence.heard(after(5060));
+        assert_eq!(silence.next(after(10_060), || true), Act::Ask);
+        silence.heard(after(16_060));
+        for at in [21_060, 21_560, 22_060] {
+            assert_eq!(silence.next(after(at), || true), Act::Ask);
+        }
+        assert_eq!(silence.next(after(25_000), || true), Act::Nothing);
+        assert_eq!(silence.next(after(25_600), || true), Act::Lost);
     }
 
     #[test]
