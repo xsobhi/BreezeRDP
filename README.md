@@ -150,3 +150,7 @@ No UDP transport, AVC/H.264 graphics pipeline, audio, clipboard, printer or driv
 ## Project components
 
 [BreezeRDP uses IronRDP](https://github.com/Devolutions/IronRDP) for RDP protocol handling, [XCap](https://github.com/nashaofu/xcap) for screen capture, [Enigo](https://github.com/enigo-rs/enigo) for local input [egui](https://github.com/emilk/egui) with a software renderer for the launcher and [minifb](https://github.com/emoon/rust_minifb) for the viewer. Cargo.lock records the dependency versions. The repository contains no Microsoft binaries or extracted implementation code.
+
+## License
+
+BreezeRDP is open source under the [MIT License](LICENSE).
