@@ -149,7 +149,7 @@ impl Film {
             handle,
             width,
             height,
-            bitrate: bits(speed),
+            bitrate: bits(speed, width * height),
             planes: vec![0; width * height * 3 / 2],
         };
         film.set(SET_TRACE, &mut 0i32);
@@ -159,7 +159,7 @@ impl Film {
             height: height as i32,
             bitrate: film.bitrate,
             control: BY_TIME,
-            frames: 25.,
+            frames: 60.,
         };
         // SAFETY: `setup` outlives the call.
         let done = unsafe { ((**film.handle).initialize)(film.handle, &setup) };
@@ -181,7 +181,7 @@ impl Film {
         speed: f64,
         time: i64,
     ) -> Result<Vec<u8>> {
-        let bitrate = bits(speed);
+        let bitrate = bits(speed, self.width * self.height);
         if (bitrate - self.bitrate).abs() * 5 > self.bitrate {
             self.bitrate = bitrate;
             let mut value = Bitrate {
@@ -271,8 +271,10 @@ pub fn size(width: usize, height: usize) -> (usize, usize) {
 }
 
 /// Most of the line, but the keys and the rest of the desktop need some too.
-fn bits(speed: f64) -> i32 {
-    (speed * 8. * 0.6).clamp(150_000., 6_000_000.) as i32
+/// More than 12 bits a second for a pixel can hardly be seen.
+fn bits(speed: f64, pixels: usize) -> i32 {
+    let most = (pixels as f64 * 12.).clamp(1_000_000., 20_000_000.);
+    (speed * 8. * 0.6).clamp(150_000., most) as i32
 }
 
 #[cfg(test)]

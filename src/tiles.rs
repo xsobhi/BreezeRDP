@@ -15,20 +15,23 @@ use std::{
 
 pub const TILE: usize = 64;
 const OPAQUE: u32 = 0xff00_0000;
-/// Exact photos take about this many bytes per pixel.
+/// Exact photos take about this many bytes per pixel, until some were made.
 const PHOTO_BYTES: f64 = 2.4;
 /// A photo that can be exact within this time is never sent rough.
 const INSTANT: f64 = 0.05;
 /// Quiet time before a rough tile gets better, and before it gets exact. The
 /// last step can hardly be seen and costs most, so not for a page passed by.
 const REFINE: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(3000)];
-/// The same for text, which looks bad when it is rough.
+/// The same for text, which looks bad when it is rough, and for everything if
+/// the line makes it exact within `SOON` seconds.
 const SHARPEN: Duration = Duration::from_millis(100);
+const SOON: f64 = 1.;
 /// This many tiles with a large change make a scene.
 const MANY: usize = 6;
 /// A scene is exact if that takes no longer than this, in seconds. A band of
 /// text or pictures that gets better is about as long.
 const EXACT_TIME: f64 = 0.15;
+const EXACT_VIDEO: f64 = 0.02;
 /// The better of the two rough pictures is taken up to this time.
 const ROUGH_TIME: f64 = 0.2;
 /// How long a scene still follows what changes in it, and when the rest of
@@ -44,8 +47,11 @@ const UNMEASURED: f64 = 125_000.;
 /// So many tiles that keep changing for this long are a video.
 const FILM: usize = 4;
 const FILM_START: Duration = Duration::from_millis(500);
-/// Shortest time between its pictures, and quiet time until it is over.
-const FILM_FRAME: Duration = Duration::from_millis(40);
+/// Shortest time between its pictures, then the same on a slow line, and quiet
+/// time until it is over.
+const FILM_FRAME: [Duration; 2] = [Duration::from_millis(16), Duration::from_millis(40)];
+/// Bytes per second below which a video leaves more of the line to the rest.
+pub const THIN: f64 = 125_000.;
 const FILM_END: Duration = Duration::from_secs(1);
 /// Quiet time before the client keeps a copy of a tile.
 const KEEP: Duration = Duration::from_millis(1000);
@@ -191,6 +197,8 @@ struct Scene {
     started: Instant,
     /// When the desktop changed. None if this only improves what is there.
     since: Option<Instant>,
+    /// Video, where the next picture matters more than this one.
+    moving: bool,
     /// Its tiles do not follow the desktop any more.
     frozen: bool,
     /// The last look found nothing new in it. Programs draw in several steps,
@@ -263,6 +271,8 @@ pub struct Canvas {
     pub stages: bool,
     /// Compressed text takes about this many bytes per run of colour.
     pub run_bytes: f64,
+    /// Bytes for a pixel of an exact photo.
+    pub photo_bytes: f64,
     scene: Option<Scene>,
     /// The desktop for tiles of a frozen scene.
     later: Vec<u32>,
@@ -309,6 +319,7 @@ impl Canvas {
             rough: true,
             stages: false,
             run_bytes: 1.5,
+            photo_bytes: PHOTO_BYTES,
             scene: None,
             later: Vec::new(),
             held: None,
@@ -324,6 +335,7 @@ impl Canvas {
             kept,
             rough,
             films: self.films,
+            photo_bytes: self.photo_bytes,
             stages: self.stages,
             ..Self::new(width, height, 0)
         };
@@ -682,7 +694,7 @@ impl Canvas {
     }
 
     /// The next picture of the video, or the time until there may be one.
-    fn shoot(&mut self, at: Instant) -> Result<Op, Option<Duration>> {
+    fn shoot(&mut self, at: Instant, speed: Option<f64>) -> Result<Op, Option<Duration>> {
         let film = self.film.ok_or(None)?;
         let dirty: Vec<usize> = (0..self.tiles.len())
             .filter(|&i| self.tiles[i].dirty.is_some() && self.filmed(i))
@@ -691,7 +703,8 @@ impl Canvas {
             return Err(None);
         }
         let past = film.sent.map(|sent| at.saturating_duration_since(sent));
-        if let Some(wait) = past.and_then(|past| FILM_FRAME.checked_sub(past))
+        let pace = FILM_FRAME[usize::from(speed.is_none_or(|s| s < THIN))];
+        if let Some(wait) = past.and_then(|past| pace.checked_sub(past))
             && !wait.is_zero()
         {
             return Err(Some(wait));
@@ -760,6 +773,7 @@ impl Canvas {
                     started: at,
                     since: Some(self.held.take().unwrap_or(at)),
                     frozen: moving,
+                    moving,
                     quiet: false,
                     quality: Quality::Exact,
                 });
@@ -832,7 +846,7 @@ impl Canvas {
             (None, _) => 0.,
             (_, Kind::Flat(_)) => 8.,
             (_, Kind::Text { runs }) => 30. + runs as f64 * self.run_bytes,
-            (Some(d), Kind::Photo) => (d.w * d.h) as f64 * PHOTO_BYTES,
+            (Some(d), Kind::Photo) => (d.w * d.h) as f64 * self.photo_bytes,
         }
     }
 
@@ -853,10 +867,15 @@ impl Canvas {
             return;
         };
         let speed = speed.unwrap_or(UNMEASURED);
+        let time = if scene.moving {
+            EXACT_VIDEO
+        } else {
+            EXACT_TIME
+        };
         let staged = |i: &usize| self.tiles[*i].staged;
         let mut left: Vec<usize> = (0..self.tiles.len()).filter(staged).collect();
         let exact = |left: &[usize]| left.iter().map(|&i| self.cost(i)).sum::<f64>();
-        if exact(&left) > speed * EXACT_TIME {
+        if exact(&left) > speed * time {
             let kept = |i: usize| self.kept.by_key.contains_key(&self.key(self.tile_rect(i)));
             left.retain(|&i| {
                 self.cost(i) > self.rough_cost(i, Quality::Coarse) && !(self.large(i) && kept(i))
@@ -864,7 +883,7 @@ impl Canvas {
         }
         let rough = |i: &usize| self.rough_cost(*i, Quality::Rough);
         // Never better than what is drawn already, or the end takes longest.
-        let quality = if exact(&left) <= speed * EXACT_TIME {
+        let quality = if exact(&left) <= speed * time {
             Quality::Exact
         } else if left.iter().map(rough).sum::<f64>() <= speed * ROUGH_TIME {
             Quality::Rough
@@ -1214,7 +1233,7 @@ impl Canvas {
             }
         }
         // What the user does comes before a video, better pictures after it.
-        let film = match self.shoot(at) {
+        let film = match self.shoot(at, speed) {
             Ok(op) => return Next::Op(op),
             Err(wait) => wait,
         };
@@ -1278,7 +1297,7 @@ impl Canvas {
                     .iter()
                     .filter(|&&q| self.tiles[q].kind == Kind::Photo)
                     .count();
-                let bytes = (photos * TILE * TILE) as f64 * PHOTO_BYTES;
+                let bytes = (photos * TILE * TILE) as f64 * self.photo_bytes;
                 let calm = self.tiles[i].heat < 3.;
                 if !self.rough || calm && speed.is_some_and(|s| bytes < s * INSTANT) {
                     self.exact(i, dirty);
@@ -1383,10 +1402,16 @@ impl Canvas {
 
     /// Start on the next band of text, or of pictures when all text is sharp.
     /// Otherwise the time until there is one.
-    fn sharpen(&mut self, at: Instant, speed: Option<f64>) -> Result<(), Option<Duration>> {
+    fn sharpen(
+        &mut self,
+        at: Instant,
+        speed: Option<f64>,
+        quick: bool,
+    ) -> Result<(), Option<Duration>> {
         let budget = speed.unwrap_or(UNMEASURED) * EXACT_TIME;
         let mut soonest: Option<Duration> = None;
-        for photos in [false, true] {
+        // Better pictures are only worth it if the exact ones take a while.
+        for &photos in &[false, true][..2 - usize::from(quick)] {
             let (mut bytes, mut band) = (0., Vec::new());
             for i in 0..self.tiles.len() {
                 let tile = self.tiles[i];
@@ -1428,6 +1453,7 @@ impl Canvas {
                     started: at,
                     since: None,
                     frozen: false,
+                    moving: false,
                     quiet: true,
                     quality: Quality::Fine,
                 });
@@ -1437,16 +1463,31 @@ impl Canvas {
         Err(soonest)
     }
 
+    /// Seconds until everything shown is exact, if nothing else happens.
+    fn rest(&self, speed: Option<f64>) -> f64 {
+        let bytes = |(i, tile): (usize, &Tile)| match (tile.quality, tile.kind) {
+            (Quality::Exact | Quality::Unknown, _) => 0.,
+            (_, Kind::Flat(_)) => 8.,
+            (_, Kind::Text { runs }) => 30. + runs as f64 * self.run_bytes,
+            (_, Kind::Photo) => {
+                let r = self.tile_rect(i);
+                (r.w * r.h) as f64 * self.photo_bytes
+            }
+        };
+        self.tiles.iter().enumerate().map(bytes).sum::<f64>() / speed.unwrap_or(UNMEASURED)
+    }
+
     fn improve(&mut self, at: Instant, speed: Option<f64>) -> Next {
         let count = self.tiles.len();
         let mut soonest: Option<Duration> = None;
+        let quick = self.rest(speed) <= SOON;
         if self.stages {
-            match self.sharpen(at, speed) {
+            match self.sharpen(at, speed, quick) {
                 Ok(()) => return self.next(at, speed, true),
                 Err(wait) => soonest = wait,
             }
         }
-        let first = if self.stages { 1 } else { 0 };
+        let first = usize::from(self.stages || quick);
         for &goal in &[Quality::Fine, Quality::Exact][first..] {
             for k in 0..count {
                 let i = (self.sweep + k) % count;
@@ -1455,7 +1496,11 @@ impl Canvas {
                     continue;
                 }
                 let quiet = at.saturating_duration_since(tile.changed);
-                let need = REFINE[usize::from(goal == Quality::Exact)];
+                let need = if quick {
+                    SHARPEN
+                } else {
+                    REFINE[usize::from(goal == Quality::Exact)]
+                };
                 if quiet < need {
                     let wait = need - quiet;
                     soonest = Some(soonest.map_or(wait, |s| s.min(wait)));

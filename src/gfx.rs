@@ -6,7 +6,8 @@ use crate::{
     capture::{Display, Snapshot},
     delta::Rect,
     pacing::Pacer,
-    tiles::{Canvas, Next, Op, Quality, TILE},
+    tiles::{self, Canvas, Next, Op, Quality, TILE},
+    zgfx::Compressor,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ironrdp_core::{Encode, EncodeResult, WriteCursor, encode_vec};
@@ -21,7 +22,6 @@ use ironrdp_graphics::{
     clearcodec::ClearCodecEncoder,
     progressive::{COEFFICIENTS_PER_COMPONENT, encode_first_pass, rgba_to_ycbcr},
     rdp6::{BgrAChannels, BitmapStreamEncoder},
-    zgfx::{CompressionMode, Compressor, compress_and_wrap_egfx, wrap_uncompressed_recorded},
 };
 use ironrdp_pdu::{
     codecs::rfx::{
@@ -216,6 +216,7 @@ impl Painter {
             ahead: HashMap::new(),
             #[cfg(target_os = "linux")]
             film: None,
+            trust: (0., Instant::now()),
             totals: Totals::default(),
             display,
             handle,
@@ -386,6 +387,9 @@ struct Work {
     /// The video that plays, its place and the surface it is decoded on.
     #[cfg(target_os = "linux")]
     film: Option<(crate::film::Film, Rect, u16)>,
+    /// Bytes per second it may count on, and since when. It needs less than
+    /// the line has, so only trying shows that there is more.
+    trust: (f64, Instant),
     totals: Totals,
     /// What compression leaves of the commands, for estimates.
     ratio: f64,
@@ -704,7 +708,7 @@ impl Work {
                 let _ = self.out.send(pointer);
             }
             // Leave time to the desktop itself, but never so much that it shows.
-            let pause = FRAME.max((busy * 2).min(Duration::from_millis(60)));
+            let pause = FRAME.max(busy.min(Duration::from_millis(60)));
             let next = looked.map_or(now, |at| at + pause);
             if now < next && !canvas.waiting() {
                 std::thread::sleep(next - now);
@@ -712,6 +716,7 @@ impl Work {
             }
             let room = self.pacer.room(true, now);
             if room == 0 {
+                self.trust.0 = 0.;
                 if let Some((rect, quality)) = canvas.soon(|r, quality| {
                     let made = self.ahead.get(&(r.x, r.y));
                     made.is_some_and(|m| m.1 == quality && m.2 == canvas.changed(r))
@@ -770,11 +775,13 @@ impl Work {
             let mut rest = Next::Nothing;
             if batch.is_empty() {
                 let room = self.pacer.room(false, now);
+                let speed = self.pacer.hoped();
                 while batch.size < room {
                     match canvas.next(now, speed, true) {
                         Next::Op(op) => self.encode(&mut batch, &mut canvas, op)?,
                         other => {
                             rest = other;
+                            self.pacer.idle();
                             break;
                         }
                     }
@@ -977,6 +984,11 @@ impl Work {
             Op::Exact(r) => {
                 let data = planar(canvas, r)?;
                 let slow = self.slow();
+                let size = data.len() as f64 * if slow { self.ratio } else { 1. };
+                let pixels = (r.w * r.h) as f64;
+                // Small ones say little.
+                let share = (pixels / 40_000.).min(0.1);
+                canvas.photo_bytes += (size / pixels - canvas.photo_bytes) * share;
                 self.queue(batch, slow, |s| {
                     s.try_send_planar_region(id, data, edges(r), time).ok()
                 })?
@@ -1022,6 +1034,13 @@ impl Work {
         use ironrdp_egfx::pdu::Avc420Region;
         let time = self.started.elapsed().as_millis() as u32;
         let speed = self.pacer.speed().unwrap_or(125_000.);
+        let more = 1. + self.trust.1.elapsed().as_secs_f64().min(1.) * 0.1;
+        let speed = if speed < tiles::THIN {
+            speed * 0.8
+        } else {
+            speed.max(self.trust.0 * more)
+        };
+        self.trust = (speed, Instant::now());
         if self.film.as_ref().is_none_or(|f| f.1 != area) {
             let old = self.film.take();
             let (width, height) = size(area.w, area.h);
@@ -1075,10 +1094,10 @@ impl Work {
         Ok(())
     }
 
-    /// Compression of pictures saves a third and costs time that only a slow
-    /// line has.
+    /// Compression of pictures saves a third and takes longer than a very fast
+    /// line needs for that.
     fn slow(&self) -> bool {
-        self.pacer.speed().is_none_or(|s| s < 1_000_000.)
+        self.pacer.speed().is_none_or(|s| s < 5_000_000.)
     }
 
     fn photos(&mut self, batch: &mut Batch) -> Result<()> {
@@ -1165,12 +1184,7 @@ impl Work {
         let mut total = 0;
         let mut messages: Vec<ironrdp_dvc::DvcMessage> = Vec::new();
         for (bytes, pack) in std::mem::take(&mut batch.parts) {
-            let packed = if pack {
-                compress_and_wrap_egfx(&bytes, compressor, CompressionMode::Auto)
-                    .map_err(|e| anyhow::anyhow!("Compression: {e}"))?
-            } else {
-                wrap_uncompressed_recorded(&bytes, compressor)
-            };
+            let packed = compressor.wrap(&bytes, pack);
             if pack && bytes.len() > 500 {
                 let ratio = packed.len() as f64 / bytes.len() as f64;
                 self.ratio = self.ratio * 0.8 + ratio * 0.2;

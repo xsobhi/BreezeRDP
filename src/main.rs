@@ -45,6 +45,7 @@ mod tiles;
 mod viewer;
 #[cfg(target_os = "linux")]
 mod x11;
+mod zgfx;
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
