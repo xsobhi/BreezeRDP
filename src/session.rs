@@ -79,6 +79,10 @@ pub enum Action {
         /// Keep the sound here
         #[arg(long)]
         no_sound: bool,
+        /// Offer UDP on the same port as well. Typing gains on a line that
+        /// loses packets, the first picture does not
+        #[arg(long)]
+        udp: bool,
         /// Only write the files, start nothing
         #[arg(long)]
         no_start: bool,
@@ -101,6 +105,8 @@ pub enum Action {
         keyboard: Option<String>,
         #[arg(long)]
         no_sound: bool,
+        #[arg(long)]
+        udp: bool,
         #[arg(long)]
         system_password: bool,
     },
@@ -128,17 +134,19 @@ pub fn run(action: Action) -> Result<()> {
             generate,
             keyboard,
             no_sound,
+            udp,
             no_start,
             desktop,
         } => {
             let sign_in = (!system_password).then_some((user, generate));
-            setup(bind, sign_in, keyboard, no_sound, no_start, desktop)
+            setup(bind, sign_in, keyboard, no_sound, udp, no_start, desktop)
         }
         Action::Desktop { command } => desktop(command),
         Action::Host {
             bind,
             keyboard,
             no_sound,
+            udp,
             system_password,
         } => {
             // Every display is opened with its cookie from this file.
@@ -151,7 +159,13 @@ pub fn run(action: Action) -> Result<()> {
                 .worker_threads(2)
                 .enable_all()
                 .build()?
-                .block_on(Box::pin(host(bind, keyboard, !no_sound, system_password)))
+                .block_on(Box::pin(host(
+                    bind,
+                    keyboard,
+                    !no_sound,
+                    udp,
+                    system_password,
+                )))
         }
     }
 }
@@ -274,6 +288,7 @@ fn setup(
     sign_in: Option<(Option<String>, bool)>,
     keyboard: Option<String>,
     no_sound: bool,
+    udp: bool,
     no_start: bool,
     desktop: Vec<String>,
 ) -> Result<()> {
@@ -319,6 +334,9 @@ fn setup(
     }
     if no_sound {
         host.push("--no-sound");
+    }
+    if udp {
+        host.push("--udp");
     }
     if system_password {
         host.push("--system-password");
@@ -773,6 +791,7 @@ pub struct Host {
     identity: Identity,
     keyboard: Option<String>,
     sound: bool,
+    udp: bool,
     folder: PathBuf,
     left: Left,
 }
@@ -791,7 +810,7 @@ impl Host {
         let layout = Layout::session(FIRST_SIZE);
         let graphics = Graphics::default();
         let clipboard = Clipboard::default();
-        let sound = self.sound.then(Sound::default);
+        let sound = self.sound.then(|| Sound::new(self.udp));
         Place {
             seat: Seat::new(
                 self.folder.clone(),
@@ -822,20 +841,25 @@ impl Host {
             graphics: at.graphics.clone(),
         };
         let server = RdpServer::builder().with_addr(self.bind);
-        let mut server = if nla {
+        let server = if nla {
             server.with_hybrid(self.identity.tls.clone(), self.identity.key.clone())
         } else {
             server.with_tls(self.identity.tls.clone())
+        };
+        let mut server = server
+            .with_input_handler(Input(at.seat.clone()))
+            .with_display_handler(display)
+            .with_gfx_factory(Some(Box::new(at.graphics.clone())))
+            .with_cliprdr_factory(Some(Box::new(at.clipboard.clone())))
+            .with_sound_factory(at.sound.clone().map(|s| Box::new(s) as _))
+            .with_connection_handler(Some(door))
+            .with_connection_policy(ConnectionPolicy::Preempt)
+            .with_honor_client_desktop_size(Some(x11::LARGEST));
+        if self.udp {
+            // Bound for each connection, after its sign-in.
+            server = server.with_udp_transport(self.bind);
         }
-        .with_input_handler(Input(at.seat.clone()))
-        .with_display_handler(display)
-        .with_gfx_factory(Some(Box::new(at.graphics.clone())))
-        .with_cliprdr_factory(Some(Box::new(at.clipboard.clone())))
-        .with_sound_factory(at.sound.clone().map(|s| Box::new(s) as _))
-        .with_connection_handler(Some(door))
-        .with_connection_policy(ConnectionPolicy::Preempt)
-        .with_honor_client_desktop_size(Some(x11::LARGEST))
-        .build();
+        let mut server = server.build();
         server.enable_autodetect();
         server
     }
@@ -845,6 +869,7 @@ async fn host(
     bind: SocketAddr,
     keyboard: Option<String>,
     sound: bool,
+    udp: bool,
     system_password: bool,
 ) -> Result<()> {
     ensure!(
@@ -857,6 +882,7 @@ async fn host(
         identity: identity(&dir)?,
         keyboard,
         sound,
+        udp,
         folder: runtime()?,
         left: Left::default(),
     };

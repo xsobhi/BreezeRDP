@@ -82,7 +82,8 @@ loginctl enable-linger   # start with the computer, without anyone signed in
 - The keyboard layout follows the client. `--keyboard us,ara` sets fixed layouts, switched with Alt+Shift.
 - If other X displays of your user are open, a page after signing in lets you choose one. Ctrl+Alt+Shift+D returns to it. Displays that BreezeRDP did not start keep their size and settings.
 - Copied text travels both ways. Sound needs `pulseaudio-utils` and plays with clients that know Opus or IMA ADPCM. `--no-sound` keeps it off.
-- After five wrong passwords in a row, sign-in closes for a minute, then for longer each time.
+- After five wrong passwords in a row, sign-in closes for a minute, then for longer each time. With `--system-password` it closes only for the address they came from.
+- `--udp` offers UDP on the same port to clients that support it, and needs that port open for UDP too. On a line that loses packets typing gets faster, but the first picture does not.
 - Two user services do the work: `breezerdp-desktop` holds the desktop, `breezerdp-host` lets you in. `systemctl --user restart breezerdp-host` leaves the desktop alone. `systemctl --user disable --now breezerdp-host breezerdp-desktop` ends both. Save your work first.
 
 Clients that open the RDP graphics pipeline get only what changed: fills, moved areas, tiles they already have and exact text. Photos arrive as a rough picture first and become exact when the line is free. Other clients get compressed bitmaps.

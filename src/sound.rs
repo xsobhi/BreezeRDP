@@ -6,7 +6,8 @@ use ironrdp_rdpsnd::{
     server::{NegotiatedFormat, RdpsndError},
 };
 use ironrdp_server::{
-    RdpsndServerHandler, RdpsndServerMessage, ServerEvent, ServerEventSender, SoundServerFactory,
+    RdpsndServerHandler, RdpsndServerMessage, RdpsndTransport, ServerEvent, ServerEventSender,
+    SoundServerFactory,
 };
 use std::{
     ffi::{CStr, c_int, c_void},
@@ -74,6 +75,7 @@ impl Kind {
 
 #[derive(Default)]
 struct State {
+    udp: bool,
     sender: Option<UnboundedSender<ServerEvent>>,
     /// Counts connections. The end of an old one may come after the new one.
     connection: u64,
@@ -90,6 +92,12 @@ struct State {
 pub struct Sound(Arc<Mutex<State>>);
 
 impl Sound {
+    pub fn new(udp: bool) -> Self {
+        let sound = Self::default();
+        sound.0.lock().unwrap().udp = udp;
+        sound
+    }
+
     pub fn at(&self, here: bool) {
         self.change(|state| state.here = here);
     }
@@ -190,6 +198,15 @@ impl ServerEventSender for Sound {
 }
 
 impl SoundServerFactory for Sound {
+    fn transport(&self) -> RdpsndTransport {
+        // Only this one can move to UDP.
+        if self.0.lock().unwrap().udp {
+            RdpsndTransport::Dynamic
+        } else {
+            RdpsndTransport::Static
+        }
+    }
+
     fn build_backend(&self) -> Box<dyn RdpsndServerHandler> {
         let mut kinds = vec![Kind::Adpcm];
         if Opus::new().is_some() {
