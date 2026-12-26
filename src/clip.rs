@@ -1,18 +1,23 @@
-//! Copied text, both ways between the client and the display it sits at. Text
-//! travels when somebody pastes it, not when it is copied.
+//! Copied text and files, both ways between the client and the display it sits
+//! at. They travel when somebody pastes them, not when they are copied.
+use crate::{
+    files::{self, Outgoing},
+    notice::Notice,
+    pasted::{self, Fetch, Folders},
+};
 use anyhow::Result;
 use ironrdp_cliprdr::{
     backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory},
     pdu::{
-        ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
-        FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
-        OwnedFormatDataResponse,
+        ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags,
+        FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest,
+        FormatDataResponse, LockDataId, OwnedFormatDataResponse,
     },
 };
 use ironrdp_server::{CliprdrServerFactory, ServerEvent, ServerEventSender};
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc::UnboundedSender;
 use x11rb::{
@@ -32,6 +37,18 @@ const TEXT: ClipboardFormatId = ClipboardFormatId::CF_UNICODETEXT;
 const LONGEST: usize = 16 << 20;
 /// How long a program or the client may take to hand over its text.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// A program that wants the files this soon after they were copied is one that
+/// keeps every copy, not somebody who pastes.
+const HASTE: Duration = Duration::from_millis(300);
+/// Programs stand still while they wait, and those with Qt 5 give up after 5
+/// seconds whatever comes. So what takes longer needs a second paste.
+const HOLD: Duration = Duration::from_secs(4);
+/// From when on a window tells how far it is, and how often.
+const TELL: Duration = Duration::from_secs(1);
+const TICK: Duration = Duration::from_millis(500);
+/// How long it says that the files are here, or why not.
+const READY: Duration = Duration::from_secs(30);
+const FAILED: Duration = Duration::from_secs(8);
 
 #[derive(Default)]
 struct State {
@@ -48,11 +65,41 @@ struct State {
     asked: u64,
     /// The client waits for the text of a program.
     copying: bool,
+    /// The client can take files.
+    takes_files: bool,
+    outgoing: Outgoing,
+    /// The client has files to offer, since then, under this number.
+    files: Option<(ClipboardFormatId, Instant)>,
+    fetch: Fetching,
+    /// Since then.
+    began: Option<Instant>,
+    /// Counts the fetches.
+    turn: u64,
+    /// Their addresses, once they are here.
+    here: Option<Vec<String>>,
+    folders: Folders,
+    /// The last number for a question about files.
+    stream: u32,
+    /// Programs that wait for files.
+    wanting: Vec<xproto::SelectionRequestEvent>,
+    notice: Option<Notice>,
+    /// What the window says after the fetch, and until when.
+    word: Option<([&'static str; 2], Instant)>,
+}
+
+#[derive(Default)]
+enum Fetching {
+    #[default]
+    No,
+    /// Asked for the list.
+    List,
+    Files(Fetch),
 }
 
 /// The connection to one display.
 struct Desk {
     conn: RustConnection,
+    screen: usize,
     window: Window,
     clipboard: Atom,
     targets: Atom,
@@ -61,6 +108,11 @@ struct Desk {
     incr: Atom,
     /// Property for what we are given.
     given: Atom,
+    uris: Atom,
+    /// The same for file managers that know only this one.
+    gnome: Atom,
+    /// Property for what we look at when something was copied.
+    seen: Atom,
 }
 
 #[derive(Clone, Default)]
@@ -76,18 +128,20 @@ impl Clipboard {
         });
         let desk = desk.map(Arc::new);
         let mut state = self.0.lock().unwrap();
+        state.stop("the client left the display");
         if let Some(old) = std::mem::replace(&mut state.desk, desk.clone()) {
             old.leave();
         }
         state.pasting.clear();
+        state.outgoing = Outgoing::default();
         if std::mem::take(&mut state.copying) {
             state.answer(None);
         }
         let Some(desk) = desk else { return };
-        if state.offered {
+        if state.offered || state.files.is_some() {
             desk.own();
         } else if desk.owned().unwrap_or(false) {
-            state.announce();
+            desk.look(desk.targets);
         }
         drop(state);
         let clipboard = self.clone();
@@ -102,6 +156,38 @@ impl Clipboard {
         self.at(None);
         let mut state = self.0.lock().unwrap();
         (state.ready, state.offered, state.text) = (false, false, None);
+        (state.takes_files, state.files, state.here) = (false, None, None);
+        state.folders = Folders::default();
+    }
+
+    /// Look after the fetch with this number until nothing is left to tell.
+    fn attend(&self, turn: u64) {
+        let clipboard = self.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(TICK);
+                let mut state = clipboard.0.lock().unwrap();
+                if state.turn != turn {
+                    return;
+                }
+                let past = state.began.map_or(Duration::ZERO, |b| b.elapsed());
+                let stalled = match &state.fetch {
+                    Fetching::No => false,
+                    Fetching::List => past > pasted::PATIENCE,
+                    Fetching::Files(fetch) => fetch.stalled(),
+                };
+                if stalled {
+                    state.fetched(Err(anyhow::anyhow!("the client stopped sending")));
+                }
+                if past > HOLD {
+                    state.serve();
+                }
+                state.tell();
+                if matches!(state.fetch, Fetching::No) && state.notice.is_none() {
+                    return;
+                }
+            }
+        });
     }
 
     /// Give up on the question with this number.
@@ -133,13 +219,21 @@ impl Clipboard {
                 Event::XfixesSelectionNotify(e) if e.owner == desk.window => {}
                 Event::XfixesSelectionNotify(e) => {
                     (state.offered, state.text) = (false, None);
+                    (state.files, state.here) = (None, None);
                     if e.owner != NONE {
-                        state.announce();
+                        desk.look(desk.targets);
                     }
                 }
                 Event::SelectionRequest(e) => {
+                    let file = [desk.uris, desk.gnome].contains(&e.target);
                     if e.target == desk.targets {
-                        let all = [desk.targets, desk.utf8, desk.mime];
+                        let mut all = vec![desk.targets];
+                        if state.files.is_some() {
+                            all.extend([desk.uris, desk.gnome]);
+                        }
+                        if state.offered {
+                            all.extend([desk.utf8, desk.mime]);
+                        }
                         let (kind, place) = (xproto::AtomEnum::ATOM, e.property);
                         desk.conn.change_property32(
                             xproto::PropMode::REPLACE,
@@ -149,6 +243,10 @@ impl Clipboard {
                             &all,
                         )?;
                         desk.done(&e, true)?;
+                    } else if file {
+                        if let Some(turn) = state.want(desk, e)? {
+                            self.attend(turn);
+                        }
                     } else if ![desk.utf8, desk.mime].contains(&e.target) || !state.offered {
                         desk.done(&e, false)?;
                     } else {
@@ -164,12 +262,53 @@ impl Clipboard {
                         }
                     }
                 }
+                Event::SelectionNotify(e) if [desk.targets, desk.uris].contains(&e.target) => {
+                    let found = match e.property {
+                        NONE => Vec::new(),
+                        _ => desk.take(desk.seen)?.1,
+                    };
+                    if e.target == desk.targets {
+                        let atoms = found.as_chunks::<4>().0.iter();
+                        let mut atoms = atoms.map(|a| u32::from_ne_bytes(*a));
+                        if state.takes_files && atoms.any(|a| a == desk.uris) {
+                            desk.look(desk.uris);
+                        } else {
+                            state.announce();
+                        }
+                        continue;
+                    }
+                    // Walking through folders can take a while.
+                    drop(state);
+                    let entries = pasted::walk(pasted::listed(&found)).unwrap_or_else(|e| {
+                        eprintln!("Copied files are not offered to the client: {e:#}");
+                        Vec::new()
+                    });
+                    let mut state = self.0.lock().unwrap();
+                    if !state.desk.as_ref().is_some_and(|d| Arc::ptr_eq(d, desk)) {
+                        return Ok(());
+                    }
+                    if entries.is_empty() {
+                        state.announce();
+                    } else {
+                        let list = state.outgoing.offer_tree(entries);
+                        state.send(list);
+                    }
+                }
+                // A click on the window stops the fetch, or closes it.
+                Event::ButtonPress(e) if state.shows(e.event) => {
+                    state.stop("stopped");
+                }
+                Event::Expose(e) if state.shows(e.window) => {
+                    if let Some(notice) = &mut state.notice {
+                        notice.draw(&desk.conn)?;
+                    }
+                }
                 Event::SelectionNotify(e) if state.copying => {
                     if e.property == NONE {
                         state.copying = false;
                         state.answer(None);
                     } else {
-                        let (kind, data) = desk.take()?;
+                        let (kind, data) = desk.take(desk.given)?;
                         if kind == desk.incr {
                             pieces = Some(Vec::new());
                         } else {
@@ -182,7 +321,7 @@ impl Clipboard {
                     if e.atom == desk.given && e.state == xproto::Property::NEW_VALUE =>
                 {
                     let Some(all) = &mut pieces else { continue };
-                    let (_, data) = desk.take()?;
+                    let (_, data) = desk.take(desk.given)?;
                     if !data.is_empty() && all.len() + data.len() <= LONGEST {
                         all.extend(data);
                         // It is still coming, so the alarm starts again.
@@ -203,10 +342,163 @@ impl Clipboard {
     }
 }
 
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1_000_000 => format!("{} kB", bytes / 1000),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
+        _ => format!("{:.1} GB", bytes as f64 / 1e9),
+    }
+}
+
 impl State {
     fn send(&self, message: ClipboardMessage) {
         if let Some(sender) = &self.sender {
             let _ = sender.send(ServerEvent::Clipboard(message));
+        }
+    }
+
+    /// A program wants files. Returns the number of the fetch it started.
+    fn want(&mut self, desk: &Desk, e: xproto::SelectionRequestEvent) -> Result<Option<u64>> {
+        let Some((format, since)) = self.files else {
+            desk.done(&e, false)?;
+            return Ok(None);
+        };
+        if self.here.is_none() && since.elapsed() < HASTE {
+            desk.done(&e, false)?;
+            return Ok(None);
+        }
+        self.wanting.push(e);
+        if self.here.is_some() {
+            self.word = None;
+            self.serve();
+            self.tell();
+            return Ok(None);
+        }
+        if let Some(began) = self.began {
+            if began.elapsed() > HOLD {
+                self.serve();
+            }
+            return Ok(None);
+        }
+        self.turn += 1;
+        self.fetch = Fetching::List;
+        self.began = Some(Instant::now());
+        self.word = None;
+        self.send(ClipboardMessage::SendInitiatePaste(format));
+        Ok(Some(self.turn))
+    }
+
+    /// Give the programs that wait for files the addresses, or a refusal.
+    fn serve(&mut self) {
+        let waiting = std::mem::take(&mut self.wanting);
+        let Some(desk) = &self.desk else { return };
+        for e in waiting {
+            let given = self.here.as_ref().is_some_and(|here| {
+                let text = if e.target == desk.gnome {
+                    format!("copy\n{}", here.join("\n"))
+                } else {
+                    here.iter().map(|uri| format!("{uri}\r\n")).collect()
+                };
+                let mode = xproto::PropMode::REPLACE;
+                let (to, place, text) = (e.requestor, e.property, text.as_bytes());
+                desk.conn
+                    .change_property8(mode, to, place, e.target, text)
+                    .is_ok()
+            });
+            let _ = desk.done(&e, given);
+        }
+    }
+
+    /// The fetch is over.
+    fn fetched(&mut self, uris: Result<Vec<String>>) {
+        if self.began.take().is_none() {
+            return;
+        }
+        self.fetch = Fetching::No;
+        let now = Instant::now();
+        self.word = match &uris {
+            Ok(_) if !self.wanting.is_empty() => None,
+            Ok(_) => Some((["The files are here", "Paste once more"], now + READY)),
+            Err(e) => {
+                eprintln!("Files from the client did not arrive: {e:#}");
+                let text = [
+                    "The files did not arrive",
+                    "Copy them again, or fewer at once",
+                ];
+                Some((text, now + FAILED))
+            }
+        };
+        self.here = uris.ok();
+        self.serve();
+    }
+
+    /// End a fetch that nobody wants any more.
+    fn stop(&mut self, why: &'static str) {
+        self.fetched(Err(anyhow::anyhow!(why)));
+        self.word = None;
+        self.tell();
+    }
+
+    fn shows(&self, window: Window) -> bool {
+        self.notice.as_ref().is_some_and(|n| n.window == window)
+    }
+
+    /// The window about files, if there is something to say.
+    fn tell(&mut self) {
+        let text = match (&self.fetch, self.began, self.word) {
+            (Fetching::Files(fetch), Some(began), _) if began.elapsed() > TELL => {
+                let percent = fetch.done.saturating_mul(100) / fetch.total.max(1);
+                let line = match fetch.total {
+                    // Some clients do not say how much there is.
+                    0 => format!("Fetching the copied files, {}", size(fetch.done)),
+                    all => format!(
+                        "Fetching the copied files, {}% of {}",
+                        percent.min(100),
+                        size(all)
+                    ),
+                };
+                let hint = "Paste once more when they are here. Click to stop.";
+                Some([line, hint.into()])
+            }
+            (_, None, Some((text, end))) if Instant::now() < end => Some(text.map(Into::into)),
+            _ => None,
+        };
+        let Some(desk) = &self.desk else {
+            self.notice = None;
+            return;
+        };
+        let Some(text) = text else {
+            if let Some(notice) = self.notice.take() {
+                notice.close(&desk.conn);
+            }
+            return;
+        };
+        if self.notice.is_none() {
+            let opened = Notice::open(&desk.conn, desk.screen);
+            self.notice = opened
+                .inspect_err(|e| eprintln!("No window about files: {e:#}"))
+                .ok();
+        }
+        if let Some(notice) = &mut self.notice {
+            let _ = notice.say(&desk.conn, text);
+        }
+    }
+
+    /// Ask for the next piece, or finish.
+    fn step(&mut self) {
+        let Fetching::Files(fetch) = &mut self.fetch else {
+            return;
+        };
+        let next = fetch.next();
+        let uris = std::mem::take(&mut fetch.uris);
+        self.stream = self.stream.max(fetch.stream());
+        match next {
+            Ok(Some(question)) => {
+                fetch.uris = uris;
+                self.send(question);
+            }
+            Ok(None) => self.fetched(Ok(uris)),
+            Err(e) => self.fetched(Err(e)),
         }
     }
 
@@ -279,7 +571,11 @@ impl Desk {
             mime: atom("text/plain;charset=utf-8")?,
             incr: atom("INCR")?,
             given: atom("BREEZERDP_CLIPBOARD")?,
+            uris: atom("text/uri-list")?,
+            gnome: atom("x-special/gnome-copied-files")?,
+            seen: atom("BREEZERDP_COPIED")?,
             window,
+            screen: number,
             conn,
         };
         Ok(desk)
@@ -290,7 +586,16 @@ impl Desk {
         Ok(answer.owner != NONE)
     }
 
-    /// Offer the client's text to the programs.
+    /// Ask the program that has the clipboard what it has.
+    fn look(&self, target: Atom) {
+        let (window, what) = (self.window, self.clipboard);
+        let _ = self
+            .conn
+            .convert_selection(window, what, target, self.seen, CURRENT_TIME);
+        let _ = self.conn.flush();
+    }
+
+    /// Offer what the client has to the programs.
     fn own(&self) {
         let _ = self
             .conn
@@ -310,16 +615,16 @@ impl Desk {
         let _ = self.conn.flush();
     }
 
-    fn take(&self) -> Result<(Atom, Vec<u8>)> {
+    fn take(&self, place: Atom) -> Result<(Atom, Vec<u8>)> {
         let any = xproto::AtomEnum::ANY;
         let words = (LONGEST / 4) as u32 + 1;
         let answer = self
             .conn
-            .get_property(true, self.window, self.given, any, 0, words)?
+            .get_property(true, self.window, place, any, 0, words)?
             .reply()?;
         // Not read to its end, the property would stay.
         if answer.bytes_after > 0 {
-            self.conn.delete_property(self.window, self.given)?;
+            self.conn.delete_property(self.window, place)?;
         }
         self.conn.flush()?;
         Ok((answer.type_, answer.value))
@@ -382,18 +687,38 @@ impl CliprdrBackend for Backend {
         ""
     }
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
-        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+        files::CAPABILITIES
     }
     fn on_ready(&mut self) {
-        self.0.0.lock().unwrap().ready = true;
+        let mut state = self.0.0.lock().unwrap();
+        state.ready = true;
+        // At a display before the channel was open.
+        if let Some(desk) = state.desk.as_ref().filter(|_| !state.offered)
+            && desk.owned().unwrap_or(false)
+        {
+            desk.look(desk.targets);
+        }
     }
     fn on_request_format_list(&mut self) {}
-    fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
+    fn on_process_negotiated_capabilities(&mut self, both: ClipboardGeneralCapabilityFlags) {
+        let files = ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED;
+        self.0.0.lock().unwrap().takes_files = both.contains(files);
+    }
     fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
         let mut state = self.0.0.lock().unwrap();
         state.text = None;
         state.offered = formats.iter().any(|f| f.id() == TEXT);
-        if let Some(desk) = state.desk.as_ref().filter(|_| state.offered) {
+        // shortcut: what was still on its way is lost. Lock the client's
+        // clipboard while fetching if people copy on during long pastes.
+        state.stop("something else was copied");
+        let files = |f: &&ClipboardFormat| {
+            let name = f.name.as_ref().map(|n| n.value());
+            name == Some(ClipboardFormatName::FILE_LIST.value())
+        };
+        let files = formats.iter().find(files);
+        (state.files, state.here) = (files.map(|f| (f.id(), Instant::now())), None);
+        let any = state.offered || state.files.is_some();
+        if let Some(desk) = state.desk.as_ref().filter(|_| any) {
             desk.own();
         }
     }
@@ -412,14 +737,47 @@ impl CliprdrBackend for Backend {
         self.0.alarm(number);
     }
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        let mut state = self.0.0.lock().unwrap();
+        if response.is_error() && matches!(state.fetch, Fetching::List) {
+            state.fetched(Err(anyhow::anyhow!("no list")));
+            return;
+        }
         let text = (!response.is_error())
             .then(|| response.to_unicode_string().ok())
             .flatten()
             .map(|t| t.trim_end_matches('\0').replace("\r\n", "\n").into_bytes());
-        self.0.0.lock().unwrap().paste(text);
+        state.paste(text);
     }
-    fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
-    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+    fn on_remote_file_list(&mut self, list: &[FileDescriptor], _: Option<u32>) {
+        let mut state = self.0.0.lock().unwrap();
+        if !matches!(state.fetch, Fetching::List) {
+            return;
+        }
+        let stream = state.stream;
+        let folder = state.folders.next();
+        match folder.and_then(|folder| Fetch::new(list, &folder, stream)) {
+            Ok(fetch) => {
+                state.fetch = Fetching::Files(fetch);
+                state.step();
+            }
+            Err(e) => state.fetched(Err(e)),
+        }
+    }
+    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        let state = self.0.0.lock().unwrap();
+        state.send(state.outgoing.answer(&request));
+    }
+    fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        let mut state = self.0.0.lock().unwrap();
+        let Fetching::Files(fetch) = &mut state.fetch else {
+            return;
+        };
+        match fetch.take(&response) {
+            Ok(true) => state.step(),
+            Ok(false) => {}
+            Err(e) => state.fetched(Err(e)),
+        }
+    }
     fn on_lock(&mut self, _: LockDataId) {}
     fn on_unlock(&mut self, _: LockDataId) {}
 }

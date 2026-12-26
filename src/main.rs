@@ -12,6 +12,10 @@ mod desktop;
 mod diagnostics;
 #[cfg(target_os = "linux")]
 mod displays;
+#[cfg(target_os = "linux")]
+// The viewers use the rest of it.
+#[allow(dead_code)]
+mod files;
 mod gfx;
 #[cfg(target_os = "linux")]
 mod guests;
@@ -20,9 +24,13 @@ mod input;
 mod layout;
 #[cfg(any(windows, test))]
 mod native;
+#[cfg(target_os = "linux")]
+mod notice;
 mod pacing;
 #[cfg(target_os = "linux")]
 mod page;
+#[cfg(target_os = "linux")]
+mod pasted;
 #[cfg(target_os = "linux")]
 mod seat;
 #[cfg(target_os = "linux")]

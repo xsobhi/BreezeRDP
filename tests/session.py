@@ -4,7 +4,7 @@
 Uses a throwaway home, its own X displays and a loopback port. Needs Xvfb,
 xfreerdp3, ImageMagick, xdotool and GTK 3 for Python. Usage: session.py BREEZERDP [-- desktop]
 """
-import array, base64, hmac, math, os, pwd, re, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
+import array, base64, hmac, math, os, pwd, re, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.parse
 
 # The host lists every display of this user and looks at them. Real ones have
 # no place in a test: run it as `unshare -m` with an empty /tmp, for example.
@@ -313,6 +313,109 @@ else:
     print("ok  no page when there is one desktop")
 
 
+FILES = """import sys, gi
+gi.require_version("Gdk", "3.0"); gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gtk
+uris = Gdk.Atom.intern("text/uri-list", False)
+if sys.argv[1] == "paste":
+    got = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_contents(Gdk.Atom.intern(sys.argv[2], False))
+    sys.stdout.buffer.write(got.get_data() if got else b"nothing")
+else:
+    w = Gtk.Invisible()
+    Gtk.selection_add_target(w, Gdk.SELECTION_CLIPBOARD, uris, 0)
+    w.connect("selection-get", lambda w, data, info, time: data.set(uris, 8, sys.argv[2].encode()))
+    Gtk.selection_owner_set(w, Gdk.SELECTION_CLIPBOARD, 0)
+    Gtk.main()
+"""
+
+
+def files():
+    """Copied files and folders, both ways."""
+    made = subprocess.run([BIN, "session", "setup", "--generate", "--no-start", "--user", "tester", "--bind", f"127.0.0.1:{PORT}"],
+                          env=env, capture_output=True, text=True, check=True).stdout
+    password = re.search(r"only now: (\S+)", made)[1]
+    left = f"{ROOT}/home/.cache/breezerdp/pasted/999999999-0"
+    os.makedirs(left)
+    start("Xvfb", VIEW, "-screen", "0", "2560x1600x24", "-nolisten", "tcp", "-noreset", log="view")
+    start(BIN, "session", "desktop", "--", *DESKTOP, log="desktop")
+    until("the desktop starts", lambda: os.path.exists(ROOT + "/run/breezerdp/display"))
+    door = start(BIN, "session", "host", "--bind", f"127.0.0.1:{PORT}", log="host")
+    until("the host listens", lambda: "Ready on" in log("host"))
+    assert not os.path.exists(left), "left over from an old host"
+    here = {"DISPLAY": VIEW}
+    there = {"DISPLAY": open(ROOT + "/run/breezerdp/display").read(), "XAUTHORITY": ROOT + "/run/breezerdp/Xauthority"}
+    a = client(password, "/gfx")
+    until("sign in", lambda: same((1280, 800)), 40)
+
+    def copy(where, *paths):
+        listed = "".join("file://" + urllib.parse.quote(p) + "\r\n" for p in paths)
+        start(sys.executable, "-c", FILES, "copy", listed, log="copy", **where)
+        time.sleep(4)
+
+    def paste(where, kind="text/uri-list"):
+        got = subprocess.run(["timeout", "100", sys.executable, "-c", FILES, "paste", kind], env=env | where, capture_output=True)
+        return [urllib.parse.unquote(u[7:]) for u in got.stdout.decode().splitlines() if u.startswith("file://")]
+
+    def content(top):
+        """Names below `top` with what is in the files."""
+        if os.path.isfile(top):
+            return open(top, "rb").read()
+        assert os.path.isdir(top), top
+        return {n: content(f"{top}/{n}") for n in os.listdir(top)}
+
+    folder = ROOT + "/mine/My photos \u0635\u0648\u0631"
+    os.makedirs(folder + "/.hidden/deep")
+    for name, size in (("a b.bin", 3_000_001), (".hidden/deep/c", 5), ("empty.txt", 0)):
+        with open(f"{folder}/{name}", "wb") as f:
+            f.write(os.urandom(size))
+    single = ROOT + "/mine/100%.txt"
+    with open(single, "w") as f:
+        f.write("one")
+    wanted = [content(folder), content(single)]
+    os.symlink("/etc/hostname", folder + "/link")
+    os.mkfifo(folder + "/pipe")
+
+    copy(there, folder, single)
+    got = paste(here)
+    assert [content(p) for p in got] == wanted, f"desktop to client: {got}"
+    print("ok  a folder and a file go to the client, links and pipes stay")
+    os.remove(folder + "/link")
+    os.remove(folder + "/pipe")
+
+    pasted = ROOT + "/home/.cache/breezerdp/pasted"
+    copy(here, folder, single)
+    time.sleep(2)
+    assert not os.listdir(pasted), "fetched before anyone pasted"
+    got = paste(there)
+    assert all(p.startswith(pasted + "/") for p in got) and [content(p) for p in got] == wanted, f"client to desktop: {got}"
+    assert os.stat(os.path.dirname(got[0])).st_mode & 0o777 == 0o700
+    assert paste(there, "x-special/gnome-copied-files") == got, "not fetched twice"
+    print("ok  and from the client, when somebody pastes")
+
+    big = ROOT + "/mine/big"
+    with open(big, "wb") as f:
+        f.write(os.urandom(int(os.environ.get("TEST_BIG", "40000000"))))
+    copy(here, big)
+    began, got = time.time(), []
+
+    def again():
+        nonlocal got
+        got = got or paste(there)
+        return got
+
+    until("a large one", again, 100)
+    assert content(got[0]) == content(big)
+    print(f"ok  a large one is there {time.time() - began:.0f} s after the first try")
+
+    stop(a)
+    time.sleep(3)
+    assert os.path.exists(got[0]), "gone too early"
+    until("the folder is emptied", lambda: not os.listdir(pasted), 90)
+    assert "photos" not in log("host") and "100%" not in log("host")
+    print("ok  the folder is emptied when the client has gone")
+    stop(door)
+
+
 def sound():
     """What plays on a sound server of our own reaches the client's, and silence costs nothing."""
     bus = {"DBUS_SESSION_BUS_ADDRESS": f"unix:path={ROOT}/run/bus"}
@@ -546,15 +649,25 @@ def account():
     until("the right code", lambda: b.poll() is not None and same((1280, 800)), 40)
     assert looked() == before + 1
     a = c
+    bad = sign(me, "wrong one", port=relay("127.0.0.5"))
+    until("a wrong password after a code", lambda: bad.poll() is not None)
+    c = sign(me, "right one", size=(1024, 768), port=relay("127.0.0.5"))
+    until("the same address is not asked again", lambda: a.poll() is not None and same((1024, 768)), 40)
+    assert log("host").count("Code needed") == 1
+    a = c
+    subprocess.run([BIN, "session", "code", "--remember", "0"], env=env, check=True, stdout=subprocess.DEVNULL)
+    c = sign(me, "right one", port=relay("127.0.0.5"))
+    until("but is when that is off", lambda: log("host").count("Code needed") == 2, 40)
+    stop(c)
     c = sign(me, "right one", port=relay("127.0.0.6"))
-    until("the page asks again", lambda: log("host").count("Code needed") == 2, 40)
+    until("the page asks again", lambda: log("host").count("Code needed") == 3, 40)
     time.sleep(4)
     for i in range(5):
         enter("000000")
         until(f"wrong code {i + 1}", lambda: wrong() == i + 2)
         time.sleep(1)
     until("five wrong codes end it", lambda: c.poll() is not None, 40)
-    assert a.poll() is None and same((1280, 800)) and now not in log("host")
+    assert a.poll() is None and same((1024, 768)) and now not in log("host")
     subprocess.run([BIN, "session", "code", "--off"], env=env, check=True, stdout=subprocess.DEVNULL)
     print("ok  a code follows the password, once, and before it nothing changes")
     assert "right one" not in log("host") and "wrong one" not in log("host")
@@ -563,7 +676,7 @@ def account():
 
 
 try:
-    {"displays": displays, "sound": sound, "account": account}.get(os.environ.get("ONLY"), main)()
+    {"displays": displays, "sound": sound, "files": files, "account": account}.get(os.environ.get("ONLY"), main)()
     print("All session checks passed.")
 finally:
     for p in reversed(running):

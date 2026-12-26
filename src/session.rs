@@ -831,6 +831,7 @@ impl Host {
     pub fn seat(&self) -> Place {
         let layout = Layout::session(FIRST_SIZE);
         let graphics = Graphics::default();
+        crate::pasted::tidy();
         let clipboard = Clipboard::default();
         let sound = self.sound.then(|| Sound::new(self.udp));
         Place {

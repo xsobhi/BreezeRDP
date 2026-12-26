@@ -66,11 +66,10 @@ enum Step {
 
 impl Page {
     pub fn new(last: Option<u32>) -> Self {
-        let ctx = egui::Context::default();
-        ctx.set_visuals(egui::Visuals::dark());
+        let (ctx, renderer) = painter();
         Self {
             ctx,
-            renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra),
+            renderer,
             list: None,
             pictures: Vec::new(),
             all: false,
@@ -279,31 +278,16 @@ impl Page {
                 *pos = (pos.to_vec2() / ratio).to_pos2();
             }
         }
-        let size = vec2(width as f32, height as f32) / ratio;
-        self.ctx.set_pixels_per_point(ratio);
         let ctx = self.ctx.clone();
         let mut chosen = None;
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-            events,
-            ..Default::default()
-        };
-        let out = ctx.run_ui(input, |ui| {
+        let out = run(&ctx, (width, height), ratio, events, |ui| {
             if self.asking.is_some() {
                 self.keypad(ui);
             } else {
                 chosen = self.cards(ui).or(chosen);
             }
         });
-        let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
-        let [r, g, b, _] = BACK.to_array();
-        let mut pixels = vec![[b, g, r, 255]; width * height];
-        self.renderer.render(
-            &mut BufferMutRef::new(&mut pixels, width, height),
-            &primitives,
-            &out.textures_delta,
-            out.pixels_per_point,
-        );
+        let pixels = pixels(&ctx, &mut self.renderer, (width, height), out);
         let pixels = pixels.into_iter().map(u32::from_le_bytes).collect();
         (Some(pixels), chosen)
     }
@@ -542,6 +526,70 @@ impl Page {
             line(60., 14., TEXT, found.title.clone());
         }
     }
+}
+
+pub fn painter() -> (egui::Context, EguiSoftwareRender) {
+    let ctx = egui::Context::default();
+    ctx.set_visuals(egui::Visuals::dark());
+    (ctx, EguiSoftwareRender::new(ColorFieldOrder::Bgra))
+}
+
+fn run(
+    ctx: &egui::Context,
+    (width, height): (usize, usize),
+    ratio: f32,
+    events: Vec<egui::Event>,
+    show: impl FnMut(&mut Ui),
+) -> egui::FullOutput {
+    let size = vec2(width as f32, height as f32) / ratio;
+    ctx.set_pixels_per_point(ratio);
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+        events,
+        ..Default::default()
+    };
+    ctx.run_ui(input, show)
+}
+
+/// Blue, green, red and nothing.
+fn pixels(
+    ctx: &egui::Context,
+    renderer: &mut EguiSoftwareRender,
+    (width, height): (usize, usize),
+    out: egui::FullOutput,
+) -> Vec<[u8; 4]> {
+    let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+    let [r, g, b, _] = BACK.to_array();
+    let mut pixels = vec![[b, g, r, 255]; width * height];
+    renderer.render(
+        &mut BufferMutRef::new(&mut pixels, width, height),
+        &primitives,
+        &out.textures_delta,
+        out.pixels_per_point,
+    );
+    pixels
+}
+
+/// Two lines in the look of the page, for a window of their own.
+pub fn paint(
+    ctx: &egui::Context,
+    renderer: &mut EguiSoftwareRender,
+    size: (usize, usize),
+    ratio: f32,
+    [first, second]: &[String; 2],
+) -> Vec<[u8; 4]> {
+    let out = run(ctx, size, ratio, Vec::new(), |ui| {
+        let area = ui.max_rect();
+        let line = Stroke::new(1_f32, BLUE);
+        ui.painter().rect_filled(area, 0., CARD);
+        ui.painter().rect_stroke(area, 0., line, StrokeKind::Inside);
+        for (y, size, color, text) in [(24., 16., TEXT, first), (47., 13., DIM, second)] {
+            let (at, font) = (pos2(16., y), FontId::proportional(size));
+            ui.painter()
+                .text(at, Align2::LEFT_CENTER, text, font, color);
+        }
+    });
+    pixels(ctx, renderer, size, out)
 }
 
 fn frame(ui: &Ui, place: Rect, chosen: bool, hovered: bool) {
