@@ -426,7 +426,7 @@ def files():
     for i in range(1000):
         open(f"{many}/{i}", "w").close()
     noticed = lambda: bytes((88, 160, 255)) * 200 in host()[1]
-    assert not noticed()
+    until("the window about the large one closes", lambda: not noticed(), 40)
     copy(there, many)
     assert noticed() and not paste(here)
     until("the window about too many files closes", lambda: not noticed())

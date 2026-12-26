@@ -75,3 +75,49 @@ The Linux desktop test in `tests/desktop.sh` starts two Xvfb servers. A fixture 
 In an X11 session identified by `XDG_SESSION_TYPE=x11`, BreezeRDP requests each image at the current capture rate. This avoids continuously capturing the root window while the encoder is waiting for network capacity. Wayland keeps a single capture stream open to avoid repeated portal requests.
 
 For a separate local display check, run `breezerdp check --roundtrip` from an unlocked desktop. It captures the actual primary monitor, connects a temporary local viewer with input disabled, waits for decoded updates covering every pixel, prints aggregate counts and closes. No files are recorded. The displayed time includes connection setup and first-frame pacing.
+
+## The Linux host beside xrdp
+
+Both on the same computer (4 cores of an ARM server, in use by other programs), one after the other, with FreeRDP 3 as the client of both at 1600×900. xrdp is version 0.9.24 with xorgxrdp 0.9.19, as Ubuntu 24.04 has it, with its own settings except for addresses, folders and the sign-in. The desktop has a terminal and a Chromium window. The line is simulated with `tc netem`. Two runs each, both given. Bytes are what the host sent.
+
+| Line | | BreezeRDP | xrdp |
+| --- | --- | ---: | ---: |
+| 600 kbit/s, 150 ms round trip ±15 each way, 1.7% loss | first exact picture | 4.9 / 4.7 s | 5.0 / 6.0 s |
+| | key to picture, median | 175 / 186 ms | 198 / 190 ms |
+| | 40 scroll steps, exact after the last one | 2.5 / 1.7 s, 225 / 275 kB | 11.0 / 3.9 s, 3993 / 4248 kB |
+| | photo recognisable | 0.8 / 0.8 s | 9.8 / 10.1 s |
+| | photo exact | 15.1 / 14.4 s | 11.3 / 11.3 s |
+| | video 640×360, pictures a second | 8.3 / 9.1 | 0.9 / 2.1 |
+| 512 kbit/s, 100 ms | first exact picture | 3.8 / 3.8 s | 4.4 / 4.4 s |
+| | key to picture, median | 117 / 171 ms | 130 / 127 ms |
+| | 40 scroll steps, exact after the last one | 1.8 / 3.2 s, 303 / 252 kB | 21.1 / 21.0 s, 2504 / 2085 kB |
+| | photo recognisable | 0.6 / 1.2 s | – / 11.6 s |
+| | photo exact | 14.5 / 16.9 s | – / 12.7 s |
+| | video, pictures a second | 10.2 / 5.9 | 1.3 / 1.4 |
+| 2 Mbit/s, 150 ms, 1% loss | first exact picture | 4.1 / 5.9 s | 3.2 / 3.3 s |
+| | key to picture, median | 170 / 185 ms | 172 / 178 ms |
+| | 40 scroll steps, exact after the last one | 0.7 / 1.4 s, 359 / 345 kB | 3.6 / 2.5 s, 810 / 990 kB |
+| | photo recognisable | 0.5 / 0.7 s | 3.5 / 6.9 s |
+| | photo exact | 6.7 / 11.9 s | 3.9 / 7.7 s |
+| | video, pictures a second | 9.0 / 10.3 | 3.6 / 3.0 |
+| 20 Mbit/s, 30 ms | first exact picture | 1.3 / 1.7 s | 1.5 / 0.8 s |
+| | key to picture, median | 75 / 49 ms | 95 / 48 ms |
+| | 40 scroll steps, exact after the last one | 1.2 / 0.3 s, 258 / 307 kB | 0.8 / 1.2 s, 10301 / 10293 kB |
+| | photo recognisable | 0.6 / 0.5 s | 0.6 / 0.8 s |
+| | photo exact | 4.9 / 3.6 s | 0.6 / 0.8 s |
+| | video, pictures a second | 11.9 / 9.2 | 19.9 / 20.1 |
+
+What it shows: scrolling, photos and video are much quicker on slow lines. Keys are not. A photo becomes exact later than with xrdp on every line, because a rough one is sent first, and at 2 Mbit/s the first picture is later too. On a fast line xrdp shows more pictures of a video a second. Its missing photo value is a run in which the page did not change. FreeRDP as used here has no H.264, so these videos went out as pictures. Scrolling was done with the arrow key.
+
+## H.264 for a video on the Linux host
+
+The BreezeRDP viewer with an H.264 decoder built in for the test, 640×360 at 25 pictures a second beside a terminal, 600 kbit/s, 100 ms round trip, 1.5% loss. Two runs each of 20 s, taken in turns.
+
+| | as pictures | H.264 (OpenH264 2.4.1) |
+| --- | ---: | ---: |
+| pictures a second | 8.2 / 14.4 | 22.1 / 23.1 |
+| kB a second | 35 / 66 | 45 / 51 |
+| processor of the host, one core | 11 / 19% | 10 / 11% |
+| key to picture, median | 279 / 316 ms | 232 / 272 ms |
+
+The differences between runs come from other programs on this computer.
