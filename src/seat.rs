@@ -237,13 +237,14 @@ impl Seat {
                         eprintln!("Display :{number}, where the client was, does not answer");
                         state.goal
                     }
+                    Goal::Only if found.is_empty() || finder.waits() => state.goal,
                     _ => std::mem::replace(&mut state.goal, Goal::Choose),
                 }
             };
             let at = match goal {
                 Goal::Return(number, _) => found.iter().find(|f| f.number == number),
-                Goal::Only => only(&found),
-                Goal::Choose => None,
+                Goal::Only if !finder.waits() => only(&found),
+                _ => None,
             }
             .map(|f| f.number);
             self.page.lock().unwrap().set(found);
@@ -252,8 +253,8 @@ impl Seat {
             }
             self.wake.set();
             std::thread::sleep(match goal {
-                Goal::Return(..) => LOOK / 5,
-                _ => LOOK,
+                Goal::Choose => LOOK,
+                _ => LOOK / 5,
             });
         }
     }

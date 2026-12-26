@@ -119,6 +119,7 @@ def main():
     for _ in range(2):
         a = client(password, "/gfx", f"/cache:persist-file:{ROOT}/tiles")
         until("exact pixels, with a kept cache", lambda: same((1280, 800)), 40)
+        time.sleep(2)  # a tile is kept when it was quiet for a second
         out = subprocess.run(["ss", "-tinH", f"sport = :{PORT}"], capture_output=True, text=True).stdout
         took.append(sum(map(int, re.findall(r"bytes_acked:(\d+)", out))))
         stop(a)
@@ -185,7 +186,7 @@ def displays():
     ).stdout
     password = re.search(r"only now: (\S+)", made)[1]
     start("Xvfb", VIEW, "-screen", "0", "2560x1600x24", "-nolisten", "tcp", "-noreset", log="view")
-    start(BIN, "session", "desktop", "--", *DESKTOP, log="desktop")
+    desktop = start(BIN, "session", "desktop", "--", *DESKTOP, log="desktop")
     until("the desktop starts", lambda: os.path.exists(ROOT + "/run/breezerdp/display"))
     ours = open(ROOT + "/run/breezerdp/display").read()
 
@@ -331,7 +332,12 @@ else:
     print("ok  a display that closes leads back to the page")
     stop(a)
 
+    # Also if it is too busy to answer the first look.
+    server = int(subprocess.run(["pgrep", "-P", str(desktop.pid), "Xvfb"], capture_output=True, text=True, check=True).stdout)
+    os.kill(server, signal.SIGSTOP)
     a = client(password, "/gfx", size=(1200, 800))
+    until("the only desktop is missed", lambda: f"Display {ours} does not answer" in log("host"))
+    os.kill(server, signal.SIGCONT)
     until("the only desktop opens at once", lambda: same((1200, 800)), 40)
     assert f"At display {ours}" in log("host")
     print("ok  no page when there is one desktop")

@@ -3,7 +3,7 @@
 use crate::x11;
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
@@ -156,6 +156,8 @@ fn open(number: u32, files: &[PathBuf]) -> Result<(RustConnection, Vec<u8>)> {
 }
 
 type Seen = (Found, Vec<u8>);
+/// From which display, and what if it can be opened.
+type Answer = (u32, Option<Seen>);
 
 fn look(number: u32, own: bool, server: Option<Server>, folder: &Path) -> Result<Seen> {
     let mut files = Vec::new();
@@ -193,19 +195,32 @@ pub fn own(folder: &Path) -> Option<u32> {
 }
 
 /// Looks for displays again and again.
-#[derive(Default)]
 pub struct Finder {
-    /// Servers that did not answer yet. Asking again would only pile up.
-    waiting: BTreeMap<u32, std::thread::JoinHandle<()>>,
+    /// Servers that did not answer yet. Asking again would only pile up, and
+    /// what they say in the end counts for the next look.
+    waiting: BTreeSet<u32>,
+    answers: (mpsc::Sender<Answer>, mpsc::Receiver<Answer>),
+}
+
+impl Default for Finder {
+    fn default() -> Self {
+        Self {
+            waiting: BTreeSet::new(),
+            answers: mpsc::channel(),
+        }
+    }
 }
 
 impl Finder {
+    /// Whether the last look missed a display that is there.
+    pub fn waits(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// All displays that open, and a file with their cookies next to ours.
     pub fn find(&mut self, folder: &Path) -> Result<Vec<Found>> {
         let own = own(folder);
         let mut servers = servers();
-        self.waiting.retain(|_, thread| !thread.is_finished());
-        let (tx, rx) = mpsc::channel();
         // SAFETY: geteuid only reads.
         let me = unsafe { libc::geteuid() };
         for entry in fs::read_dir(SOCKETS).into_iter().flatten().flatten() {
@@ -216,26 +231,29 @@ impl Finder {
             let (Some(number), Ok(info)) = (number, fs::symlink_metadata(entry.path())) else {
                 continue;
             };
-            if !info.file_type().is_socket()
-                || info.uid() != me
-                || self.waiting.contains_key(&number)
-            {
+            if !info.file_type().is_socket() || info.uid() != me || self.waiting.contains(&number) {
                 continue;
             }
-            let (tx, server) = (tx.clone(), servers.remove(&number));
+            let (tx, server) = (self.answers.0.clone(), servers.remove(&number));
             let folder = folder.to_owned();
-            let thread = std::thread::spawn(move || {
-                if let Ok(seen) = look(number, own == Some(number), server, &folder) {
-                    let _ = tx.send(seen);
-                }
+            std::thread::spawn(move || {
+                let seen = look(number, own == Some(number), server, &folder);
+                let _ = tx.send((number, seen.ok()));
             });
-            self.waiting.insert(number, thread);
+            self.waiting.insert(number);
         }
-        drop(tx);
         let end = Instant::now() + PATIENCE;
         let mut seen: Vec<Seen> = Vec::new();
-        while let Ok(one) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-            seen.push(one);
+        while !self.waiting.is_empty() {
+            let left = end.saturating_duration_since(Instant::now());
+            let Ok((number, one)) = self.answers.1.recv_timeout(left) else {
+                for number in &self.waiting {
+                    eprintln!("Display :{number} does not answer");
+                }
+                break;
+            };
+            self.waiting.remove(&number);
+            seen.extend(one);
         }
         seen.sort_by_key(|(found, _)| found.number);
         let known: Vec<u8> = seen
