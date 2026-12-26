@@ -721,6 +721,11 @@ impl Desktop {
             let exit = viewer.child.try_wait();
             for line in viewer.output.try_iter() {
                 if let Some(message) = line.strip_prefix("Error: ") {
+                    // A saved password may be out of date.
+                    if message.starts_with(client::WRONG) {
+                        self.page = Page::Password;
+                        self.focus = true;
+                    }
                     self.error = message.to_string();
                 } else if line.starts_with(meter::TOLD) {
                     self.used = line;

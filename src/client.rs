@@ -81,6 +81,9 @@ impl Options {
     }
 }
 
+/// The start window asks for the password again after this one.
+pub const WRONG: &str = "Wrong user name or password.";
+
 fn first_size(profile: Profile, window: Option<(usize, usize)>) -> conn::DesktopSize {
     #[cfg(windows)]
     let window = window.or_else(crate::native::work_area);
@@ -337,9 +340,7 @@ fn logon_error(error: ConnectorError, nla: bool) -> anyhow::Error {
     let words = match error.kind() {
         // NTSTATUS values from the server, MS-ERREF 2.3.1.
         ConnectorErrorKind::Credssp(e) => match e.nstatus.as_ref().map(|s| s.0) {
-            Some(0xC000_006D | 0xC000_006A | 0xC000_0064 | 0x8009_030C) => {
-                "Wrong user name or password."
-            }
+            Some(0xC000_006D | 0xC000_006A | 0xC000_0064 | 0x8009_030C) => WRONG,
             Some(0xC000_006E | 0xC000_015B | 0xC000_006F | 0xC000_0070) => {
                 "The computer does not allow this account to sign in remotely."
             }
