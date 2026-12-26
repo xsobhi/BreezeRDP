@@ -353,3 +353,34 @@ fn letters_on_any_accent_colour_can_be_read() {
         assert!(a.max(b) / a.min(b) >= 4.5, "{fill:?}");
     }
 }
+
+#[test]
+fn enter_in_a_text_box_connects() {
+    let ctx = egui::Context::default();
+    look::style(&ctx);
+    let mut app = Desktop::default();
+    app.target.host = "desk.example".into();
+    let mut draw = |events: Vec<egui::Event>| {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(window::WIDTH, 300.));
+        let input = egui::RawInput {
+            screen_rect: Some(area),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.draw(ui));
+        app.page
+    };
+    let enter = |pressed| egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    // The computer has the keyboard. Without a password it is asked for.
+    draw(vec![]);
+    assert_eq!(draw(vec![]), Page::Main);
+    assert_eq!(draw(vec![enter(true)]), Page::Password);
+    // The same Enter must not press "OK" there as well.
+    assert_eq!(draw(vec![enter(false)]), Page::Password);
+}

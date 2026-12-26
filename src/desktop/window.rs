@@ -72,6 +72,15 @@ impl Desktop {
                     });
                 })
             });
+        // After the text boxes, which let go of the keyboard at Enter.
+        if !busy && self.enter(ui) {
+            match self.page {
+                Page::Main => self.act(Self::go),
+                Page::Password => self.act(Self::connect),
+                Page::Share => self.act(Self::share),
+                Page::Saved | Page::Help => self.turn(Page::Main),
+            }
+        }
         let (band, foot) = (band.response.rect, foot.response.rect);
         ui.painter().hline(band.x_range(), band.bottom(), edge);
         ui.painter().hline(foot.x_range(), foot.top(), edge);
@@ -287,25 +296,26 @@ impl Desktop {
     /// The buttons, from the right.
     fn foot(&mut self, ui: &mut Ui) {
         const W: f32 = 96.;
-        let enter = self.enter(ui);
-        let result = if self.question.is_some() {
+        if self.question.is_some() {
             let cancel = look::button(ui, "Cancel", W).clicked();
             let trust = look::accented(ui, "Trust this computer", W).clicked();
             match self.question.take_if(|_| cancel || trust) {
-                Some(question) if trust => self.trust(&question),
+                Some(question) if trust => {
+                    if let Err(e) = self.trust(&question) {
+                        self.error = format!("{e:#}");
+                    }
+                }
                 Some(_) => {
                     self.secret.zeroize();
                     self.info = "Not connected. The password was not sent.".into();
-                    Ok(())
                 }
-                None => Ok(()),
+                None => {}
             }
         } else if let Some(active) = &mut self.sharing {
             if !active.stopping && look::accented(ui, "Stop sharing", W).clicked() {
                 active.stopping = true;
                 active.control.stop();
             }
-            Ok(())
         } else if self.viewer.is_some() || self.check.is_some() {
             let running = self.info == "Desktop ready";
             let label = if running { "Disconnect" } else { "Cancel" };
@@ -314,7 +324,6 @@ impl Desktop {
                 self.check = None;
                 self.info = format!("Viewer closed. {}", self.used);
             }
-            Ok(())
         } else {
             match self.page {
                 Page::Main => {
@@ -324,7 +333,9 @@ impl Desktop {
                     if help {
                         self.turn(Page::Help);
                     }
-                    self.act(go || enter, Self::go)
+                    if go {
+                        self.act(Self::go);
+                    }
                 }
                 Page::Password => {
                     let back = look::button(ui, "Cancel", W).clicked();
@@ -333,7 +344,9 @@ impl Desktop {
                         self.keep = false;
                         self.turn(Page::Main);
                     }
-                    self.act(go || enter && !back, Self::connect)
+                    if go {
+                        self.act(Self::connect);
+                    }
                 }
                 Page::Share => {
                     let back = look::button(ui, "Cancel", W).clicked();
@@ -341,28 +354,25 @@ impl Desktop {
                     if back {
                         self.turn(Page::Main);
                     }
-                    self.act(go || enter && !back, Self::share)
+                    if go {
+                        self.act(Self::share);
+                    }
                 }
                 Page::Saved | Page::Help => {
-                    if look::accented(ui, "Back", W).clicked() || enter {
+                    if look::accented(ui, "Back", W).clicked() {
                         self.turn(Page::Main);
                     }
-                    Ok(())
                 }
             }
-        };
-        if let Err(e) = result {
-            self.error = format!("{e:#}");
         }
     }
 
-    fn act(&mut self, now: bool, what: fn(&mut Self) -> Result<()>) -> Result<()> {
-        if !now {
-            return Ok(());
-        }
+    fn act(&mut self, what: fn(&mut Self) -> Result<()>) {
         self.info.clear();
         self.error.clear();
-        what(self)
+        if let Err(e) = what(self) {
+            self.error = format!("{e:#}");
+        }
     }
 
     fn toggle(&mut self, ui: &mut Ui) {
