@@ -144,7 +144,7 @@ impl PersistentCacheStore for Pictures {
 }
 
 #[cfg(not(windows))]
-mod seal {
+pub mod seal {
     use anyhow::{Result, bail};
     pub fn close(_: &[u8]) -> Result<Vec<u8>> {
         bail!("Pictures are only kept on Windows")
@@ -155,7 +155,7 @@ mod seal {
 }
 
 #[cfg(windows)]
-mod seal {
+pub mod seal {
     use anyhow::{Result, ensure};
     use std::{io::Error, ptr::null};
 

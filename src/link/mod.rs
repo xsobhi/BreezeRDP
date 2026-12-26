@@ -1,0 +1,46 @@
+//! Link: a computer without open ports, and a session that outlives a change
+//! of network. The bytes of any RDP server go over one end-to-end encrypted
+//! connection, directly where both routers allow it, and otherwise through our
+//! own meeting server, which cannot read them.
+//!
+//! `carry`, `resume`: a session goes on over a new connection where it stopped.
+//! `net`, `names`, `floor`: the way there, with nobody else's servers.
+//! `dial`, `way`: the viewer's end. `gate`, `hello`, `home`: the far end.
+//! `keys`, `pass`, `list`, `pair`: who may come in.
+mod carry;
+mod dial;
+mod floor;
+mod gate;
+mod hello;
+mod home;
+mod keys;
+mod list;
+mod names;
+mod net;
+mod pair;
+mod pass;
+mod resume;
+mod target;
+mod way;
+
+#[cfg(test)]
+mod tests;
+
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+
+const ALPN: &[u8] = b"breeze-link/1";
+
+/// Settings, keys and lists of this user on this computer.
+pub fn folder() -> Result<PathBuf> {
+    Ok(crate::trust::local_folder()?.join("link"))
+}
+
+fn now() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |s| s.as_secs())
+}
+
+fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
+    bytes.try_into().ok().context("Wrong length")
+}

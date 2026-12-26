@@ -21,6 +21,7 @@ mod host;
 mod input;
 mod late;
 mod layout;
+mod link;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod monitors;
 #[cfg(any(windows, test))]

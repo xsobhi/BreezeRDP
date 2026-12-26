@@ -8,6 +8,8 @@ description = "Remote desktop host and viewer for interactive work on limited li
 [features]
 default = ["wgc"]
 wgc = ["xcap/wgc"]
+# Tests of Link in network namespaces trust a certificate made there.
+lab = []
 
 [dependencies]
 anyhow = "1"
@@ -47,6 +49,15 @@ xcap = "0.11"
 
 rand = "0.9"
 
+# Link. Pinned: noq is iroh's own copy of quinn, and they change together.
+data-encoding = "2"
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+iroh-base = "=1.7.0"
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+n0-error = "1"
+noq-proto = { version = "=1.7.0", default-features = false }
+socket2 = { version = "0.6", features = ["all"] }
+
 [target.'cfg(windows)'.dependencies]
 ironrdp-egfx-native = "0.3"
 ironrdp-rdpsnd-native = "0.10"
@@ -55,6 +66,7 @@ ironrdp-rdpsnd-native = "0.10"
 ironrdp-cliprdr-native = "0.10"
 
 [dev-dependencies]
+iroh-relay = { version = "=1.7.0", features = ["server"] }
 ironrdp-server = { version = "0.15", default-features = false, features = ["egfx"] }
 ironrdp-graphics = "0.12"
 ironrdp-svc = "0.11"
