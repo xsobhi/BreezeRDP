@@ -1409,6 +1409,9 @@ impl Desktop {
 
 fn style(ctx: &egui::Context) {
     ctx.set_visuals(egui::Visuals::light());
+    // Windows takes a click however long the button was down, also when the
+    // computer hangs between the two.
+    ctx.options_mut(|o| o.input_options.max_click_duration = f64::INFINITY);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = vec2(10., 6.);
         s.visuals.override_text_color = Some(INK);
@@ -1656,5 +1659,35 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_slow_click_counts() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let at = egui::pos2(20., 20.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut clicked = false;
+        for (time, event) in [
+            (1., egui::Event::PointerMoved(at)),
+            (1.1, button(true)),
+            (4., button(false)),
+        ] {
+            let input = egui::RawInput {
+                time: Some(time),
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(80., 40.));
+                clicked |= ui.put(area, egui::Button::new("Forget")).clicked();
+            });
+        }
+        assert!(clicked);
     }
 }
