@@ -129,7 +129,7 @@ pub fn h264() -> Option<Box<dyn H264Decoder>> {
     }
     #[cfg(all(test, not(windows)))]
     if std::env::var("BREEZE_BLIND").is_ok() {
-        return Some(Box::new(crate::game::tests::far::Blind));
+        return Some(Box::new(crate::game::tests::blind::Blind));
     }
     None
 }
@@ -261,6 +261,11 @@ fn config(opts: Options) -> Result<conn::Config> {
     })
 }
 
+/// Every so often one picture held back is confirmed; Windows then sends one more.
+/// Measured on Windows 11: without any confirmation it stops drawing the desktop
+/// after 104 s and ends the session 171 s later.
+pub(crate) const BREATH: Duration = Duration::from_secs(20);
+
 /// Whether a packet ends with RDPGFX_FRAME_ACKNOWLEDGE_PDU (MS-RDPEGFX 2.2.2.13).
 fn says_drawn(packet: &[u8]) -> bool {
     (packet.last_chunk::<20>()).is_some_and(|pdu| pdu[..8] == [13, 0, 0, 0, 20, 0, 0, 0])
@@ -302,7 +307,8 @@ pub struct Session {
     /// Answers on their way out over UDP.
     replies: Vec<TunnelMessage>,
     /// "This picture is drawn", kept back so that the server draws no more.
-    held: Option<Vec<Vec<u8>>>,
+    /// Since when nothing was confirmed, and what waits over TCP.
+    pub(crate) held: Option<(Instant, Vec<Vec<u8>>)>,
     silence: Silence,
     input: Database,
     late: Late,
@@ -868,16 +874,17 @@ impl Session {
         let hold = self.held.is_some();
         let due = |m: &mut TunnelMessage| !(hold && says_drawn(&m.data));
         let replies: Vec<_> = self.replies.extract_if(.., due).collect();
-        if replies.is_empty() {
-            return Ok(());
-        }
-        let sender = self.udp.sender();
-        let sender = sender.ok_or_else(|| udp::Lost("closed".into()))?;
         for message in replies {
-            let sent = sender.send_message(message).await;
-            sent.map_err(|e| udp::Lost(format!("send: {e}")))?;
+            self.reply(message).await?;
         }
         Ok(())
+    }
+
+    async fn reply(&mut self, message: TunnelMessage) -> Result<()> {
+        let sender = self.udp.sender();
+        let sender = sender.ok_or_else(|| udp::Lost("closed".into()))?;
+        let sent = sender.send_message(message).await;
+        Ok(sent.map_err(|e| udp::Lost(format!("send: {e}")))?)
     }
 
     // Channels the server moved to UDP must be answered there.
@@ -902,7 +909,7 @@ impl Session {
         for output in outputs {
             match output {
                 ActiveStageOutput::ResponseFrame(data) => {
-                    if let Some(held) = self.held.as_mut().filter(|_| says_drawn(&data)) {
+                    if let Some((_, held)) = self.held.as_mut().filter(|_| says_drawn(&data)) {
                         held.push(data);
                         continue;
                     }
@@ -968,8 +975,25 @@ impl Session {
         Ok(())
     }
 
+    /// Confirms the oldest picture held back, when it is time, see `BREATH`.
+    async fn breathe(&mut self) -> Result<()> {
+        let due = |held: &&mut (Instant, _)| held.0.elapsed() > BREATH;
+        let Some((since, held)) = self.held.as_mut().filter(due) else {
+            return Ok(());
+        };
+        *since = Instant::now();
+        if !held.is_empty() {
+            self.socket.write_all(&held.remove(0)).await?;
+        } else if let Some(at) = self.replies.iter().position(|m| says_drawn(&m.data)) {
+            let message = self.replies.remove(at);
+            self.reply(message).await?;
+        }
+        Ok(())
+    }
+
     /// Call it often. Fails when UDP carries the desktop and went silent.
     pub async fn watch(&mut self) -> Result<()> {
+        self.breathe().await?;
         if !self.over_udp() || !self.refresh {
             return Ok(());
         }
@@ -1082,13 +1106,14 @@ impl Session {
         Ok(())
     }
 
-    /// The same for a server that must go on drawing: it only sends nothing, as
-    /// long as its last pictures are not confirmed.
+    /// The same for a server that must go on drawing: it sends one picture
+    /// every 20 s, as long as its last ones are not confirmed. Needs `watch`.
     pub async fn hold(&mut self, hold: bool) -> Result<()> {
         if hold {
-            self.held.get_or_insert_default();
+            self.held
+                .get_or_insert_with(|| (Instant::now(), Vec::new()));
         } else {
-            for packet in self.held.take().unwrap_or_default() {
+            for packet in self.held.take().into_iter().flat_map(|(_, held)| held) {
                 self.socket.write_all(&packet).await?;
             }
             self.send_replies().await?;

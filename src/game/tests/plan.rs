@@ -3,13 +3,41 @@
 //! - `run` a command in Windows' Run box, `keys` 5b+26 (scan codes, all at once),
 //! - `quiet hold` does not confirm Windows' own pictures, `quiet stop` asks it to
 //!   send none, `quiet no` ends both,
-//! - `size` 1280x720, `game` on or off, `end`.
-use crate::{client::Session, monitors::Want};
+//! - `size` 1280x720, `game` on or off, `end`,
+//! - `cut 0` loses the connection and signs in again, `cut 20` takes nothing from
+//!   the line for 20 s; `far` does these itself.
+use crate::{
+    Profile, auth,
+    client::{self, Session},
+    monitors::Want,
+};
 use ironrdp_input::{Operation, Scancode};
+use ironrdp_session::image::DecodedImage;
+use std::env::var;
 
 pub fn size(text: &str) -> (usize, usize) {
     let (width, height) = text.split_once('x').unwrap();
     (width.parse().unwrap(), height.parse().unwrap())
+}
+
+/// What the five lines and the variables say.
+pub fn login(file: &str) -> client::Options {
+    let mut lines = file.lines().map(str::to_owned);
+    let mut next = || lines.next().expect("five lines");
+    client::Options {
+        host: next(),
+        port: next().parse().unwrap(),
+        user: next(),
+        domain: None,
+        password: next(),
+        pin: Some(auth::parse_pin(&next()).unwrap()),
+        profile: Profile::Native,
+        size: Some(size(&var("BREEZE_SIZE").unwrap_or("1920x1080".into()))),
+        udp: var("BREEZE_UDP").is_ok(),
+        clipboard: false,
+        sound: var("BREEZE_SOUND").is_ok(),
+        pictures: false,
+    }
 }
 
 /// Of the plan, one thing at a time.
@@ -28,6 +56,16 @@ pub fn steps(plan: &str) -> Vec<(f64, String, String)> {
         }
     }
     steps
+}
+
+/// The first pictures as they came, and the desktop at the end.
+pub fn save(folder: &str, image: &DecodedImage, film: &[u8]) {
+    std::fs::write(format!("{folder}/film.video"), film).unwrap();
+    let (width, height) = (image.width().into(), image.height().into());
+    xcap::image::RgbaImage::from_raw(width, height, image.data().to_vec())
+        .unwrap()
+        .save(format!("{folder}/desktop.png"))
+        .unwrap();
 }
 
 pub async fn perform(session: &mut Session, what: &str, with: &str) {

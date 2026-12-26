@@ -7,7 +7,7 @@ use crate::{
     flow,
     game::{
         numbers::{Numbers, percent},
-        tests::{far::login, flight::Flight},
+        tests::{flight::Flight, plan::login},
         trace::{Step, say, total},
         win::{pane::WATCH, pattern::Reader},
     },

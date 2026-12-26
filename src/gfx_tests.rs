@@ -356,10 +356,18 @@ async fn scenario(line: Line) -> Result<()> {
         let drawn = || desktop.drawn.load(Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(100)).await;
         ensure!(drawn() == 0, "{} confirmed", drawn());
-        session.hold(false).await?;
+        if line == Line::Silent {
+            session.hold(false).await?;
+        }
+        // Not for ever: Windows would end the session.
+        if let Some((since, _)) = &mut session.held {
+            *since -= client::BREATH;
+        }
         while drawn() == 0 {
+            session.watch().await?;
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        session.hold(false).await?;
         if line == Line::Cut {
             cut.store(true, Ordering::Relaxed);
             let lost = loop {
