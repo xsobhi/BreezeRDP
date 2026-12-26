@@ -2,8 +2,8 @@
 //! nobody has a screen. Windows makes the window there, but never brings it to the
 //! front, accepts no input for it, and has no swap chain. So with `ALONE` it counts
 //! as in front, the messages of a keyboard and a mouse are sent to it by hand, and
-//! the finished picture goes to a texture. Only its last step is not run here:
-//! `window` has that, by hand on a desktop.
+//! the finished picture goes to a texture. In a session that has a desktop
+//! `BREEZE_DESKTOP` takes all that away: then the window itself has to do it.
 use super::way::HEARD;
 use crate::{
     client,
@@ -25,12 +25,16 @@ use windows::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+fn desktop() -> bool {
+    std::env::var_os("BREEZE_DESKTOP").is_some()
+}
+
 /// The viewer until its window is closed. On a thread of its own, as in the program.
 pub async fn open(options: client::Options) -> anyhow::Result<()> {
     let here = Handle::current();
     let viewer = move || {
         native::GAME.set(true);
-        native::ALONE.store(true, Relaxed);
+        native::ALONE.store(!desktop(), Relaxed);
         here.block_on(Box::pin(viewer::open(options, true, false, true)))
     };
     tokio::task::spawn_blocking(viewer).await.unwrap()
@@ -90,6 +94,10 @@ async fn the_whole_viewer_without_a_screen() {
             down: false,
         };
         let arrived = until(5, || heard(up));
+        if desktop() {
+            // For whoever looks at that desktop.
+            sleep(Duration::from_secs(8));
+        }
         post(WM_CLOSE, 0, 0);
         (shown, arrived)
     });
