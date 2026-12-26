@@ -1,6 +1,6 @@
 //! `breezerdp link ...`: the far computer's settings, for a person.
 use super::{
-    folder, gate, keys, list, now,
+    computer_name, folder, gate, keys, known, list, now,
     pair::{self, Link},
     pass::Pass,
     settings::{Settings, load, save, server_line},
@@ -46,6 +46,8 @@ pub enum Command {
         #[arg(required = true)]
         name: Vec<String>,
     },
+    /// Pair this device with a computer: asks for the link that `show` printed there
+    Add,
     /// Let nobody in any more. The devices stay paired
     Off,
     /// Serve in this window until it is closed. `on` does this by itself on Linux
@@ -65,12 +67,6 @@ fn ask_server() -> Result<(String, String, bool)> {
     };
     server_line(&line)
         .context("That is not the line from a meeting server. It looks like https://name/#word")
-}
-
-fn computer_name() -> String {
-    let name = std::env::var("COMPUTERNAME").ok();
-    let name = name.or_else(|| fs::read_to_string("/etc/hostname").ok());
-    list::clean(&name.unwrap_or_else(|| "Computer".into()))
 }
 
 fn running(folder: &Path) -> bool {
@@ -149,6 +145,15 @@ pub fn run(command: Command) -> Result<()> {
                 "There is no device called {name}. See: breezerdp link devices"
             );
             println!("Removed. {name} cannot reach this computer any more.");
+            Ok(())
+        }
+        Command::Add => {
+            println!("Paste the link from the other computer: ");
+            let mut text = String::new();
+            std::io::stdin().read_line(&mut text)?;
+            let rt = tokio::runtime::Runtime::new()?;
+            let (host, name) = rt.block_on(known::add(Link::read(&text)?))?;
+            println!("Added {name}. Connect with: breezerdp connect {host} --user NAME");
             Ok(())
         }
         Command::Run => serve(&folder),

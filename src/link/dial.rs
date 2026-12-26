@@ -23,6 +23,9 @@ use tokio::{
 
 /// Without any connection for this long, the session is lost.
 pub const LOST: Duration = Duration::from_secs(120);
+/// It may be starting, so this one is worth another try later.
+pub const BUSY: &str =
+    "The remote desktop on the other computer does not answer, or too many are open.";
 pub const OK: u8 = 0;
 pub const UNKNOWN: u8 = 1;
 pub const REFUSED: u8 = 2;
@@ -40,7 +43,19 @@ pub enum State {
     Server,
     /// The line is gone, the session is kept.
     Away,
-    Ended,
+}
+
+impl State {
+    pub const ALL: [Self; 4] = [Self::Opening, Self::Direct, Self::Server, Self::Away];
+
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Opening => "Connecting…",
+            Self::Direct => "Connected directly",
+            Self::Server => "Connected through the server",
+            Self::Away => "Back in a moment",
+        }
+    }
 }
 
 /// A paired computer.
@@ -134,9 +149,7 @@ impl Dial<'_> {
                 .session
                 .resume(u64::from_be_bytes(array(&answer[1..9])?))?,
             UNKNOWN => bail!(No("The other computer has ended the session.")),
-            _ => bail!(No(
-                "The remote desktop on the other computer does not answer, or too many are open."
-            )),
+            _ => bail!(No(BUSY)),
         }
         self.far.pass = Pass::read(&array(&answer[9..])?);
         renew(self.far.pass);

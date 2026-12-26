@@ -3,6 +3,11 @@
 use crate::{
     Profile, auth, capture, client,
     host::{self, Control, Status},
+    link::{
+        dial::State,
+        known,
+        pair::{self, Link},
+    },
     monitors, pictures,
     trust::{self, Doubt, Question, Store},
     vault,
@@ -240,6 +245,28 @@ impl Computer {
     }
 }
 
+/// Puts a newly paired computer in the list. What was saved before stays, also
+/// under the same name.
+fn paired(list: &mut Vec<Computer>, host: &str, name: &str) {
+    if list.iter().any(|c| c.host == host) {
+        return;
+    }
+    let names = std::iter::once(name.to_string()).chain((2..).map(|i| format!("{name} {i}")));
+    let free = |n: &String| list.iter().all(|c| c.name != *n);
+    let name = names.into_iter().find(free).unwrap_or_default();
+    list.push(Computer {
+        name,
+        host: host.into(),
+        port: 3389,
+        user: String::new(),
+        profile: Profile::Balanced,
+        apart: false,
+        mute: false,
+        pictures: None,
+        all: false,
+    });
+}
+
 fn load_computers(path: &Path) -> Result<Vec<Computer>> {
     let text = trust::read(path)?;
     Ok(text.lines().filter_map(Computer::parse).collect())
@@ -407,6 +434,9 @@ impl Microsoft {
 }
 
 struct Desktop {
+    /// A pairing link somebody opened or pasted. Nothing happens before a yes.
+    offered: Option<Link>,
+    adding: Option<Receiver<Result<(String, String)>>>,
     target: Target,
     address: String,
     bind_port: String,
@@ -438,6 +468,8 @@ struct Desktop {
 impl Default for Desktop {
     fn default() -> Self {
         Self {
+            offered: None,
+            adding: None,
             target: Target {
                 port: COMPUTER_PORT.into(),
                 ..Default::default()
@@ -487,6 +519,57 @@ impl Profile {
 }
 
 impl Desktop {
+    /// True: the text was a pairing link, or was meant as one.
+    fn offer(&mut self, text: &str) -> bool {
+        if !text.trim().starts_with(pair::START) {
+            return false;
+        }
+        self.target.host.clear();
+        self.info.clear();
+        self.error.clear();
+        match Link::read(text) {
+            Ok(link) => self.offered = Some(link),
+            Err(e) => self.error = e.to_string(),
+        }
+        true
+    }
+
+    fn add(&mut self, link: Link) {
+        let (tx, adding) = mpsc::channel();
+        thread::spawn(move || {
+            let add = || -> Result<(String, String)> {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?;
+                rt.block_on(known::add(link))
+            };
+            let _ = tx.send(add());
+        });
+        self.adding = Some(adding);
+        self.info = "Adding the computer…".into();
+    }
+
+    fn added(&mut self, host: &str, name: &str) -> Result<()> {
+        self.store_computers(|list| paired(list, host, name))?;
+        if let Some(computer) = self.computers.iter().find(|c| c.host == host) {
+            self.choose(computer.clone());
+            self.page = Page::Connect;
+            self.info = format!(
+                "Added {}. Now enter your user name and password on that computer.",
+                self.name
+            );
+        }
+        Ok(())
+    }
+
+    /// What people call this computer. A paired one has a key for an address.
+    fn called(&self, host: &str) -> String {
+        let saved = || self.computers.iter().find(|c| c.host == host);
+        let paired = known::is(host).then(saved).flatten();
+        paired.map_or(host, |c| &c.name).to_string()
+    }
+
     fn connect(&mut self) -> Result<()> {
         self.target.import()?;
         self.target.arguments(self.profile)?;
@@ -642,6 +725,7 @@ impl Desktop {
                 if line == "Desktop ready"
                     || line.starts_with("Reconnecting ")
                     || line.starts_with("Error:")
+                    || State::ALL.iter().any(|s| s.words() == line)
                 {
                     let _ = tx.send(line.chars().take(240).collect());
                 }
@@ -740,6 +824,13 @@ impl Desktop {
     }
 
     fn poll(&mut self) {
+        if let Some(Ok(end)) = self.adding.as_ref().map(Receiver::try_recv) {
+            self.adding = None;
+            self.info.clear();
+            if let Err(e) = end.and_then(|(host, name)| self.added(&host, &name)) {
+                self.error = format!("{e:#}");
+            }
+        }
         if let Some(check) = &self.check
             && let Some(result) = match check.try_recv() {
                 Ok(result) => Some(result),
@@ -966,18 +1057,24 @@ impl Desktop {
                             false,
                         );
                     } else {
+                        let mut shown = self.called(&self.target.host);
                         let edit = field(
                             ui,
                             "Computer",
-                            &mut self.target.host,
+                            &mut shown,
                             if self.target.shared {
                                 "Paste the invitation here"
                             } else {
-                                "Name or IP address"
+                                "Name, IP address or link"
                             },
                             false,
                         );
-                        if edit.changed()
+                        if edit.changed() {
+                            self.target.host = shown;
+                        }
+                        if edit.changed() && self.offer(&self.target.host.clone()) {
+                            // The question comes with the next drawing.
+                        } else if edit.changed()
                             && self.target.host.split_whitespace().count() == 7
                             && self.target.import().is_ok()
                         {
@@ -987,22 +1084,26 @@ impl Desktop {
                     }
                 },
             );
+            // The far computer alone decides where Link leads.
+            let fixed = !sharing && known::is(&self.target.host);
             ui.vertical(|ui| {
-                field(
-                    ui,
-                    "Port",
-                    if sharing {
-                        &mut self.bind_port
-                    } else {
-                        &mut self.target.port
-                    },
-                    if sharing || self.target.shared {
-                        SHARED_PORT
-                    } else {
-                        COMPUTER_PORT
-                    },
-                    false,
-                );
+                ui.add_enabled_ui(!fixed, |ui| {
+                    field(
+                        ui,
+                        "Port",
+                        if sharing {
+                            &mut self.bind_port
+                        } else {
+                            &mut self.target.port
+                        },
+                        if sharing || self.target.shared {
+                            SHARED_PORT
+                        } else {
+                            COMPUTER_PORT
+                        },
+                        false,
+                    );
+                });
             });
         });
         ui.add_space(3.);
@@ -1109,10 +1210,13 @@ impl Desktop {
                 }
             });
             ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut self.target.reconnect,
-                    "Reconnect after a network interruption",
-                );
+                // Link always does.
+                if !known::is(&self.target.host) {
+                    ui.checkbox(
+                        &mut self.target.reconnect,
+                        "Reconnect after a network interruption",
+                    );
+                }
                 if saved {
                     ui.label("Password saved");
                     if ui.button("Forget").clicked() {
@@ -1222,10 +1326,19 @@ impl Desktop {
                 let forgotten = entry.map_or(Ok(()), |entry| {
                     vault::forget(&entry).and(pictures::forget(&entry))
                 });
+                let host = gone.map(|c| c.host.clone()).unwrap_or_default();
                 self.saved = Default::default();
-                result = self
-                    .store_computers(|list| list.retain(|c| c.name != name.trim()))
-                    .and(forgotten);
+                let stored = self.store_computers(|list| list.retain(|c| c.name != name.trim()));
+                // The same computer may be saved twice.
+                let unpaired = if self.computers.iter().all(|c| c.host != host) {
+                    if self.target.host == host && known::is(&host) {
+                        self.target.host.clear();
+                    }
+                    known::forget(&host)
+                } else {
+                    Ok(())
+                };
+                result = stored.and(forgotten).and(unpaired);
             }
         });
         if let Some(computer) = chosen {
@@ -1240,7 +1353,13 @@ impl Desktop {
         let color = if question.is_warning() { RED } else { INK };
         let seen = &question.seen.certificate;
         ui.label(Text::new(question.title()).size(20.).strong().color(color));
-        ui.label(Text::new(&question.address).size(16.).strong());
+        let place = question.address.rsplit_once(':').map_or("", |a| a.0);
+        let place = if known::is(place) {
+            self.called(place)
+        } else {
+            question.address.clone()
+        };
+        ui.label(Text::new(place).size(16.).strong());
         ui.add_space(4.);
         for line in question.explain() {
             ui.label(line);
@@ -1278,8 +1397,43 @@ impl Desktop {
         }
     }
 
+    fn ask_add(&mut self, ui: &mut Ui, link: Link) {
+        ui.label(
+            Text::new("Add this computer?")
+                .size(20.)
+                .strong()
+                .color(INK),
+        );
+        ui.label(Text::new(&link.name).size(16.).strong());
+        ui.add_space(4.);
+        ui.label("Only go on if you made this link yourself, on that computer. After this you reach it from any network, with your user name and password there.");
+        ui.add_space(4.);
+        note(ui, &format!("Meeting server: {}", link.server));
+        let yes = primary(ui, "Add this computer", BLUE);
+        ui.add_space(4.);
+        if button(ui, "Cancel", false, 36.) {
+            self.info = "Not added.".into();
+        } else if yes {
+            self.add(link);
+        } else {
+            self.offered = Some(link);
+        }
+    }
+
     fn card(&mut self, ui: &mut Ui) {
         ui.set_min_width(ui.available_width());
+        if let Some(link) = self.offered.take() {
+            self.ask_add(ui, link);
+            return;
+        }
+        if self.adding.is_some() {
+            ui.label(Text::new(&self.info).size(20.).strong().color(INK));
+            if primary(ui, "Cancel", RED) {
+                self.adding = None;
+                self.info.clear();
+            }
+            return;
+        }
         if let Some(question) = self.question.take() {
             self.ask(ui, question);
             return;
@@ -1332,7 +1486,8 @@ impl Desktop {
                 active.control.stop();
             }
         } else if self.viewer.is_some() || self.check.is_some() {
-            ui.label(Text::new(&self.target.host).size(20.).strong().color(INK));
+            let name = self.called(&self.target.host);
+            ui.label(Text::new(name).size(20.).strong().color(INK));
             ui.label(&self.info);
             if self.check.is_some() && self.check_since.elapsed() > Duration::from_secs(4) {
                 ui.add_space(6.);
@@ -1341,7 +1496,7 @@ impl Desktop {
             }
             if primary(
                 ui,
-                if self.info == "Desktop ready" {
+                if self.info == "Desktop ready" || self.info.starts_with("Connected ") {
                     "Disconnect"
                 } else {
                     "Cancel"
@@ -1375,6 +1530,8 @@ impl Desktop {
         let busy = self.viewer.is_some()
             || self.sharing.is_some()
             || self.check.is_some()
+            || self.offered.is_some()
+            || self.adding.is_some()
             || self.question.is_some();
         if busy {
             self.look_again(ui.ctx());
@@ -1454,7 +1611,7 @@ fn detach_launcher_console() {
     }
 }
 
-pub fn run() -> Result<()> {
+pub fn run(link: Option<String>) -> Result<()> {
     #[cfg(windows)]
     detach_launcher_console();
     let settings = SoftwareBackendAppConfiguration::new()
@@ -1468,6 +1625,11 @@ pub fn run() -> Result<()> {
             Ok(list) => app.computers = list,
             Err(e) => app.error = format!("{e:#}"),
         }
+        if let Some(link) = &link
+            && !app.offer(link)
+        {
+            app.error = "BreezeRDP does not know this kind of link.".into();
+        }
         app
     })
     .map_err(|e| anyhow::anyhow!("{e:?}"))
@@ -1476,6 +1638,7 @@ pub fn run() -> Result<()> {
 mod tests {
     use super::*;
     use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+    use iroh_base::SecretKey;
 
     #[test]
     fn invitation_and_viewer_arguments() {
@@ -1567,6 +1730,31 @@ mod tests {
     }
 
     #[test]
+    fn a_paired_computer_replaces_nothing() {
+        let mut list = vec![Computer::parse("Desk\tdesk.example\t3389\tuser\tSlow").unwrap()];
+        for (host, name) in [("a.link", "Desk"), ("b.link", "Desk"), ("a.link", "Other")] {
+            paired(&mut list, host, name);
+        }
+        let list: Vec<_> = list.iter().map(|c| (&*c.name, &*c.host)).collect();
+        let wanted = [
+            ("Desk", "desk.example"),
+            ("Desk 2", "a.link"),
+            ("Desk 3", "b.link"),
+        ];
+        assert_eq!(list, wanted);
+    }
+
+    #[test]
+    fn a_pairing_link_is_only_a_question() {
+        let mut app = Desktop::default();
+        assert!(!app.offer("desk.example"));
+        assert!(app.offer("breezerdp://link/AAAA"));
+        assert!(app.offered.is_none() && !app.error.is_empty());
+        assert!(app.offer(&crate::link::tests::link("Studio").text()));
+        assert!(app.offered.is_some() && app.adding.is_none() && app.error.is_empty());
+    }
+
+    #[test]
     fn render_forms_without_gpu() {
         let question = |doubt| Question {
             address: "desk.example:3389".into(),
@@ -1604,6 +1792,14 @@ mod tests {
             app.question = Some(question(doubt));
             views.push((name, app));
         }
+        let mut add = page(Page::Connect);
+        add.offered = Some(crate::link::tests::link("Studio"));
+        views.push(("add.png", add));
+        let mut far = page(Page::Connect);
+        let host = SecretKey::from_bytes(&[1; 32]).public().to_z32() + ".link";
+        paired(&mut far.computers, &host, "Studio");
+        far.choose(far.computers[0].clone());
+        views.push(("far.png", far));
         let mut waiting = page(Page::Connect);
         waiting.target.host = "desk.example".into();
         waiting.info = "Checking the computer…".into();

@@ -47,7 +47,8 @@ EOF
 Type=Application
 Name=BreezeRDP
 Comment=Share your desktop or connect to a remote computer
-Exec=/usr/bin/breezerdp gui
+Exec=/usr/bin/breezerdp gui %u
+MimeType=x-scheme-handler/breezerdp;
 Icon=preferences-desktop-remote-desktop
 Terminal=false
 Categories=Network;RemoteAccess;

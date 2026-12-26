@@ -2,6 +2,7 @@ use crate::{
     Profile, auth,
     clipboard::Clipboard,
     late::Late,
+    link::known,
     monitors::{self, Want},
     pictures::{self, Pictures},
     silence::{self, Silence},
@@ -268,12 +269,10 @@ fn framebuffer(size: conn::DesktopSize) -> Result<DecodedImage> {
 }
 
 #[derive(Debug)]
-pub struct SocketOpen;
+pub struct SocketOpen(String);
 impl std::fmt::Display for SocketOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "Could not reach the computer. Check the address and port. If it is on a private network, is your VPN connected?",
-        )
+        f.write_str(&self.0)
     }
 }
 
@@ -350,12 +349,22 @@ async fn negotiate(
     channels: impl Future<Output = Result<ironrdp_dvc::DrdynvcClient>>,
     clipboard: Option<ironrdp_cliprdr::CliprdrClient>,
 ) -> Result<(TcpStream, ClientConnector, rdp::ShouldUpgrade, bool)> {
-    let open = TcpStream::connect((options.host.clone(), options.port));
-    let tcp = timeout(Duration::from_secs(12), open)
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|opened| opened.map_err(anyhow::Error::from))
-        .context(SocketOpen)?;
+    let tcp = if known::is(&options.host) {
+        known::open(&options.host).await.map_err(|e| {
+            if known::refused(&e) {
+                return e;
+            }
+            let words = SocketOpen(e.to_string());
+            e.context(words)
+        })?
+    } else {
+        let open = TcpStream::connect((options.host.clone(), options.port));
+        timeout(Duration::from_secs(12), open)
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|opened| opened.map_err(anyhow::Error::from))
+            .context(SocketOpen("Could not reach the computer. Check the address and port. If it is on a private network, is your VPN connected?".into()))?
+    };
     tcp.set_nodelay(true)?;
     let sound = options.sound;
     let mut machine = ClientConnector::new(config(options)?, tcp.local_addr()?)

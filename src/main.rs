@@ -59,7 +59,10 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Open the desktop connection and sharing window
-    Gui,
+    Gui {
+        /// A pairing link. The window asks before it is used
+        link: Option<String>,
+    },
     /// Open Microsoft's built-in Remote Desktop Connection on Windows
     #[cfg(windows)]
     Mstsc(native::WindowsClient),
@@ -154,9 +157,9 @@ impl Profile {
 }
 
 fn main() -> Result<()> {
-    let command = Args::parse().command.unwrap_or(Command::Gui);
-    if matches!(command, Command::Gui) {
-        return desktop::run();
+    let command = Args::parse().command.unwrap_or(Command::Gui { link: None });
+    if let Command::Gui { link } = command {
+        return desktop::run(link);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -164,7 +167,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     match command {
-        Command::Gui => unreachable!(),
+        Command::Gui { .. } => unreachable!(),
         Command::Link(command) => link::command::run(command),
         #[cfg(windows)]
         Command::Mstsc(client) => client.launch(),

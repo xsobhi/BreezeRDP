@@ -9,7 +9,7 @@
 //! `keys`, `pass`, `list`, `pair`: who may come in.
 mod carry;
 pub mod command;
-mod dial;
+pub mod dial;
 mod floor;
 mod gate;
 mod hello;
@@ -21,7 +21,7 @@ mod lab;
 mod list;
 mod names;
 mod net;
-mod pair;
+pub mod pair;
 mod pass;
 mod resume;
 mod settings;
@@ -30,7 +30,7 @@ mod target;
 mod way;
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -45,6 +45,12 @@ pub fn folder() -> Result<PathBuf> {
 fn now() -> u64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |s| s.as_secs())
+}
+
+fn computer_name() -> String {
+    let name = std::env::var("COMPUTERNAME").ok();
+    let name = name.or_else(|| std::fs::read_to_string("/etc/hostname").ok());
+    list::clean(&name.unwrap_or_else(|| "Computer".into()))
 }
 
 fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {

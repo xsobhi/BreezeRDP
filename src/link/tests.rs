@@ -24,6 +24,18 @@ pub fn scratch() -> PathBuf {
     std::env::temp_dir().join(format!("breezerdp-link-{:x}", rand::random::<u64>()))
 }
 
+pub fn link(name: &str) -> Link {
+    let home = SecretKey::from_bytes(&[1; 32]);
+    Link {
+        home: home.public(),
+        secret: [7; 16],
+        pass: Pass::sign(&home, None, 5),
+        server: "https://meet.example/".into(),
+        udp: true,
+        name: name.into(),
+    }
+}
+
 #[derive(Debug)]
 struct Door;
 impl AccessControl for Door {

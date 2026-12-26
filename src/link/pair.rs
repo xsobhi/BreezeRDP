@@ -13,7 +13,7 @@ use std::path::Path;
 const FILE: &str = "offer";
 const GOOD_FOR: u64 = 10 * 60;
 const TRIES: u8 = 5;
-const START: &str = "breezerdp://link/";
+pub const START: &str = "breezerdp://link/";
 pub const SECRET: usize = 16;
 
 /// Everything a device needs to find the computer and to be let in once.
@@ -128,7 +128,6 @@ pub fn redeem(folder: &Path, secret: &[u8; SECRET]) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::link::tests::scratch;
-    use iroh_base::SecretKey;
 
     #[test]
     fn a_link_works_once_and_five_wrong_tries_end_it() {
@@ -161,15 +160,7 @@ mod tests {
 
     #[test]
     fn a_link_survives_being_copied_and_nothing_else_is_one() {
-        let home = SecretKey::from_bytes(&[1; 32]);
-        let link = Link {
-            home: home.public(),
-            secret: [7; SECRET],
-            pass: Pass::sign(&home, None, 5),
-            server: "https://meet.example/".into(),
-            udp: true,
-            name: "Büro PC".into(),
-        };
+        let link = crate::link::tests::link("Büro PC");
         let text = link.text();
         assert_eq!(Link::read(&format!("  {text}\n")).unwrap(), link);
         assert!(

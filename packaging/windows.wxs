@@ -15,6 +15,12 @@
               <Shortcut Id="BreezeMenu" Directory="ProgramMenuFolder" Name="BreezeRDP"
                         WorkingDirectory="BREEZEDIR" Arguments="gui" Advertise="yes" />
             </File>
+            <RegistryKey Root="HKLM" Key="Software\Classes\breezerdp">
+              <RegistryValue Type="string" Value="URL:BreezeRDP" />
+              <RegistryValue Name="URL Protocol" Type="string" Value="" />
+              <RegistryValue Key="shell\open\command" Type="string"
+                             Value="&quot;[#BreezeExe]&quot; gui &quot;%1&quot;" />
+            </RegistryKey>
             <Environment Id="BreezePath" Action="set" Name="PATH" Part="last"
                          System="yes" Value="[BREEZEDIR]" Permanent="no" />
           </Component>
