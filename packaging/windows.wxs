@@ -5,6 +5,14 @@
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of BreezeRDP is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <!-- Others may be signed in: never restart the computer, not even with /quiet. -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <Property Id="SESSION" Secure="yes" />
+    <!-- An update keeps the helper on a computer that has it. SESSION=0 leaves it out. -->
+    <Property Id="HADSESSION" Secure="yes">
+      <RegistrySearch Id="SessionEntry" Root="HKLM" Type="raw" Win64="yes"
+                      Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="BreezeRDP session" />
+    </Property>
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/xsobhi/BreezeRDP" />
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramMenuFolder" />
@@ -29,10 +37,12 @@
     <Feature Id="Breeze" Title="BreezeRDP host and viewer" Level="1">
       <ComponentRef Id="BreezeCLI" />
     </Feature>
-    <!-- For a computer that people sign in to: msiexec /i BreezeRDP.msi SESSION=1 -->
+    <!-- For a computer that people sign in to: msiexec /i BreezeRDP.msi SESSION=1
+         Off again, and the program stays: msiexec /i BreezeRDP.msi REMOVE=Session -->
     <Feature Id="Session" Title="Picture from the graphics card in remote sessions" Level="0">
       <ComponentRef Id="BreezeSession" />
-      <Condition Level="1">SESSION = 1</Condition>
+      <!-- Installed: what the condition leaves out could not be removed either. -->
+      <Condition Level="1"><![CDATA[SESSION = 1 OR (HADSESSION AND NOT SESSION) OR Installed]]></Condition>
     </Feature>
   </Product>
 </Wix>
