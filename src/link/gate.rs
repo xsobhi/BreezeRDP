@@ -29,7 +29,7 @@ use tokio::{
 };
 
 /// Connections that have not shown yet who they are.
-const UNPROVEN: usize = 16;
+pub const UNPROVEN: usize = 16;
 struct Gate {
     folder: PathBuf,
     name: String,

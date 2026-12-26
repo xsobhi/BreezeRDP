@@ -1,6 +1,6 @@
 # meet: the meeting server for Link. Not part of the program itself.
 [workspace]
-members = ["meet"]
+members = ["meet", "sec"]
 exclude = ["vendor"]
 
 [package]
@@ -43,7 +43,6 @@ ironrdp-session = "0.15"
 ironrdp-input = "0.10"
 minifb = "0.28"
 rcgen = "0.14"
-ring = "0.17"
 rpassword = "7"
 rustls-native-certs = "0.8"
 sha2 = "0.10"

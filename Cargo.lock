@@ -624,7 +624,6 @@ dependencies = [
  "qrcode",
  "rand 0.9.5",
  "rcgen",
- "ring",
  "rpassword",
  "rustls-native-certs",
  "sha2 0.10.9",
@@ -649,6 +648,31 @@ dependencies = [
  "rand 0.9.5",
  "sha2 0.10.9",
  "tokio",
+]
+
+[[package]]
+name = "breezerdp-sec"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "data-encoding",
+ "futures-util",
+ "http",
+ "iroh",
+ "iroh-base",
+ "iroh-relay",
+ "n0-error",
+ "noq-proto",
+ "qrcode",
+ "rand 0.9.5",
+ "ring",
+ "rpassword",
+ "sha2 0.10.9",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

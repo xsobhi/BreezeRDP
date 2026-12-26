@@ -37,7 +37,7 @@ pub fn link(name: &str) -> Link {
 }
 
 #[derive(Debug)]
-struct Door;
+pub struct Door;
 impl AccessControl for Door {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let token = request.auth_token().and_then(|t| Token::read(&t));
@@ -53,7 +53,7 @@ impl AccessControl for Door {
 }
 
 /// Says each byte back, plus one.
-async fn desk() -> Result<u16> {
+pub async fn desk() -> Result<u16> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
     tokio::spawn(async move {
@@ -71,9 +71,9 @@ async fn desk() -> Result<u16> {
     Ok(port)
 }
 
-type End = tokio::task::JoinHandle<Result<()>>;
+pub type End = tokio::task::JoinHandle<Result<()>>;
 
-fn session(far: &Far, device: &SecretKey) -> (DuplexStream, End, watch::Receiver<State>) {
+pub fn session(far: &Far, device: &SecretKey) -> (DuplexStream, End, watch::Receiver<State>) {
     let (here, there) = tokio::io::duplex(4096);
     let (tell, told) = watch::channel(State::Opening);
     let (far, device, (r, w)) = (far.clone(), device.clone(), split(there));
@@ -81,7 +81,7 @@ fn session(far: &Far, device: &SecretKey) -> (DuplexStream, End, watch::Receiver
     (here, end, told)
 }
 
-async fn talk(line: &mut DuplexStream, amount: usize) -> Result<()> {
+pub async fn talk(line: &mut DuplexStream, amount: usize) -> Result<()> {
     let (mut r, mut w) = split(line);
     let out: Vec<u8> = (0..amount).map(|i| (i / 7) as u8).collect();
     let mut back = vec![0; amount];

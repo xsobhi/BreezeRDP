@@ -32,6 +32,8 @@ mod target;
 mod way;
 
 #[cfg(test)]
+mod sec_tests;
+#[cfg(test)]
 pub mod tests;
 
 use anyhow::{Context, Result};
@@ -53,7 +55,7 @@ fn far_folder() -> Result<PathBuf> {
     folder()
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |s| s.as_secs())
 }

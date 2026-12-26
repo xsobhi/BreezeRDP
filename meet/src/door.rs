@@ -381,6 +381,44 @@ mod tests {
         assert!(!c.door.quiet("2001:db8:0:1::9".parse().unwrap()));
     }
 
+    /// Security review: `cargo test NAME -- --ignored`, fails until M5 is cured.
+    #[test]
+    #[ignore = "M5: refused tries of one device count against all others"]
+    fn one_device_does_not_shut_out_the_others() {
+        let c = Case::new();
+        c.computer().unwrap();
+        let (gone, owner) = (SecretKey::generate(), SecretKey::generate());
+        for n in 0..600 {
+            // Two addresses, so that neither has too many.
+            let _ = c.device(&gone, ["203.0.113.5", "203.0.113.6"][n % 2]);
+        }
+        c.device(&owner, "198.51.100.9").unwrap();
+    }
+
+    /// Security review.
+    #[test]
+    #[ignore = "M6: an old pairing link keeps new guests away for as long as it likes"]
+    fn an_old_link_does_not_keep_new_guests_away() {
+        let c = Case::new();
+        c.computer().unwrap();
+        let guest = |now| {
+            let pass = Pass::sign(&c.home, None, now);
+            move |home| Some(Token::Guest { home, pass })
+        };
+        let old = guest(NOW);
+        let come = |token, now| {
+            let key = SecretKey::generate().public();
+            let from = "203.0.113.5".parse().unwrap();
+            c.door.admit(id(), key, token, from, now)
+        };
+        for _ in 0..8 {
+            come(old(c.home.public()), NOW).unwrap();
+        }
+        // A day later the owner shows a new link.
+        let day = NOW + 24 * 3600;
+        come(guest(day)(c.home.public()), day).unwrap();
+    }
+
     #[test]
     fn the_log_has_no_full_address() {
         assert_eq!(short("203.0.113.77".parse().unwrap()), "203.0.113.x");
