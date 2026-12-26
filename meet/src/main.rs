@@ -16,7 +16,6 @@ use clap::{Parser, Subcommand};
 use homes::Homes;
 use iroh_base::RelayUrl;
 use std::{net::SocketAddr, path::PathBuf};
-use tokio::net::TcpListener;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -70,7 +69,7 @@ fn main() -> Result<()> {
                 "This server has no certificate. It listens on this machine only, behind a web server."
             );
             homes.load()?;
-            let listener = TcpListener::bind(listen).await?;
+            let listener = front::listen(listen)?;
             println!("Serving {url} on {listen}");
             front::serve(homes, &url, listener, mbit).await
         }),

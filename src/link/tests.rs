@@ -43,20 +43,24 @@ pub fn link(name: &str) -> Link {
 
 /// Stands in for the one in `meet`, without its limits.
 #[derive(Debug, Default)]
-pub struct Door(Mutex<Vec<PublicKey>>);
+pub struct Door(Mutex<(Vec<PublicKey>, u64)>);
 impl AccessControl for Door {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let token = request.auth_token().and_then(|t| Token::read(&t));
         let mut list = self.0.lock().unwrap();
         let fine = token.is_some_and(|t| match t {
-            Token::Home { word, devices } => {
-                *list = devices;
+            Token::Home {
+                word,
+                devices,
+                used,
+            } => {
+                *list = (devices, used);
                 word == "word"
             }
             Token::Device { device, .. } => {
-                list.contains(&device) && t.holds(0) && t.fits(&request.endpoint_id())
+                list.0.contains(&device) && t.holds(0) && t.fits(&request.endpoint_id())
             }
-            Token::Guest { .. } => t.holds(super::now()),
+            Token::Guest { pass, .. } => t.holds(super::now()) && pass.until() > list.1,
         });
         if fine {
             Access::Allow
@@ -128,8 +132,7 @@ async fn a_device_is_paired_works_and_is_removed() -> Result<()> {
 
     // A wrong secret, then the right one, then the same again.
     let device = SecretKey::generate();
-    let pass = Pass::sign(&home, super::now());
-    let secret = pair::offer(&folder)?;
+    let (secret, pass) = pair::offer(&folder, &home)?;
     let link = Link {
         home: home.public(),
         secret,
@@ -155,12 +158,7 @@ async fn a_device_is_paired_works_and_is_removed() -> Result<()> {
         ("Home", "Laptop")
     );
     let thief = SecretKey::generate();
-    assert!(
-        way::pair(&link, &thief, "Thief")
-            .await
-            .unwrap_err()
-            .is::<No>()
-    );
+    assert!(way::pair(&link, &thief, "Thief").await.is_err());
 
     // Two sessions of one device at the same time.
     let far = Far {

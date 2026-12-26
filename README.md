@@ -22,7 +22,7 @@ The default address `127.0.0.1` works locally. If you already have SSH access to
 
 Link connects your own devices to a computer behind a home router. No port is opened there. Both sides meet at a small server that you run yourself. Traffic is encrypted between the two ends, and a session goes on when the network changes.
 
-1. On a server with a domain name, run `breezerdp-meet run --url https://meet.example/` behind nginx. `meet/nginx.conf` and `meet/breezerdp-meet.service` are examples. `breezerdp-meet add "Home PC" --url https://meet.example/` prints one line for that computer.
+1. On a server with a domain name, run `breezerdp-meet` behind nginx: `meet/nginx.conf` and `meet/breezerdp-meet.service` are ready but for the name. The unit's first lines say how to add a computer. That prints one line for it.
 2. On the computer you want to reach, run `breezerdp link on` and paste that line. On Windows with the installed program, Windows asks for an administrator once and Link then also runs with nobody signed in. Remote Desktop has to be on.
 3. Run `breezerdp link show` there. Open the link it prints on your other device, or paste it into **Computer**. It pairs one device and is good for ten minutes.
 4. The computer is now in the list on that device. Your user name and password for it are still needed.

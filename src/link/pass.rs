@@ -28,8 +28,7 @@ fn text(home: &PublicKey, until: u64) -> Vec<u8> {
 }
 
 impl Pass {
-    pub fn sign(home: &SecretKey, now: u64) -> Self {
-        let until = now + SHORT;
+    pub fn sign(home: &SecretKey, until: u64) -> Self {
         let signature = home.sign(&text(&home.public(), until)).to_bytes();
         Self { until, signature }
     }
@@ -90,6 +89,9 @@ pub enum Token {
     Home {
         word: String,
         devices: Vec<PublicKey>,
+        /// The `until` of the last pairing link that was used. That one and
+        /// all before it are over. Both times are from the computer's clock.
+        used: u64,
     },
     Device {
         home: PublicKey,
@@ -115,9 +117,14 @@ impl Token {
 
     pub fn text(&self) -> String {
         let (kind, bytes) = match self {
-            Self::Home { word, devices } => {
-                let keys: Vec<_> = devices.iter().flat_map(|d| *d.as_bytes()).collect();
-                return format!("home.{word}.{}", BASE64URL_NOPAD.encode(&keys));
+            Self::Home {
+                word,
+                devices,
+                used,
+            } => {
+                let mut bytes = used.to_be_bytes().to_vec();
+                bytes.extend(devices.iter().flat_map(|d| *d.as_bytes()));
+                return format!("home.{word}.{}", BASE64URL_NOPAD.encode(&bytes));
             }
             Self::Device {
                 home,
@@ -142,9 +149,10 @@ impl Token {
         let bytes = BASE64URL_NOPAD.decode(rest.as_bytes()).ok()?;
         let key = |b: &[u8]| PublicKey::from_bytes(b.try_into().ok()?).ok();
         match (kind, bytes.len()) {
-            ("home", n) if n % 32 == 0 && n <= 32 * DEVICES => Some(Self::Home {
+            ("home", n) if n % 32 == 8 && n <= 8 + 32 * DEVICES => Some(Self::Home {
                 word: word.into(),
-                devices: bytes.chunks(32).map(key).collect::<Option<_>>()?,
+                devices: bytes[8..].chunks(32).map(key).collect::<Option<_>>()?,
+                used: u64::from_be_bytes(bytes[..8].try_into().ok()?),
             }),
             ("guest", n) if n == 32 + PASS => Some(Self::Guest {
                 home: key(&bytes[..32])?,
@@ -189,7 +197,7 @@ mod tests {
     fn a_pass_is_for_one_computer_and_a_time() {
         let [home, other] = [1, 2].map(|n| SecretKey::from_bytes(&[n; 32]));
         let (h, o) = (home.public(), other.public());
-        let pass = Pass::read(&Pass::sign(&home, 1000).bytes());
+        let pass = Pass::read(&Pass::sign(&home, 1000 + SHORT).bytes());
         assert!(pass.holds(&h, 1000) && pass.holds(&h, 1000 + SHORT));
         let later = Pass {
             until: pass.until + 1,
@@ -215,13 +223,14 @@ mod tests {
         assert!(!stolen.holds(0));
         let guest = Token::Guest {
             home: h,
-            pass: Pass::sign(&home, 1000),
+            pass: Pass::sign(&home, 1000 + SHORT),
         };
         assert_eq!(Token::read(&guest.text()).unwrap(), guest);
         assert!(guest.holds(1000));
         let of = |n| Token::Home {
             word: "word".into(),
             devices: vec![d; n],
+            used: 7,
         };
         for n in [0, 1, DEVICES] {
             assert_eq!(Token::read(&of(n).text()).unwrap(), of(n));

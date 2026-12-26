@@ -12,7 +12,7 @@ use super::{
     net::{self, AGAIN, Net},
     now,
     pair::{self, Link, SECRET},
-    pass::{Pass, Token},
+    pass::{Pass, SHORT, Token},
     resume::{HEAD, MOST, PIECE, Side},
     settings::Settings,
     target::Target,
@@ -137,11 +137,28 @@ impl Home {
 
     /// Somebody with a link of this computer that may be used up.
     async fn guest(&self) -> Result<Endpoint> {
+        self.guest_with(Pass::sign(&self.key, now() + SHORT)).await
+    }
+
+    async fn guest_with(&self, pass: Pass) -> Result<Endpoint> {
         let who = || {
-            let (home, pass) = (self.key.public(), Pass::sign(&self.key, now()));
+            let home = self.key.public();
             (SecretKey::generate(), Token::Guest { home, pass })
         };
-        Ok(Net::new(&self.server, false)?.meet(|| AGAIN, who).await)
+        let net = Net::new(&self.server, false)?;
+        Ok(timeout(Duration::from_secs(5), net.meet(|| AGAIN, who)).await?)
+    }
+
+    fn link(&self) -> Result<Link> {
+        let (secret, pass) = pair::offer(&self.folder, &self.key)?;
+        Ok(Link {
+            home: self.key.public(),
+            secret,
+            pass,
+            server: self.server.clone(),
+            udp: false,
+            name: "Home".into(),
+        })
     }
 
     async fn dial(&self, e: &Endpoint) -> Result<Connection> {
@@ -323,14 +340,7 @@ async fn guests_count_as_unproven() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_cannot_end_a_link() -> Result<()> {
     let home = Home::new().await?;
-    let link = Link {
-        home: home.key.public(),
-        secret: pair::offer(&home.folder)?,
-        pass: Pass::sign(&home.key, now()),
-        server: home.server.clone(),
-        udp: false,
-        name: "Home".into(),
-    };
+    let link = home.link()?;
     let e = home.guest().await?;
     let begin = Instant::now();
     for _ in 0..6 {
@@ -367,6 +377,36 @@ async fn a_guest_gets_no_session() -> Result<()> {
     );
     let end = way::ask::<ANSWER>(&c, &what).await.unwrap_err();
     assert!(end.is::<way::No>(), "{end:#}");
+    Ok(())
+}
+
+/// Whoever saw a link that was used learns nothing more with it. `sec` runs
+/// it with our own meeting server.
+pub async fn a_used_link_is_over(server: String, word: String) -> Result<()> {
+    let home = Home::at(server, word).await?;
+    // The second time the list of devices stays as it is.
+    let device = SecretKey::generate();
+    for _ in 0..2 {
+        let link = home.link()?;
+        let e = home.guest_with(link.pass).await?;
+        let c = home.dial(&e).await?;
+        let begin = Instant::now();
+        way::pair(&link, &device, "Laptop").await?;
+        timeout(Duration::from_secs(6), c.closed()).await?;
+        println!(
+            "the other guest lost the computer after {:?}",
+            begin.elapsed()
+        );
+        while net::met(&e) {
+            assert!(begin.elapsed() < Duration::from_secs(6));
+            sleep(Duration::from_millis(20)).await;
+        }
+        println!("and the meeting server after {:?}", begin.elapsed());
+        let (dial, meet) = tokio::join!(home.dial(&e), home.guest_with(link.pass));
+        assert!(dial.is_err() && meet.is_err());
+    }
+    assert_eq!(list::load(&home.folder)?.len(), 1);
+    println!("the device: {:?}", works(&home.far(), &device).await?);
     Ok(())
 }
 

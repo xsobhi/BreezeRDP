@@ -2,7 +2,6 @@
 use super::{
     computer_name, far_folder, gate, keys, known, list, now,
     pair::{self, Link},
-    pass::Pass,
     settings::{Settings, load, save, server_line},
     target::Target,
 };
@@ -233,10 +232,11 @@ fn show(folder: &Path) -> Result<()> {
     );
     let home = keys::key(&folder.join("computer.key"))?;
     let before = list::load(folder)?;
+    let (secret, pass) = pair::offer(folder, &home)?;
     let link = Link {
         home: home.public(),
-        secret: pair::offer(folder)?,
-        pass: Pass::sign(&home, now()),
+        secret,
+        pass,
         server: settings.server,
         udp: settings.udp,
         name: settings.name,

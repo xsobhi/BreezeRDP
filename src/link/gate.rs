@@ -67,8 +67,8 @@ struct Gate {
     unproven: Places,
     /// Held while a new device gets its answer.
     pairing: Turn<()>,
-    /// Who may come in at this moment.
-    list: watch::Sender<HashSet<PublicKey>>,
+    /// Who may come in at this moment, and the end of the last link used.
+    list: watch::Sender<(HashSet<PublicKey>, u64)>,
 }
 
 /// Serves until it is stopped.
@@ -89,10 +89,14 @@ pub async fn run(folder: PathBuf, settings: Settings) -> Result<()> {
     let serve = async {
         let mut list = gate.list.subscribe();
         loop {
-            let devices: Vec<_> = list.borrow_and_update().iter().copied().collect();
+            let (devices, used) = list.borrow_and_update().clone();
             let who = || {
-                let (word, devices) = (word.clone(), devices.clone());
-                (key.clone(), Token::Home { word, devices })
+                let token = Token::Home {
+                    word: word.clone(),
+                    devices: devices.iter().copied().collect(),
+                    used,
+                };
+                (key.clone(), token)
             };
             let every = || {
                 if gate.sessions.quiet().is_some() {
@@ -135,14 +139,16 @@ impl Gate {
             eprintln!("{e:#}");
             Vec::new()
         });
-        let keys: HashSet<_> = list.iter().map(|d| d.key).collect();
+        // Without a readable one no link is good.
+        let used = pair::used(&self.folder).unwrap_or(u64::MAX);
+        let now = (list.iter().map(|d| d.key).collect(), used);
         if self.list.send_if_modified(|old| {
-            *old != keys && {
-                *old = keys;
+            *old != now && {
+                *old = now;
                 true
             }
         }) {
-            self.sessions.keep_only(&self.list.borrow());
+            self.sessions.keep_only(&self.list.borrow().0);
         }
     }
 
@@ -187,7 +193,7 @@ impl Gate {
         rx.read_exact(&mut first).await?;
         let known = who(&first, &c.remote_id(), &self.key.public());
         let Some((kind, device)) =
-            known.filter(|k| k.0 == Kind::Pair || self.list.borrow().contains(&k.1))
+            known.filter(|k| k.0 == Kind::Pair || self.list.borrow().0.contains(&k.1))
         else {
             c.close(STRANGER.into(), b"");
             bail!("A stranger");
@@ -205,10 +211,10 @@ impl Gate {
         let mut list = self.list.subscribe();
         tokio::select! {
             end = self.sessions.serve(c, tx, rx, device) => end,
-            _ = list.wait_for(|l| !l.contains(&device)) => {
+            _ = list.wait_for(|l| !l.0.contains(&device)) => {
                 c.close(STRANGER.into(), b"");
                 // Perhaps it was let in while the list changed.
-                self.sessions.keep_only(&self.list.borrow());
+                self.sessions.keep_only(&self.list.borrow().0);
                 Ok(())
             }
         }
@@ -231,12 +237,15 @@ impl Gate {
         let name = timeout(Duration::from_secs(5), name)
             .await
             .context("Too slow")??;
+        // From here on the meeting server hears nothing new until the device
+        // has its answer: the link it came with is over then.
+        let turn = self.pairing.lock().await;
         if !pair::redeem(&self.folder, &array(&more[..pair::SECRET])?)? {
+            drop(turn);
             sleep(SLOW).await;
             c.close(WRONG.into(), b"");
             bail!("A wrong or used pairing link");
         }
-        let _turn = self.pairing.lock().await;
         let name = list::add(&self.folder, device, &String::from_utf8_lossy(&name))?;
         self.look();
         println!("Paired: {name}");

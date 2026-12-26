@@ -18,9 +18,9 @@ use iroh_relay::{
         streams::MaybeTlsStream,
     },
 };
-use std::{num::NonZeroU32, pin::Pin, sync::Arc, time::Duration};
+use std::{net::SocketAddr, num::NonZeroU32, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpSocket},
     sync::{Notify, Semaphore},
     time::{sleep, timeout},
 };
@@ -33,10 +33,36 @@ const REQUESTS: usize = 256;
 /// From the answer to the request until the key is proven.
 const SIGN_IN: Duration = Duration::from_secs(10);
 
+/// In MB. The unit ends the program at 400, with what the system keeps for its
+/// connections, and that throws everybody out.
+const TIGHT: usize = 200;
+
+/// What this program has now, in MB. 0 where the system does not say it.
+fn memory() -> usize {
+    let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = text.lines().find_map(|l| l.strip_prefix("VmRSS:"));
+    let kb = line.and_then(|l| l.split_whitespace().next()?.parse::<usize>().ok());
+    kb.unwrap_or_default() / 1024
+}
+
 fn answer(status: StatusCode) -> Response<BytesBody> {
     let mut answer = Response::new(Box::new(Full::default()) as BytesBody);
     *answer.status_mut() = status;
     answer
+}
+
+/// The system would keep up to 38 MB for each connection of a visitor who does
+/// not read. nginx is on this machine, so little is enough for full speed.
+pub fn listen(at: SocketAddr) -> Result<TcpListener> {
+    let socket = match at {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    socket.set_send_buffer_size(128 << 10)?;
+    socket.set_recv_buffer_size(128 << 10)?;
+    socket.bind(at)?;
+    Ok(socket.listen(1024)?)
 }
 
 /// Serves until the listener fails. `mbit`: the most one connection may send.
@@ -80,7 +106,12 @@ pub async fn serve(homes: Homes, url: &RelayUrl, listener: TcpListener, mbit: u3
     let watch = async {
         loop {
             sleep(Duration::from_secs(1)).await;
-            for (key, id) in door.over() {
+            let short = memory() > TIGHT;
+            let over = door.over(short);
+            if short && !over.is_empty() {
+                println!("Memory is short: {} connections end", over.len());
+            }
+            for (key, id) in over {
                 relay.clients().disconnect(key, Some(id));
             }
         }

@@ -1,17 +1,61 @@
-# For the systemd of an ordinary user, who is also the one to run `add`:
-#   ~/.config/systemd/user/breezerdp-meet.service
-#   systemctl --user enable --now breezerdp-meet; loginctl enable-linger
+# For the system's systemd, with a user of its own that exists only while this
+# runs. The program is /usr/local/bin/breezerdp-meet, its list of computers is
+# in /var/lib/breezerdp-meet. To change that list, as the same user:
+#   sudo systemd-run --pipe --wait --collect -p DynamicUser=yes \
+#     -p User=breezerdp-meet -p StateDirectory=breezerdp-meet \
+#     breezerdp-meet --folder /var/lib/breezerdp-meet add "Home PC" --url https://meet.example/
 [Unit]
 Description=Meeting server for BreezeRDP Link
+After=network.target
 
 [Service]
-Environment=BREEZE_MEET_URL=https://meet.example/
-ExecStart=%h/.local/bin/breezerdp-meet run
-Restart=always
+Environment=BREEZE_MEET_URL=https://meet.example/ BREEZE_MEET_FOLDER=/var/lib/breezerdp-meet
+ExecStart=/usr/local/bin/breezerdp-meet run
+Restart=on-failure
 RestartSec=2
+Nice=5
+
+User=breezerdp-meet
+DynamicUser=yes
+StateDirectory=breezerdp-meet
+StateDirectoryMode=0700
+UMask=0077
+
+MemoryMax=400M
+MemorySwapMax=0
+TasksMax=64
+LimitNOFILE=2048
+
 NoNewPrivileges=yes
-MemoryMax=512M
-LimitNOFILE=8192
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# It answers the web server on this machine and calls nobody.
+RestrictAddressFamilies=AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

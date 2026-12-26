@@ -3,14 +3,15 @@
 //! connection, so the meeting server and whoever watches it learn nothing.
 use super::{
     array, keys, now,
-    pass::{PASS, Pass},
+    pass::{PASS, Pass, SHORT},
 };
 use anyhow::{Context, Result, ensure};
-use iroh_base::PublicKey;
+use iroh_base::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const FILE: &str = "offer";
+const USED: &str = "used";
 const GOOD_FOR: u64 = 10 * 60;
 pub const START: &str = "breezerdp://link/";
 pub const SECRET: usize = 16;
@@ -63,28 +64,45 @@ impl Link {
     }
 }
 
-/// Opens the door once. A new offer ends the one before. Returns the secret.
-pub fn offer(folder: &Path) -> Result<[u8; SECRET]> {
+/// Opens the door once. A new offer ends the one before. Returns the secret,
+/// and the pass for the meeting server.
+pub fn offer(folder: &Path, home: &SecretKey) -> Result<([u8; SECRET], Pass)> {
     let _lock = keys::lock(folder)?;
     let secret: [u8; SECRET] = rand::random();
-    save(folder, now() + GOOD_FOR, &Sha256::digest(secret).into())?;
-    Ok(secret)
+    // Later than any used one, also when this clock was set back meanwhile.
+    let pass = Pass::sign(home, (now() + SHORT).max(used(folder)? + 1));
+    let hash = Sha256::digest(secret).into();
+    save(folder, now() + GOOD_FOR, pass.until(), &hash)?;
+    Ok((secret, pass))
 }
 
-fn save(folder: &Path, until: u64, hash: &[u8; 32]) -> Result<()> {
-    let bytes = [&until.to_be_bytes()[..], hash].concat();
+/// The `until` of the last link that was used, for the meeting server.
+pub fn used(folder: &Path) -> Result<u64> {
+    let Some(b) = keys::read(&folder.join(USED))? else {
+        return Ok(0);
+    };
+    let used = u64::from_be_bytes(array(&b)?);
+    // Far ahead: made while this clock was wrong. The server refuses that pass
+    // for its time, and it must not keep new links out.
+    let sane = used <= now() + 2 * SHORT;
+    Ok(if sane { used } else { 0 })
+}
+
+fn save(folder: &Path, until: u64, pass: u64, hash: &[u8; 32]) -> Result<()> {
+    let bytes = [&until.to_be_bytes()[..], &pass.to_be_bytes(), hash].concat();
     keys::write(&folder.join(FILE), &bytes, false)
 }
 
-/// The hash of the secret, while the link is good.
-fn load(folder: &Path) -> Result<Option<[u8; 32]>> {
+/// The end of the pass and the hash of the secret, while the link is good.
+fn load(folder: &Path) -> Result<Option<([u8; 8], [u8; 32])>> {
     let Some(b) = keys::read(&folder.join(FILE))? else {
         return Ok(None);
     };
-    ensure!(b.len() == 40, "The offer to pair is damaged");
+    ensure!(b.len() == 48, "The offer to pair is damaged");
     let until = u64::from_be_bytes(array(&b[..8])?);
     let good = (now()..=now() + GOOD_FOR).contains(&until);
-    good.then(|| array(&b[8..])).transpose()
+    good.then(|| Ok((array(&b[8..16])?, array(&b[16..])?)))
+        .transpose()
 }
 
 /// Whether the link shown last can still be used.
@@ -109,11 +127,12 @@ fn shut(folder: &Path) -> Result<()> {
 pub fn redeem(folder: &Path, secret: &[u8; SECRET]) -> Result<bool> {
     let _lock = keys::lock(folder)?;
     // Hashes: how long the comparison takes tells nothing about the secret.
-    let right = load(folder)?.is_some_and(|hash| Sha256::digest(secret)[..] == hash);
-    if right {
+    let offer = load(folder)?.filter(|o| Sha256::digest(secret)[..] == o.1);
+    if let Some((pass, _)) = offer {
+        keys::write(&folder.join(USED), &pass, false)?;
         shut(folder)?;
     }
-    Ok(right)
+    Ok(offer.is_some())
 }
 
 #[cfg(test)]
@@ -124,23 +143,45 @@ mod tests {
     #[test]
     fn a_link_works_once_and_wrong_tries_do_not_end_it() {
         let folder = scratch();
+        let home = SecretKey::from_bytes(&[1; 32]);
         assert!(!open(&folder) && !redeem(&folder, &[0; SECRET]).unwrap());
-        let secret = offer(&folder).unwrap();
+        let (secret, pass) = offer(&folder, &home).unwrap();
         for _ in 0..50 {
             assert!(!redeem(&folder, &[0; SECRET]).unwrap());
         }
-        assert!(open(&folder) && redeem(&folder, &secret).unwrap());
+        assert!(open(&folder) && used(&folder).unwrap() == 0);
+        assert!(redeem(&folder, &secret).unwrap());
         assert!(!open(&folder) && !redeem(&folder, &secret).unwrap());
+        assert_eq!(used(&folder).unwrap(), pass.until());
 
         // A new link ends the old one, and time ends each.
-        let old = offer(&folder).unwrap();
-        let new = offer(&folder).unwrap();
+        let (old, _) = offer(&folder, &home).unwrap();
+        let (new, _) = offer(&folder, &home).unwrap();
         assert!(!redeem(&folder, &old).unwrap());
         let hash = Sha256::digest(new).into();
         for until in [now() - 1, now() + 2 * GOOD_FOR] {
-            save(&folder, until, &hash).unwrap();
+            save(&folder, until, 0, &hash).unwrap();
             assert!(!open(&folder) && !redeem(&folder, &new).unwrap());
         }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_used_link_is_over_and_a_new_one_is_not_whatever_the_clock_does() {
+        let folder = scratch();
+        let home = SecretKey::from_bytes(&[1; 32]);
+        let next = |used: u64| {
+            keys::write(&folder.join(USED), &used.to_be_bytes(), false).unwrap();
+            offer(&folder, &home).unwrap().1.until()
+        };
+        // Two links in one second, and a clock that was 15 minutes ahead.
+        for used in [now() + SHORT, now() + SHORT + 900] {
+            assert_eq!(next(used), used + 1);
+            assert_eq!(super::used(&folder).unwrap(), used);
+        }
+        // A day ahead.
+        assert!(next(now() + 86_400) <= now() + SHORT);
+        assert_eq!(super::used(&folder).unwrap(), 0);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

@@ -12,7 +12,10 @@ use std::{
 
 /// Set by the web server in front, which has to replace what a visitor sends.
 const ADDRESS: &str = "x-real-ip";
-const ALL: usize = 2000;
+const ALL: usize = 128;
+/// What one device or computer keeps when memory gets short. An open desktop
+/// needs one, and one more while the line changes.
+const FEW: usize = 4;
 /// Visitors with a right token at a time whose sign-in is not over, in all and
 /// of each computer, device or link. The relay may keep 1 MB for each.
 const COMING: usize = 48;
@@ -70,6 +73,8 @@ struct Open {
 struct Known {
     key: PublicKey,
     devices: Vec<PublicKey>,
+    /// Pairing links up to this one are over.
+    used: u64,
 }
 
 /// The name of a computer, and who comes. None: that computer itself, whose
@@ -193,7 +198,10 @@ impl Door {
                 (name.clone(), Some(Who::Device(*device)))
             }
             Token::Guest { home, pass } => {
-                let (name, _) = find(home).ok_or("a guest of an unknown computer")?;
+                let (name, known) = find(home).ok_or("a guest of an unknown computer")?;
+                if pass.until() <= known.used {
+                    return Err(format!("{name}: a link that was used"));
+                }
                 (name.clone(), Some(Who::Guests(*home, pass.until())))
             }
         };
@@ -227,6 +235,9 @@ impl Door {
         let at = Who::Address(network(from));
         if !state.try_again(at) || !state.room(at) {
             return Err("too much from one address".into());
+        }
+        if state.open.len() >= ALL {
+            return Err("the server is full".into());
         }
         let aim = self.check(&state, token.ok_or("a stranger")?, now)?;
         let his = state.coming.iter().filter(|a| **a == aim).count();
@@ -268,8 +279,9 @@ impl Door {
         if !state.try_again(who) || !state.room(who) {
             return Err(format!("{name}: too much from {}", who.what()));
         }
-        if let Token::Home { devices, .. } = token {
-            state.known.insert(name.clone(), Known { key, devices });
+        if let Token::Home { devices, used, .. } = token {
+            let known = Known { key, devices, used };
+            state.known.insert(name.clone(), known);
         }
         let line = format!("{name}: {} is here, from {}", who.what(), short(from));
         let open = Open {
@@ -284,18 +296,23 @@ impl Door {
     }
 
     /// Connections that have to end: of removed devices, of removed computers,
-    /// and of guests that stay.
-    pub fn over(&self) -> Vec<(EndpointId, ConnectionId)> {
+    /// of guests that stay, and of those whose link was used. With memory short
+    /// also all of whoever has many: 32 MB may wait for each that hardly reads.
+    pub fn over(&self, short: bool) -> Vec<(EndpointId, ConnectionId)> {
         let Ok(homes) = self.homes.load() else {
             return Vec::new();
         };
         let state = self.state();
         let ends = |o: &&Open| {
             let known = state.known.get(&o.name);
-            !homes.iter().any(|h| h.name == o.name)
+            let his = || state.open.values().filter(|p| p.who == o.who).count();
+            (short && his() > FEW)
+                || !homes.iter().any(|h| h.name == o.name)
                 || match o.who {
                     Who::Device(d) => !known.is_some_and(|k| k.devices.contains(&d)),
-                    Who::Guests(..) => o.since.elapsed() > PAIRING,
+                    Who::Guests(_, until) => {
+                        o.since.elapsed() > PAIRING || known.is_none_or(|k| until <= k.used)
+                    }
                     _ => false,
                 }
         };
@@ -344,7 +361,10 @@ impl AccessControl for Door {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{homes::scratch, pass::Pass};
+    use crate::{
+        homes::scratch,
+        pass::{Pass, SHORT},
+    };
     use iroh_base::SecretKey;
     use iroh_relay::http::ProtocolVersion;
 
@@ -393,9 +413,14 @@ mod tests {
         }
 
         fn is_here(&self, devices: &[&SecretKey]) -> Result<ConnectionId, String> {
+            self.is_here_after(devices, 0)
+        }
+
+        fn is_here_after(&self, devices: &[&SecretKey], used: u64) -> Result<ConnectionId, String> {
             let token = Token::Home {
                 word: self.word.clone(),
                 devices: devices.iter().map(|d| d.public()).collect(),
+                used,
             };
             self.come(self.home.public(), token, "198.51.100.7")
         }
@@ -409,7 +434,7 @@ mod tests {
         fn guest(&self, by: &SecretKey, now: u64) -> Token {
             Token::Guest {
                 home: self.home.public(),
-                pass: Pass::sign(by, now),
+                pass: Pass::sign(by, now + SHORT),
             }
         }
     }
@@ -436,6 +461,7 @@ mod tests {
         let word = |word: &str| Token::Home {
             word: word.into(),
             devices: vec![anybody.public()],
+            used: 0,
         };
         for token in [
             word(&"x".repeat(24)),
@@ -463,20 +489,20 @@ mod tests {
         let first = c.is_here(&[&gone, &stays]).unwrap();
         let open = c.device(&gone, "203.0.113.5").unwrap();
         c.device(&stays, "203.0.113.5").unwrap();
-        assert!(c.door.over().is_empty());
+        assert!(c.door.over(false).is_empty());
         // The computer comes with a new list, then goes away for good.
         let second = c.is_here(&[&stays]).unwrap();
         for id in [first, second] {
             c.door.on_disconnect(c.home.public(), id);
         }
-        let over: Vec<_> = c.door.over().iter().map(|o| o.1).collect();
+        let over: Vec<_> = c.door.over(false).iter().map(|o| o.1).collect();
         assert_eq!(over, [open]);
         assert!(c.device(&gone, "203.0.113.5").is_err());
         let new = c.device(&stays, "203.0.113.5").unwrap();
         // The computer itself is removed here.
         c.door.homes.remove("Home").unwrap();
         assert!(c.device(&stays, "203.0.113.5").is_err());
-        assert!(c.door.over().iter().any(|o| o.1 == new));
+        assert!(c.door.over(false).iter().any(|o| o.1 == new));
     }
 
     #[test]
@@ -553,12 +579,72 @@ mod tests {
         // A minute later the owner shows a new link.
         let new = c.guest(&c.home, NOW + 60);
         c.come_at(key(), new, "203.0.113.5", NOW + 60).unwrap();
-        assert!(c.door.over().is_empty());
+        assert!(c.door.over(false).is_empty());
         let begin = Instant::now().checked_sub(PAIRING * 2).unwrap();
         for open in c.door.state().open.values_mut() {
             open.since = begin;
         }
-        assert_eq!(c.door.over().len(), 5);
+        assert_eq!(c.door.over(false).len(), 5);
+    }
+
+    #[test]
+    fn a_full_server_takes_nobody_until_somebody_goes() {
+        let c = Case::new();
+        let all: Vec<_> = (0..=ALL / 32).map(|_| SecretKey::generate()).collect();
+        c.is_here(&all.iter().collect::<Vec<_>>()).unwrap();
+        let mut open = Vec::new();
+        for (n, device) in all.iter().enumerate() {
+            let from = format!("203.0.113.{n}");
+            open.extend((0..32).map_while(|_| c.device(device, &from).ok()));
+        }
+        assert_eq!(open.len() + 1, ALL);
+        let one = |from| c.device(&all[0], from);
+        assert!(one("198.51.100.9").unwrap_err().contains("full"));
+        c.door.on_disconnect(c.home.public(), open[0]);
+        one("198.51.100.9").unwrap();
+    }
+
+    #[test]
+    fn short_memory_ends_whoever_has_many_and_nobody_else() {
+        let c = Case::new();
+        let [greedy, usual] = [0; 2].map(|_| SecretKey::generate());
+        let home = c.is_here(&[&greedy, &usual]).unwrap();
+        let open = |device, n| -> Vec<_> {
+            let come = |_| c.device(device, "203.0.113.5").unwrap();
+            (0..n).map(come).collect()
+        };
+        let (many, few) = (open(&greedy, FEW + 1), open(&usual, FEW));
+        assert!(c.door.over(false).is_empty());
+        let over: Vec<_> = c.door.over(true).iter().map(|o| o.1).collect();
+        assert!(many.iter().all(|id| over.contains(id)));
+        assert!(!over.contains(&home) && !few.iter().any(|id| over.contains(id)));
+    }
+
+    #[test]
+    fn a_used_link_is_over_also_with_clocks_that_differ() {
+        // The computer's clock against ours.
+        for ahead in [-600, 0, 900] {
+            let c = Case::new();
+            let home = NOW.checked_add_signed(ahead).unwrap();
+            c.is_here(&[]).unwrap();
+            let come = |made: u64| {
+                let key = SecretKey::generate().public();
+                c.come(key, c.guest(&c.home, made), "203.0.113.5")
+            };
+            let (old, used) = (come(home - 60).unwrap(), come(home).unwrap());
+            let new = come(home + 1).unwrap();
+            let device = SecretKey::generate();
+            c.is_here_after(&[&device], home + SHORT).unwrap();
+            let over: Vec<_> = c.door.over(false).iter().map(|o| o.1).collect();
+            assert!(over.len() == 2 && over.contains(&old) && over.contains(&used));
+            assert!(!over.contains(&new));
+            for made in [home - 60, home] {
+                assert!(come(made).unwrap_err().contains("was used"));
+            }
+            // The next link, in the same second or later.
+            come(home + 1).unwrap();
+            come(home + 60).unwrap();
+        }
     }
 
     #[test]

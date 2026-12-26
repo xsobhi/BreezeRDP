@@ -138,7 +138,7 @@ pub async fn pair(link: &Link, device: &SecretKey, name: &str) -> Result<String>
         )
     };
     let e = timeout(FIRST, net.meet(|| AGAIN, who)).await;
-    let e = e.context("The meeting server does not answer. Is this computer online, and is the link less than ten minutes old?")?;
+    let e = e.context("The meeting server does not let this computer in. Is it online, and is the link new and not used yet?")?;
     let done = async {
         let c = connect(&e, &net, link.home, FIRST).await?;
         let name = super::list::clean(name);
