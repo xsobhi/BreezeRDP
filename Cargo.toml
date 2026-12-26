@@ -75,6 +75,8 @@ iroh-relay = { version = "=1.7.0", features = ["server"] }
 ironrdp-server = { version = "0.15", default-features = false, features = ["egfx"] }
 ironrdp-graphics = "0.12"
 ironrdp-svc = "0.11"
+futures-util = "0.3"
+ring = "0.17"
 
 [profile.dev]
 debug = 0
@@ -88,3 +90,5 @@ codegen-units = 1
 # is marked "BreezeRDP" there. Goes when IronRDP has it.
 [patch.crates-io]
 ironrdp-rdpeudp = { path = "vendor/ironrdp-rdpeudp" }
+# 1.7.0 with the fix for RUSTSEC-2026-0524 that quinn has already. Goes when noq has it.
+noq-proto = { path = "vendor/noq-proto" }

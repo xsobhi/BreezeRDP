@@ -594,6 +594,7 @@ dependencies = [
  "egui-winit",
  "egui_software_backend",
  "enigo",
+ "futures-util",
  "iroh",
  "iroh-base",
  "iroh-relay",
@@ -624,6 +625,7 @@ dependencies = [
  "qrcode",
  "rand 0.9.5",
  "rcgen",
+ "ring",
  "rpassword",
  "rustls-native-certs",
  "sha2 0.10.9",
@@ -643,6 +645,9 @@ dependencies = [
  "clap",
  "data-encoding",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "iroh-base",
  "iroh-relay",
  "rand 0.9.5",
@@ -659,6 +664,9 @@ dependencies = [
  "data-encoding",
  "futures-util",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "iroh",
  "iroh-base",
  "iroh-relay",
@@ -4241,8 +4249,6 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
 dependencies = [
  "aes-gcm",
  "bytes",
