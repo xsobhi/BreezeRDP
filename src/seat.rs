@@ -237,13 +237,14 @@ impl Seat {
                         eprintln!("Display :{number}, where the client was, does not answer");
                         state.goal
                     }
-                    Goal::Only if found.is_empty() || finder.waits() => state.goal,
+                    // Right after the start its window manager may be missing.
+                    Goal::Only if finder.missed || !found.iter().any(|f| f.managed) => state.goal,
                     _ => std::mem::replace(&mut state.goal, Goal::Choose),
                 }
             };
             let at = match goal {
                 Goal::Return(number, _) => found.iter().find(|f| f.number == number),
-                Goal::Only if !finder.waits() => only(&found),
+                Goal::Only if !finder.missed => only(&found),
                 _ => None,
             }
             .map(|f| f.number);

@@ -200,6 +200,8 @@ pub struct Finder {
     /// what they say in the end counts for the next look.
     waiting: BTreeSet<u32>,
     answers: (mpsc::Sender<Answer>, mpsc::Receiver<Answer>),
+    /// The last look did not see all: one was too slow, or it was ours.
+    pub missed: bool,
 }
 
 impl Default for Finder {
@@ -207,16 +209,12 @@ impl Default for Finder {
         Self {
             waiting: BTreeSet::new(),
             answers: mpsc::channel(),
+            missed: false,
         }
     }
 }
 
 impl Finder {
-    /// Whether the last look missed a display that is there.
-    pub fn waits(&self) -> bool {
-        !self.waiting.is_empty()
-    }
-
     /// All displays that open, and a file with their cookies next to ours.
     pub fn find(&mut self, folder: &Path) -> Result<Vec<Found>> {
         let own = own(folder);
@@ -237,7 +235,11 @@ impl Finder {
             let (tx, server) = (self.answers.0.clone(), servers.remove(&number));
             let folder = folder.to_owned();
             std::thread::spawn(move || {
-                let seen = look(number, own == Some(number), server, &folder);
+                let own = own == Some(number);
+                let seen = look(number, own, server, &folder);
+                if let (true, Err(e)) = (own, &seen) {
+                    eprintln!("Display :{number}: {e:#}");
+                }
                 let _ = tx.send((number, seen.ok()));
             });
             self.waiting.insert(number);
@@ -255,6 +257,8 @@ impl Finder {
             self.waiting.remove(&number);
             seen.extend(one);
         }
+        let ours = |n| seen.iter().any(|(found, _)| found.number == n);
+        self.missed = !self.waiting.is_empty() || own.is_some_and(|n| !ours(n));
         seen.sort_by_key(|(found, _)| found.number);
         let known: Vec<u8> = seen
             .iter()
