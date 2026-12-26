@@ -5,6 +5,7 @@
 //! anybody who gets through TLS, so every connection has a server and a seat
 //! of its own here, and leaves the others alone until its password was right.
 use crate::{
+    code::Codes,
     guests::{Guests, Place, home},
     seat::Seat,
     session::{self, Host},
@@ -24,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -42,9 +43,13 @@ const CHECK: Duration = Duration::from_secs(5);
 const LONGEST: usize = 511;
 /// From the first byte to the right password. Some clients ask for it meanwhile.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// More time for whoever has to find a phone.
+const CODE_TIME: Duration = Duration::from_secs(120);
 /// After a wrong password from an address nobody signed in from, before the
 /// next check for any such address. Many addresses guess no faster than one.
 const BRAKE: Duration = Duration::from_millis(250);
+/// The same after a wrong code. There are only a million of them.
+const CODE_BRAKE: Duration = Duration::from_secs(2);
 /// For the present session to say goodbye.
 const GOODBYE: Duration = Duration::from_millis(750);
 
@@ -98,24 +103,38 @@ fn check(program: &Path, user: &str, password: &str) -> Result<bool> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    No,
+    /// The password was right, a code has to follow.
+    Code,
+    Yes,
+}
+
 /// Knows whom to let in. One for all connections.
 struct Guard {
+    /// Where the key for codes is, if there is one.
+    folder: PathBuf,
     program: PathBuf,
     user: String,
     guests: Arc<Mutex<Guests>>,
     /// One check at a time for strangers, and one for addresses that somebody
     /// signed in from: a crowd makes only strangers wait.
     turns: [Arc<Queue<()>>; 2],
+    /// One code at a time from strangers.
+    codes: Arc<Queue<()>>,
     salt: [u8; 32],
 }
 
 impl Guard {
-    fn new(program: PathBuf, user: String) -> Self {
+    fn new(folder: PathBuf, program: PathBuf, user: String) -> Self {
         Self {
+            folder,
             program,
             user,
             guests: Arc::default(),
             turns: Default::default(),
+            codes: Arc::default(),
             salt: rand::random(),
         }
     }
@@ -125,11 +144,11 @@ impl Guard {
         from: IpAddr,
         credentials: &Credentials,
         origin: CredentialOrigin,
-    ) -> bool {
+    ) -> Answer {
         // Some clients look first and ask for the password then.
         if origin != CredentialOrigin::ClientInfo || credentials.password.is_empty() {
             eprintln!("Sign-in without a password refused");
-            return false;
+            return Answer::No;
         }
         let (guard, credentials) = (self.clone(), credentials.clone());
         let (tell, answer) = oneshot::channel();
@@ -141,16 +160,53 @@ impl Guard {
                 return;
             }
             let tried = guard.tries(from, &credentials).await;
-            let _ = tell.send(tried == Some(true));
-            if tried == Some(false) && !friend {
+            let _ = tell.send(tried.unwrap_or(Answer::No));
+            if tried == Some(Answer::No) && !friend {
                 sleep(BRAKE).await;
             }
         });
-        answer.await.unwrap_or(false)
+        answer.await.unwrap_or(Answer::No)
+    }
+
+    /// None if that was the last try from there for a while.
+    async fn code(&self, from: IpAddr, code: &str) -> Option<bool> {
+        let friend = self.guests.lock().unwrap().friend(from);
+        let turn = if friend {
+            None
+        } else {
+            Some(self.codes.clone().lock_owned().await)
+        };
+        // From here to the end without a pause, so nobody can leave halfway.
+        let mut guests = self.guests.lock().unwrap();
+        if guests.closed(from, Instant::now()) {
+            return None;
+        }
+        let right = Codes::load(&self.folder)
+            .and_then(|codes| {
+                codes
+                    .context("There is no key any more")?
+                    .accepts(code, SystemTime::now())
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("The code could not be checked: {e:#}");
+                false
+            });
+        guests.result(from, [0; 32], right, Instant::now());
+        if right {
+            return Some(true);
+        }
+        eprintln!("Sign-in from {from}: wrong code");
+        if turn.is_some() {
+            tokio::spawn(async move {
+                let _turn = turn;
+                sleep(CODE_BRAKE).await;
+            });
+        }
+        (!guests.closed(from, Instant::now())).then_some(false)
     }
 
     /// None if the password was not looked at.
-    async fn tries(&self, from: IpAddr, credentials: &Credentials) -> Option<bool> {
+    async fn tries(&self, from: IpAddr, credentials: &Credentials) -> Option<Answer> {
         let mut hash = Sha256::new_with_prefix(self.salt);
         hash.update(&credentials.username);
         hash.update([0]);
@@ -182,12 +238,23 @@ impl Guard {
         } else {
             false
         };
+        let code = match Codes::load(&self.folder) {
+            Ok(codes) => codes.is_some_and(|c| c.asks(from)),
+            Err(e) => {
+                eprintln!("Sign-in refused: {e:#}");
+                return None;
+            }
+        };
+        if right && code {
+            // Not signed in yet, so the wrong tries before this still count.
+            return Some(Answer::Code);
+        }
         let mut guests = self.guests.lock().unwrap();
         guests.result(from, hash, right, Instant::now());
         if !right {
             eprintln!("Sign-in from {from} failed: wrong name or password");
         }
-        Some(right)
+        Some(if right { Answer::Yes } else { Answer::No })
     }
 }
 
@@ -222,7 +289,39 @@ struct Entry {
     new: Mutex<Option<Session>>,
     from: IpAddr,
     /// A place among those at the door, given back by whoever signs in.
-    stranger: Arc<Mutex<Option<Place>>>,
+    stranger: Mutex<Option<Place>>,
+    seat: Arc<Seat>,
+    /// Codes from the page.
+    codes: mpsc::UnboundedSender<String>,
+}
+
+impl Entry {
+    /// Take the place of the present session. Only once.
+    async fn enter(&self) -> bool {
+        let mut present = self.present.lock().await;
+        let Some(new) = self.new.lock().unwrap().take() else {
+            return false;
+        };
+        self.stranger.lock().unwrap().take();
+        if let Some(old) = present.replace(new) {
+            old.leave().await;
+        }
+        true
+    }
+
+    /// Ends when this connection has to.
+    async fn check_codes(&self, mut codes: mpsc::UnboundedReceiver<String>) {
+        while let Some(code) = codes.recv().await {
+            match self.guard.code(self.from, &code).await {
+                Some(true) if self.enter().await => {
+                    println!("Signed in with a code");
+                    self.seat.unlock();
+                }
+                Some(false) => self.seat.wrong_code(),
+                _ => return,
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -239,18 +338,19 @@ impl CredentialValidator for Entry {
         credentials: &Credentials,
         origin: CredentialOrigin,
     ) -> Result<CredentialDecision, CredentialValidationError> {
-        if !self.guard.admits(self.from, credentials, origin).await {
-            return Ok(CredentialDecision::Reject);
-        }
-        let mut present = self.present.lock().await;
-        let Some(new) = self.new.lock().unwrap().take() else {
-            return Ok(CredentialDecision::Reject);
+        let accept = match self.guard.admits(self.from, credentials, origin).await {
+            Answer::No => false,
+            Answer::Yes => self.enter().await,
+            Answer::Code => {
+                self.seat.lock(self.codes.clone());
+                true
+            }
         };
-        self.stranger.lock().unwrap().take();
-        if let Some(old) = present.replace(new) {
-            old.leave().await;
-        }
-        Ok(CredentialDecision::Accept)
+        Ok(if accept {
+            CredentialDecision::Accept
+        } else {
+            CredentialDecision::Reject
+        })
     }
 }
 
@@ -259,7 +359,12 @@ struct Welcome(Arc<Seat>);
 
 impl ConnectionHandler for Welcome {
     fn on_connection_info(&mut self, info: &ConnectionInfo) {
-        println!("Signed in: {}", info.client_name.escape_debug());
+        let what = if self.0.locked() {
+            "Code needed"
+        } else {
+            "Signed in"
+        };
+        println!("{what}: {}", info.client_name.escape_debug());
         self.0.connected(info);
     }
 }
@@ -273,13 +378,13 @@ impl Drop for Leaving {
     }
 }
 
-pub async fn serve(host: Host, listener: TcpListener) -> Result<()> {
+pub async fn serve(host: Host, folder: PathBuf, listener: TcpListener) -> Result<()> {
     // SAFETY: only reads a flag of this process.
     ensure!(
         unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 0,
         "Passwords cannot be checked under NoNewPrivileges. Run breezerdp session setup again."
     );
-    let guard = Arc::new(Guard::new(CHECKER.into(), name()?));
+    let guard = Arc::new(Guard::new(folder, CHECKER.into(), name()?));
     let host = Arc::new(host);
     let present = Arc::new(Queue::new(None));
     tokio::task::LocalSet::new()
@@ -317,8 +422,8 @@ async fn connection(
     let cut = Arc::new(Notify::new());
     let from = home(peer.ip());
     let place = Place::take(&guard.guests, from, cut.clone());
-    let stranger = Arc::new(Mutex::new(Some(place)));
-    let entry = Entry {
+    let (codes, entered) = mpsc::unbounded_channel();
+    let entry = Arc::new(Entry {
         guard,
         present,
         new: Mutex::new(Some(Session {
@@ -328,13 +433,19 @@ async fn connection(
             gone,
         })),
         from,
-        stranger: stranger.clone(),
-    };
-    server.set_credential_validator(Some(Arc::new(entry)));
+        stranger: Mutex::new(Some(place)),
+        seat: seat.seat.clone(),
+        codes,
+    });
+    server.set_credential_validator(Some(entry.clone()));
+    let stranger = || entry.stranger.lock().unwrap().is_some();
     let line = stream.as_fd().try_clone_to_owned();
     let late = async {
         sleep(PATIENCE).await;
-        if stranger.lock().unwrap().is_none() {
+        if stranger() && entry.seat.locked() {
+            sleep(CODE_TIME).await;
+        }
+        if !stranger() {
             std::future::pending::<()>().await;
         }
     };
@@ -342,16 +453,16 @@ async fn connection(
         end = Box::pin(server.run_connection(stream)) => end.map_err(anyhow::Error::from),
         () = cut.notified() => {
             // Either somebody signed in, or too many are at the door.
-            let crowded = stranger.lock().unwrap().is_some();
-            let why = if crowded { "Its place was needed" } else { "Another client took over" };
+            let why = if stranger() { "Its place was needed" } else { "Another client took over" };
             Err(anyhow::anyhow!(why))
         }
         () = late => Err(anyhow::anyhow!("No sign-in")),
+        () = entry.check_codes(entered) => Err(anyhow::anyhow!("Too many wrong codes")),
     };
     leaving.1 = end.is_err();
     let why = end.err().map(|e| format!(": {e:#}")).unwrap_or_default();
     eprintln!("{peer} left after {} s{why}", start.elapsed().as_secs());
-    if stranger.lock().unwrap().is_some()
+    if stranger()
         && let Ok(line) = line
     {
         let _ = timeout(GOODBYE, last_words(line.into())).await;
@@ -387,7 +498,7 @@ given=$(/usr/bin/od -An -c | /usr/bin/tr -d ' \\n')
 ";
         std::fs::write(&program, text).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let guard = Arc::new(Guard::new(program, "me".into()));
+        let guard = Arc::new(Guard::new(dir.clone(), program, "me".into()));
         (guard, dir)
     }
 
@@ -398,6 +509,10 @@ given=$(/usr/bin/od -An -c | /usr/bin/tr -d ' \\n')
     }
 
     async fn ask_from(from: IpAddr, guard: &Arc<Guard>, user: &str, password: &str) -> bool {
+        answer(from, guard, user, password).await == Answer::Yes
+    }
+
+    async fn answer(from: IpAddr, guard: &Arc<Guard>, user: &str, password: &str) -> Answer {
         let credentials = Credentials {
             username: user.into(),
             password: password.into(),
@@ -424,7 +539,7 @@ given=$(/usr/bin/od -An -c | /usr/bin/tr -d ' \\n')
             domain: None,
         };
         let origin = CredentialOrigin::CredSspDelegated;
-        assert!(!guard.admits(MINE, &delegated, origin).await);
+        assert_eq!(guard.admits(MINE, &delegated, origin).await, Answer::No);
 
         // The same one again is no new try.
         for _ in 0..9 {
@@ -442,6 +557,26 @@ given=$(/usr/bin/od -An -c | /usr/bin/tr -d ' \\n')
         let other = IpAddr::from([10, 0, 0, 2]);
         assert!(ask_from(other, &guard, "me", "right one").await);
         assert!(!ask(&guard, "me", "right one").await, "still closed");
+
+        // With codes the password is only the first half, and does not make
+        // up for wrong ones before.
+        let other = IpAddr::from([10, 0, 0, 3]);
+        let home = IpAddr::from([192, 168, 0, 1]);
+        let key = b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\n192.168.0.0/16";
+        session::write_private(&dir.join("code"), key).unwrap();
+        assert!(ask_from(home, &guard, "me", "right one").await);
+        for i in 0..4 {
+            assert_eq!(answer(other, &guard, "me", "right one").await, Answer::Code);
+            assert_eq!(guard.code(other, "").await, Some(false), "{i}");
+        }
+        assert!(!guard.guests.lock().unwrap().friend(other));
+        assert_eq!(answer(other, &guard, "me", "right one").await, Answer::Code);
+        assert_eq!(guard.code(other, "12345").await, None, "the fifth");
+        assert_eq!(answer(other, &guard, "me", "right one").await, Answer::No);
+        assert!(ask_from(home, &guard, "me", "right one").await);
+        // A damaged key lets nobody in, not even from home.
+        session::write_private(&dir.join("code"), b"?").unwrap();
+        assert!(!ask_from(home, &guard, "me", "right one").await);
 
         // A checker that hangs or is missing admits nobody.
         let start = Instant::now();

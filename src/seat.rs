@@ -21,6 +21,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc::UnboundedSender;
 
 /// How long a client whose line broke finds its display again.
 const RETURN: Duration = Duration::from_secs(300);
@@ -50,6 +51,9 @@ struct State {
     controller: Option<Controller>,
     /// Ctrl, Alt, Shift and D.
     held: [bool; 4],
+    /// Where codes go. Until one is right there is nothing but the page that
+    /// asks for it: no displays, no clipboard, no sound.
+    lock: Option<UnboundedSender<String>>,
 }
 
 /// Who left which display, until when it is kept for them.
@@ -99,12 +103,51 @@ impl Seat {
                 at: None,
                 controller: None,
                 held: [false; 4],
+                lock: None,
             }),
         })
     }
 
     pub fn connected(self: &Arc<Self>, info: &ConnectionInfo) {
         let mut state = self.state.lock().unwrap();
+        state.present = true;
+        state.newcomer = false;
+        state.client = info.client_name.clone();
+        state.windows = info.keyboard_layout;
+        // Our viewer up to 0.3 leaves repeating to the host.
+        state.repeats = info.client_name != "BreezeRDP" || info.client_build != 0;
+        self.layout
+            .rescale(info.desktop_scale_factor.unwrap_or(100));
+        if state.lock.is_some() {
+            self.page.lock().unwrap().ask();
+            self.wake.set();
+        } else {
+            self.enter(&mut state);
+        }
+    }
+
+    /// The password was right, but a code has to follow.
+    pub fn lock(&self, codes: UnboundedSender<String>) {
+        self.state.lock().unwrap().lock = Some(codes);
+    }
+
+    pub fn locked(&self) -> bool {
+        self.state.lock().unwrap().lock.is_some()
+    }
+
+    pub fn unlock(self: &Arc<Self>) {
+        let mut state = self.state.lock().unwrap();
+        if state.lock.take().is_some() && state.present {
+            self.enter(&mut state);
+        }
+    }
+
+    pub fn wrong_code(&self) {
+        self.page.lock().unwrap().wrong_code();
+        self.wake.set();
+    }
+
+    fn enter(self: &Arc<Self>, state: &mut State) {
         let back = self
             .left
             .lock()
@@ -112,18 +155,10 @@ impl Seat {
             .take()
             .filter(|(client, _, until)| {
                 // The name is only a hint. Who got here knows the password.
-                *client == info.client_name && Instant::now() < *until
+                *client == state.client && Instant::now() < *until
             });
-        state.present = true;
-        state.newcomer = false;
-        state.client = info.client_name.clone();
-        state.windows = info.keyboard_layout;
-        // Our viewer up to 0.3 leaves repeating to the host.
-        state.repeats = info.client_name != "BreezeRDP" || info.client_build != 0;
         state.goal = back.map_or(Goal::Only, |(_, number, _)| Goal::Return(number));
-        self.layout
-            .rescale(info.desktop_scale_factor.unwrap_or(100));
-        self.show_page(&mut state, None);
+        self.show_page(state, None);
     }
 
     /// A correct password. Before that nothing here may change.
@@ -211,7 +246,7 @@ impl Seat {
         let name = format!(":{number}");
         let controller = Controller::at(&name, self.layout.clone(), !own);
         let mut state = self.state.lock().unwrap();
-        if !state.present || state.at.is_some() {
+        if !state.present || state.at.is_some() || state.lock.is_some() {
             return;
         }
         match controller {
@@ -269,6 +304,14 @@ pub struct Input(pub Arc<Seat>);
 impl RdpServerInputHandler for Input {
     fn keyboard(&mut self, event: KeyboardEvent) {
         let mut state = self.0.state.lock().unwrap();
+        // Keyboards on a screen send letters, not keys.
+        if let KeyboardEvent::UnicodePressed(letter) = event
+            && state.controller.is_none()
+        {
+            self.0.page.lock().unwrap().letter(letter);
+            self.0.wake.set();
+            return;
+        }
         let key = match event {
             KeyboardEvent::Pressed { code, extended, .. } => Some((code, extended, true)),
             KeyboardEvent::Released { code, extended, .. } => Some((code, extended, false)),
@@ -430,7 +473,11 @@ impl View {
                 let (w, h) = (self.width, self.height);
                 let mut page = seat.page.lock().unwrap();
                 let (drawn, chosen) = page.draw(w, h, seat.layout.scale(), self.whole);
+                let code = page.code();
                 drop(page);
+                if let (Some(code), Some(codes)) = (code, &seat.state.lock().unwrap().lock) {
+                    let _ = codes.send(code);
+                }
                 self.whole = false;
                 if let Some(number) = chosen {
                     seat.choose(number);

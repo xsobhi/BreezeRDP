@@ -4,7 +4,7 @@
 Uses a throwaway home, its own X displays and a loopback port. Needs Xvfb,
 xfreerdp3, ImageMagick, xdotool and GTK 3 for Python. Usage: session.py BREEZERDP [-- desktop]
 """
-import array, math, os, pwd, re, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
+import array, base64, hmac, math, os, pwd, re, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 
 # The host lists every display of this user and looks at them. Real ones have
 # no place in a test: run it as `unshare -m` with an empty /tmp, for example.
@@ -504,6 +504,59 @@ def account():
     a = sign(me, "right one", port=relay("127.0.0.2"))
     until("signing in through a crowd", lambda: b.poll() is not None and same((1280, 800)), 40)
     print("ok  a crowd at the door keeps nobody out who was here before")
+
+    # Two steps. The present session is one that signed in without a code.
+    setup = subprocess.Popen([BIN, "session", "code", "--trust", "127.0.0.2"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    for line in setup.stdout:
+        if re.fullmatch("[A-Z2-7]{32}\n", line):
+            break
+    key = base64.b32decode(line.strip())
+
+    def code(after=0):
+        """A code of a later time than `after`, and that time."""
+        until("the next code", lambda: time.time() // 30 > after, 40)
+        step = int(time.time() // 30)
+        mac = hmac.new(key, step.to_bytes(8, "big"), "sha1").digest()
+        number = int.from_bytes(mac[mac[19] & 15:][:4], "big") & 0x7FFFFFFF
+        return f"{number % 10**6:06}", step
+
+    now, step = code()
+    told = setup.communicate(f"12\n{now}\n")[0]
+    assert setup.returncode == 0 and "a code is needed" in told, told
+    assert os.stat(f"{ROOT}/home/.config/breezerdp/code").st_mode & 0o77 == 0
+    b = sign(me, "right one", size=(1024, 768), port=relay("127.0.0.2"))
+    until("a trusted address needs no code", lambda: a.poll() is not None and same((1024, 768)), 40)
+    looked = lambda: log("host").count("At display")
+    before = looked()
+    wrong = lambda: log("host").count(": wrong code")
+
+    def enter(digits):
+        tool("xdotool", "mousemove", "20", "20", "click", "1", "sleep", "0.5", "key", "--delay", "60", *digits)
+
+    c = sign(me, "right one", port=relay("127.0.0.5"))
+    until("the page asks", lambda: "Code needed" in log("host"), 40)
+    time.sleep(6)
+    assert b.poll() is None and looked() == before, "a password alone changes nothing"
+    enter(now)
+    until("a used code is refused", lambda: wrong() == 1)
+    now, step = code(step)
+    assert b.poll() is None and looked() == before
+    time.sleep(1)
+    enter(now)
+    until("the right code", lambda: b.poll() is not None and same((1280, 800)), 40)
+    assert looked() == before + 1
+    a = c
+    c = sign(me, "right one", port=relay("127.0.0.6"))
+    until("the page asks again", lambda: log("host").count("Code needed") == 2, 40)
+    time.sleep(4)
+    for i in range(5):
+        enter("000000")
+        until(f"wrong code {i + 1}", lambda: wrong() == i + 2)
+        time.sleep(1)
+    until("five wrong codes end it", lambda: c.poll() is not None, 40)
+    assert a.poll() is None and same((1280, 800)) and now not in log("host")
+    subprocess.run([BIN, "session", "code", "--off"], env=env, check=True, stdout=subprocess.DEVNULL)
+    print("ok  a code follows the password, once, and before it nothing changes")
     assert "right one" not in log("host") and "wrong one" not in log("host")
     stop(a)
     stop(door)

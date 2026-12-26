@@ -77,6 +77,8 @@ loginctl enable-linger   # start with the computer, without anyone signed in
 
 `setup --system-password` uses the password your Linux user already has and stores none. NLA cannot do that, so the client sends the password inside TLS and `unix_chkpwd` of PAM checks it before anything is shown. Compare the certificate fingerprint when a client first asks: whoever you accept there gets this password. Clients that insist on NLA cannot sign in this way, and most show a general connection error for a wrong password.
 
+`breezerdp session code` adds a second step to that: it shows a key for an app like Google Authenticator, and from then on a page asks for the app's six digits after the password. Until they are right there is no desktop, no list of displays, no clipboard and no sound, and whoever is signed in stays. A code counts once, and five wrong ones close sign-in for that address like wrong passwords do. `--trust 10.0.0.0/8` asks nobody at those addresses, `--off` ends it. The clock of the computer has to be right. Every new connection is asked, also after a lost line.
+
 - The desktop is `~/.xsession` if you have one, otherwise LXQt or Xfce. To choose another, append `--` and the command.
 - The screen takes the size of the client's window, up to 5120×2880. Programs started after that use its scale.
 - The keyboard layout follows the client. `--keyboard us,ara` sets fixed layouts, switched with Alt+Shift.

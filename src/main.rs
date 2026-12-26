@@ -5,6 +5,8 @@ mod capture;
 mod client;
 #[cfg(target_os = "linux")]
 mod clip;
+#[cfg(target_os = "linux")]
+mod code;
 mod delta;
 mod desktop;
 mod diagnostics;

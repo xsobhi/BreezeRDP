@@ -30,6 +30,8 @@ pub struct Page {
     /// The one chosen before. It comes first.
     pub last: Option<u32>,
     note: Option<String>,
+    /// Asks for a code instead of showing displays.
+    asking: Option<Asking>,
     events: Vec<egui::Event>,
     at: Pos2,
     pressed: bool,
@@ -39,6 +41,20 @@ pub struct Page {
     follow: bool,
     dirty: bool,
 }
+
+#[derive(Default)]
+struct Asking {
+    digits: String,
+    /// The digits are complete and wait for their answer.
+    sent: bool,
+    taken: bool,
+    wrong: bool,
+}
+
+/// Digits in a code.
+const DIGITS: usize = 6;
+/// Deletes the last digit.
+const BACK_KEY: char = '\u{8}';
 
 #[derive(Clone, Copy)]
 enum Step {
@@ -61,6 +77,7 @@ impl Page {
             selected: 0,
             last,
             note: None,
+            asking: None,
             events: Vec::new(),
             at: Pos2::ZERO,
             pressed: false,
@@ -73,6 +90,7 @@ impl Page {
 
     /// Start afresh, with a line about why it opened.
     pub fn open(&mut self, note: Option<String>) {
+        self.asking = None;
         self.list = None;
         self.pictures.clear();
         self.all = false;
@@ -82,6 +100,55 @@ impl Page {
         self.steps.clear();
         (self.pressed, self.enter) = (false, false);
         self.dirty = true;
+    }
+
+    /// Ask for a code before anything else.
+    pub fn ask(&mut self) {
+        self.open(None);
+        self.asking = Some(Asking::default());
+    }
+
+    pub fn wrong_code(&mut self) {
+        if let Some(asking) = &mut self.asking {
+            *asking = Asking {
+                wrong: true,
+                ..Asking::default()
+            };
+        }
+        self.dirty = true;
+    }
+
+    /// A code that was just completed.
+    pub fn code(&mut self) -> Option<String> {
+        let asking = self.asking.as_mut().filter(|a| a.sent && !a.taken)?;
+        asking.taken = true;
+        Some(asking.digits.clone())
+    }
+
+    fn digit(&mut self, digit: char) {
+        let Some(asking) = self.asking.as_mut().filter(|a| !a.sent) else {
+            return;
+        };
+        if digit == BACK_KEY {
+            asking.digits.pop();
+        } else if digit.is_ascii_digit() {
+            asking.digits.push(digit);
+            asking.sent = asking.digits.len() == DIGITS;
+        }
+        self.dirty = true;
+    }
+
+    /// From a keyboard that sends letters.
+    pub fn letter(&mut self, letter: u16) {
+        // Arabic and Persian digits as well.
+        let digit = match u32::from(letter) {
+            c @ 0x0660..=0x0669 => char::from_digit(c - 0x0660, 10),
+            c @ 0x06f0..=0x06f9 => char::from_digit(c - 0x06f0, 10),
+            c => char::from_u32(c),
+        };
+        if let Some(digit) = digit {
+            self.digit(digit);
+        }
     }
 
     pub fn set(&mut self, mut list: Vec<Found>) {
@@ -123,7 +190,21 @@ impl Page {
         list.clone().any(|f| f.number == number && f.own)
     }
 
-    pub fn key(&mut self, code: u8, _extended: bool, down: bool) {
+    pub fn key(&mut self, code: u8, extended: bool, down: bool) {
+        if self.asking.is_some() {
+            const PAD: &[u8] = b"789-456+1230";
+            let digit = match code {
+                0x02..=0x0a => Some(char::from(b'1' + code - 0x02)),
+                0x0b => Some('0'),
+                0x0e => Some(BACK_KEY),
+                0x47..=0x52 if !extended => Some(char::from(PAD[usize::from(code - 0x47)])),
+                _ => None,
+            };
+            if let Some(digit) = digit.filter(|_| down) {
+                self.digit(digit);
+            }
+            return;
+        }
         match (code, down) {
             (0x4b, true) => self.steps.push(Step::Left),
             (0x4d, true) => self.steps.push(Step::Right),
@@ -207,7 +288,13 @@ impl Page {
             events,
             ..Default::default()
         };
-        let out = ctx.run_ui(input, |ui| chosen = self.cards(ui).or(chosen));
+        let out = ctx.run_ui(input, |ui| {
+            if self.asking.is_some() {
+                self.keypad(ui);
+            } else {
+                chosen = self.cards(ui).or(chosen);
+            }
+        });
         let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
         let [r, g, b, _] = BACK.to_array();
         let mut pixels = vec![[b, g, r, 255]; width * height];
@@ -219,6 +306,71 @@ impl Page {
         );
         let pixels = pixels.into_iter().map(u32::from_le_bytes).collect();
         (Some(pixels), chosen)
+    }
+
+    /// Six places and the keys to fill them, for clients without a keyboard.
+    fn keypad(&mut self, ui: &mut Ui) {
+        let area = ui.max_rect();
+        ui.painter().rect_filled(area, 0., BACK);
+        let Some(asking) = &self.asking else { return };
+        let line = match asking {
+            Asking { sent: true, .. } => "Checking",
+            Asking { wrong: true, .. } => "That code was not right. Wait for the next one.",
+            _ => "It is in the app for codes on your phone.",
+        };
+        let digits: Vec<char> = asking.digits.chars().collect();
+        // It all has to fit on a phone held sideways, beside a keyboard.
+        let unit = (area.height() / 420.)
+            .min(area.width() / 340.)
+            .clamp(0.5, 1.);
+        let text = |at: Pos2, size: f32, color: Color, text: &str| {
+            let font = FontId::proportional(size * unit);
+            ui.painter()
+                .text(at, Align2::CENTER_CENTER, text, font, color);
+        };
+        let middle = area.center().x;
+        let mut y = area.min.y + (area.height() - 400. * unit) / 2. + 20. * unit;
+        text(pos2(middle, y), 28., TEXT, "Enter your code");
+        y += 34. * unit;
+        text(pos2(middle, y), 15., DIM, line);
+        y += 46. * unit;
+        for i in 0..DIGITS {
+            let x = middle + (i as f32 - 2.5) * 48. * unit;
+            let place = Rect::from_center_size(pos2(x, y), vec2(40., 48.) * unit);
+            frame(ui, place, i == digits.len(), false);
+            if let Some(digit) = digits.get(i) {
+                text(place.center(), 26., TEXT, &digit.to_string());
+            }
+        }
+        y += 66. * unit;
+        let mut hit = None;
+        for (i, key) in "123456789 0<".chars().enumerate() {
+            if key == ' ' {
+                continue;
+            }
+            let x = middle + ((i % 3) as f32 - 1.) * 98. * unit;
+            let place = pos2(x, y + (i / 3) as f32 * 60. * unit);
+            let place = Rect::from_center_size(place, vec2(90., 52.) * unit);
+            let button = ui.interact(place, ui.id().with(i), Sense::click());
+            frame(ui, place, false, button.hovered());
+            let name = if key == '<' {
+                "Delete".into()
+            } else {
+                key.to_string()
+            };
+            text(
+                place.center(),
+                if key == '<' { 15. } else { 22. },
+                TEXT,
+                &name,
+            );
+            if button.clicked() {
+                hit = Some(if key == '<' { BACK_KEY } else { key });
+            }
+        }
+        if let Some(key) = hit {
+            self.digit(key);
+        }
     }
 
     fn cards(&mut self, ui: &mut Ui) -> Option<u32> {
@@ -461,6 +613,72 @@ mod tests {
     }
 
     #[test]
+    fn a_code_comes_from_keys_letters_and_fingers() {
+        for (width, height, scale) in [(1628, 768, 200), (1080, 2340, 300), (400, 300, 100)] {
+            let mut page = page();
+            page.ask();
+            assert!(page.list.is_none(), "it still knows displays");
+            let draw = |page: &mut Page| {
+                assert_eq!(page.draw(width, height, scale, false).1, None);
+            };
+            draw(&mut page);
+            // 1 on the row, 2 on the pad, a slip, 3 as an Arabic letter.
+            for (code, extended) in [(0x02, false), (0x50, false), (0x0b, false), (0x0e, false)] {
+                page.key(code, extended, true);
+                page.key(code, extended, false);
+            }
+            page.key(0x50, true, true);
+            page.letter(0x0663);
+            page.letter(u16::from(b'x'));
+            draw(&mut page);
+            assert_eq!(page.asking.as_ref().unwrap().digits, "123");
+            // The 5 of the keypad is in the middle of the page.
+            let ratio = scale as f32 / 100.;
+            let (w, h) = (width as f32 / ratio, height as f32 / ratio);
+            let unit = (h / 420.).min(w / 340.).clamp(0.5, 1.);
+            let y = ((h - 400. * unit) / 2. + (20. + 34. + 46. + 66. + 60.) * unit) * ratio;
+            let press = |page: &mut Page, pressed| {
+                page.mouse(MouseEvent::Button {
+                    x: (width / 2) as u16,
+                    y: y as u16,
+                    button: MouseButton::Left,
+                    pressed,
+                });
+                draw(page);
+            };
+            for done in 0..3 {
+                assert_eq!(page.code(), None, "{done}");
+                press(&mut page, true);
+                press(&mut page, false);
+            }
+            assert_eq!(page.code().as_deref(), Some("123555"));
+            assert_eq!(page.code(), None, "once");
+            page.key(0x02, false, true);
+            assert_eq!(page.asking.as_ref().unwrap().digits.len(), DIGITS);
+            save(&mut page, width, height, scale, "code");
+            page.wrong_code();
+            assert_eq!(page.asking.as_ref().unwrap().digits, "");
+            page.open(None);
+            assert!(page.asking.is_none());
+        }
+    }
+
+    /// For a look at it.
+    fn save(page: &mut Page, width: usize, height: usize, scale: u32, name: &str) {
+        let Some(dir) = std::env::var_os("BREEZE_TEST_PREVIEWS") else {
+            return;
+        };
+        let pixels = page.draw(width, height, scale, true).0.unwrap();
+        let rgb: Vec<u8> = pixels
+            .iter()
+            .flat_map(|p| p.to_be_bytes()[1..].to_vec())
+            .collect();
+        let path = std::path::PathBuf::from(dir).join(format!("{name}-{width}.png"));
+        let kind = xcap::image::ColorType::Rgb8;
+        xcap::image::save_buffer(path, &rgb, width as u32, height as u32, kind).unwrap();
+    }
+
+    #[test]
     fn a_finger_chooses_at_any_scale() {
         for (width, height, scale) in [(1280, 800, 100), (1080, 2340, 300), (400, 300, 100)] {
             let mut page = page();
@@ -481,16 +699,7 @@ mod tests {
                 "{width}"
             );
             while page.draw(width, height, scale, false).0.is_some() {}
-            if let Some(dir) = std::env::var_os("BREEZE_TEST_PREVIEWS") {
-                let pixels = page.draw(width, height, scale, true).0.unwrap();
-                let rgb: Vec<u8> = pixels
-                    .iter()
-                    .flat_map(|p| p.to_be_bytes()[1..].to_vec())
-                    .collect();
-                let path = std::path::PathBuf::from(dir).join(format!("displays-{width}.png"));
-                let kind = xcap::image::ColorType::Rgb8;
-                xcap::image::save_buffer(path, &rgb, width as u32, height as u32, kind).unwrap();
-            }
+            save(&mut page, width, height, scale, "displays");
         }
     }
 }

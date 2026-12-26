@@ -7,6 +7,7 @@ use crate::{
     auth::{self, Identity},
     capture::{Display, Source},
     clip::Clipboard,
+    code::{self, Net},
     displays,
     gfx::Graphics,
     host::local_address,
@@ -50,6 +51,7 @@ const FIRST_SIZE: DesktopSize = DesktopSize {
     width: 1920,
     height: 1080,
 };
+const NO_CODES: &str = "Codes after the password work only with --system-password. Turn them off with: breezerdp session code --off";
 /// Wrong passwords in a row before sign-in is closed for a while.
 const TRIES: u32 = 5;
 const SHUT: Duration = Duration::from_secs(60);
@@ -89,6 +91,16 @@ pub enum Action {
         /// Command that runs the desktop. By default ~/.xsession, LXQt or Xfce
         #[arg(last = true)]
         desktop: Vec<String>,
+    },
+    /// Ask for a six-digit code from an app on your phone after the password.
+    /// Needs `setup --system-password`
+    Code {
+        /// Do not ask clients with these addresses, like 10.0.0.0/8
+        #[arg(long)]
+        trust: Vec<Net>,
+        /// Ask nobody any more, and forget the key
+        #[arg(long, conflicts_with = "trust")]
+        off: bool,
     },
     /// The service that keeps the desktop
     #[command(hide = true)]
@@ -141,6 +153,7 @@ pub fn run(action: Action) -> Result<()> {
             let sign_in = (!system_password).then_some((user, generate));
             setup(bind, sign_in, keyboard, no_sound, udp, no_start, desktop)
         }
+        Action::Code { trust, off } => code::setup(&config(true)?, &account::name()?, trust, off),
         Action::Desktop { command } => desktop(command),
         Action::Host {
             bind,
@@ -222,7 +235,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&new, path).with_context(|| format!("Cannot write {}", path.display()))
 }
 
-fn read_private(path: &Path) -> Result<Vec<u8>> {
+pub fn read_private(path: &Path) -> Result<Vec<u8>> {
     let info = fs::metadata(path)
         .with_context(|| format!("{} is missing. Run breezerdp session setup", path.display()))?;
     ensure!(
@@ -305,6 +318,7 @@ fn setup(
     }
     let dir = config(true)?;
     let system_password = sign_in.is_none();
+    ensure!(system_password || !dir.join("code").exists(), "{NO_CODES}");
     let how = if let Some((user, generate)) = sign_in {
         choose_password(bind, user, generate)?
     } else {
@@ -886,6 +900,7 @@ async fn host(
         folder: runtime()?,
         left: Left::default(),
     };
+    ensure!(system_password || !dir.join("code").exists(), "{NO_CODES}");
     let own = (!system_password).then(|| own_password(&dir)).transpose()?;
     let listener = TcpListener::bind(bind)
         .await
@@ -896,7 +911,7 @@ async fn host(
         auth::format_pin(&host.identity.pin)
     );
     let Some(own) = own else {
-        return account::serve(host, listener).await;
+        return account::serve(host, dir, listener).await;
     };
     let at = host.seat();
     let door = Door {
