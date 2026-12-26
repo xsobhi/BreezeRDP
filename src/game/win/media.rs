@@ -26,16 +26,17 @@ impl Share {
     pub fn new(gpu: &Gpu) -> Result<Self> {
         let (mut token, mut manager) = (0, None);
         unsafe {
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager).context("Device manager")?;
             let manager = manager.context("No device manager")?;
-            manager.ResetDevice(&gpu.device, token)?;
+            (manager.ResetDevice(&gpu.device, token)).context("Device for the manager")?;
             Ok(Self(manager))
         }
     }
 
     pub fn with(&self, transform: &IMFTransform) -> Result<()> {
         let manager = windows::core::Interface::as_raw(&self.0) as usize;
-        unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager)? };
+        let share = unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager) };
+        share.context("It refuses this graphics card")?;
         Ok(())
     }
 }
@@ -110,7 +111,7 @@ pub fn output(transform: &IMFTransform) -> Result<Output> {
         match result {
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(Output::Nothing),
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => Ok(Output::Changed),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e).context("No output"),
             Ok(()) => Ok(sample.map_or(Output::Nothing, Output::Sample)),
         }
     }

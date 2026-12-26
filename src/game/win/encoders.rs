@@ -37,10 +37,12 @@ impl Encoders {
                 Ok(encoder) => {
                     let Settings { size, refused, .. } = &encoder.settings;
                     let Size { width, height, fps } = size;
-                    let name = self.name();
-                    (self.tell)(format!(
-                        "{name}: {width}x{height} at {fps}, does not know {refused:?}"
-                    ));
+                    let mut text = format!("{}: {width}x{height} at {fps}", self.name());
+                    if !refused.is_empty() {
+                        let list: Vec<_> = refused.iter().copied().collect();
+                        text += &format!(", without these settings: {}", list.join(", "));
+                    }
+                    (self.tell)(text);
                     return Ok(encoder);
                 }
                 Err(e) => self.failed(&e, 1),

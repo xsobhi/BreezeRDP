@@ -1,5 +1,6 @@
 //! One picture at a time, on whatever this computer has; without a graphics
 //! card on the processor.
+mod cards;
 mod input;
 mod sound;
 mod way;

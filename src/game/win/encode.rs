@@ -34,13 +34,15 @@ pub struct Encoder {
 impl Encoder {
     pub fn new(gpu: &Gpu, kind: &IMFActivate, size: Size, bitrate: u32) -> Result<Self> {
         unsafe {
-            let transform: IMFTransform = kind.ActivateObject()?;
+            let transform: IMFTransform = kind.ActivateObject().context("It does not start")?;
             let about = transform.GetAttributes().ok();
             let is = |key| about.as_ref().and_then(|a| a.GetUINT32(key).ok()) == Some(1);
             let mut events = None;
             if is(&MF_TRANSFORM_ASYNC) {
                 let about = about.as_ref().context("No attributes")?;
-                about.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                about
+                    .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                    .context("Unlock")?;
                 events = Some(Events::of(&transform)?);
                 Share::new(gpu)?.with(&transform)?;
             }
@@ -73,15 +75,21 @@ impl Encoder {
             self.settings.effort();
         }
         unsafe {
-            (self.transform).SetOutputType(0, &self.settings.output()?, 0)?;
-            (self.transform).SetInputType(0, &self.settings.input()?, 0)?;
+            (self.transform)
+                .SetOutputType(0, &self.settings.output()?, 0)
+                .context("Output format")?;
+            (self.transform)
+                .SetInputType(0, &self.settings.input()?, 0)
+                .context("Input format")?;
             // Setting the formats puts these back on some.
             self.settings.bitrate();
             for message in [
                 MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
                 MFT_MESSAGE_NOTIFY_START_OF_STREAM,
             ] {
-                self.transform.ProcessMessage(message, 0)?;
+                (self.transform)
+                    .ProcessMessage(message, 0)
+                    .context("Start")?;
             }
         }
         self.read_head();
@@ -157,7 +165,9 @@ impl Encoder {
             sample.SetSampleDuration(long)?;
             self.count += 1;
             self.events.as_mut().map_or(Ok(()), Events::wants)?;
-            self.transform.ProcessInput(0, &sample, 0)?;
+            (self.transform)
+                .ProcessInput(0, &sample, 0)
+                .context("It does not take the picture")?;
         }
         loop {
             self.events.as_mut().map_or(Ok(()), Events::has)?;
