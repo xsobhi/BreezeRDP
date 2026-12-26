@@ -11,6 +11,7 @@ fn invitation_and_viewer_arguments() {
         choices: Choices {
             reconnect: true,
             profile: Profile::Slow,
+            start: Start::Large,
             ..Default::default()
         },
         ..Default::default()
@@ -337,4 +338,18 @@ fn a_slow_click_counts() {
         });
     }
     assert!(clicked);
+}
+
+#[test]
+fn letters_on_any_accent_colour_can_be_read() {
+    let light = |c: Color| {
+        let c = egui::Rgba::from(c);
+        0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b() + 0.05
+    };
+    for rgb in 0..1000u32 {
+        let part = |n: u32| (n % 10 * 28) as u8;
+        let fill = Color::from_rgb(part(rgb), part(rgb / 10), part(rgb / 100));
+        let (a, b) = (light(fill), light(look::on(fill)));
+        assert!(a.max(b) / a.min(b) >= 4.5, "{fill:?}");
+    }
 }

@@ -65,7 +65,9 @@ pub fn accent(ctx: &egui::Context) {
 
 /// Black or white letters, whichever can be read better on this colour.
 pub fn on(fill: Color) -> Color {
-    if egui::Rgba::from(fill).intensity() > 0.18 {
+    let c = egui::Rgba::from(fill);
+    // Black and white are equally far from this brightness.
+    if 0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b() > 0.179 {
         Color::BLACK
     } else {
         Color::WHITE

@@ -639,8 +639,9 @@ mod window {
             let Some((_, area)) = monitor(window) else {
                 return;
             };
-            let w = outer[2] - outer[0] - inner[2] + width as i32;
-            let h = outer[3] - outer[1] - inner[3] + height as i32;
+            // The picture of a full screen is larger than a window can be.
+            let w = (outer[2] - outer[0] - inner[2] + width as i32).min(area[2] - area[0]);
+            let h = (outer[3] - outer[1] - inner[3] + height as i32).min(area[3] - area[1]);
             let x = area[0] + (area[2] - area[0] - w).max(0) / 2;
             let y = area[1] + (area[3] - area[1] - h).max(0) / 2;
             SetWindowPos(window, 0, x, y, w, h, 0x14);

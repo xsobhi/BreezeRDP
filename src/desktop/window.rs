@@ -128,6 +128,7 @@ impl Desktop {
         let more = look::quiet(ui, "More      ");
         arrow(ui, more.rect.right_center() - vec2(18., -1.), false);
         egui::Popup::menu(&more).width(190.).show(|ui| {
+            look::roomy(ui);
             ui.add_enabled_ui(!busy, |ui| {
                 for (page, label) in [
                     (Page::Saved, "Saved computers"),
@@ -231,6 +232,7 @@ impl Desktop {
                 .align(egui::RectAlign::BOTTOM_END)
                 .width(width)
                 .show(|ui| {
+                    look::roomy(ui);
                     egui::ScrollArea::vertical()
                         .max_height(134.)
                         .show(ui, |ui| {
