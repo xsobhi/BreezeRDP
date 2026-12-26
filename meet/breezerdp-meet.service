@@ -1,0 +1,17 @@
+# For the systemd of an ordinary user, who is also the one to run `add`:
+#   ~/.config/systemd/user/breezerdp-meet.service
+#   systemctl --user enable --now breezerdp-meet; loginctl enable-linger
+[Unit]
+Description=Meeting server for BreezeRDP Link
+
+[Service]
+Environment=BREEZE_MEET_URL=https://meet.example/
+ExecStart=%h/.local/bin/breezerdp-meet run
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+MemoryMax=512M
+LimitNOFILE=8192
+
+[Install]
+WantedBy=default.target

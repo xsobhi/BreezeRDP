@@ -1,0 +1,19 @@
+[package]
+name = "breezerdp-meet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Meeting server for BreezeRDP Link, behind nginx"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+data-encoding = "2"
+iroh-base = "=1.7.0"
+iroh-relay = { version = "=1.7.0", features = ["server"] }
+rand = "0.9"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+http = "1"
