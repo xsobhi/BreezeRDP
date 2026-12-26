@@ -707,11 +707,129 @@ def account():
     print("ok  a code follows the password, once, and before it nothing changes")
     assert "right one" not in log("host") and "wrong one" not in log("host")
     stop(a)
+    assert not os.path.exists(ROOT + "/run/breezerdp/link.sock"), "the door for devices is open without being asked for"
+    stop(door)
+
+
+def link():
+    """Devices that come through our tunnel, each with its key in front."""
+    me = pwd.getpwuid(os.getuid()).pw_name
+    subprocess.run([BIN, "session", "setup", "--system-password", "--link", "--no-start", "--bind", f"127.0.0.1:{PORT}"], env=env, check=True, stdout=subprocess.DEVNULL)
+    assert "--link" in open(f"{ROOT}/home/.config/systemd/user/breezerdp-host.service").read()
+    start("Xvfb", VIEW, "-screen", "0", "2560x1600x24", "-nolisten", "tcp", "-noreset", log="view")
+    start(BIN, "session", "desktop", "--", *DESKTOP, log="desktop")
+    until("the desktop starts", lambda: os.path.exists(ROOT + "/run/breezerdp/display"))
+    here = [BIN, "session", "host", "--bind", f"127.0.0.1:{PORT}", "--system-password", "--udp", "--link"]
+    door = start(*here, log="host")
+    until("the host listens", lambda: "Ready on" in log("host"))
+    path = ROOT + "/run/breezerdp/link.sock"
+    until("the door for devices", lambda: os.path.exists(path))
+    time.sleep(0.5)
+    assert os.stat(path).st_mode & 0o777 == 0o600 and os.stat(os.path.dirname(path)).st_mode & 0o777 == 0o700
+    away = lambda: log("host").count("Turned away")
+
+    # Neither somebody else, nor the system itself.
+    for user, want in (("nobody", "PermissionError"), ("root", "closed")):
+        code = f"import socket\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect({path!r}); s.sendall(b'BRZLINK\\1'+b'k'*32); print('closed' if not s.recv(1) else 'open')\nexcept OSError as e: print('closed' if isinstance(e, ConnectionError) else type(e).__name__)"
+        told = subprocess.run(["sudo", "-n", "-u", user, sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+        assert told.stdout.strip() == want, (user, told)
+    assert away() == 1 and "Another user" in log("host")
+    print("ok  only this user can open the door for devices")
+
+    for i, hello in enumerate((b"", b"BRZLINK\1" + b"k" * 31, b"BRZLINK\2" + b"k" * 32, bytes.fromhex("030000130ee000000000000100080001000000") + b"." * 40)):
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(path)
+        s.sendall(hello)
+        s.settimeout(3)
+        began = time.time()
+        try:
+            assert s.recv(1) == b"", "an answer"
+        except ConnectionError:
+            pass
+        assert time.time() - began < 2.5, "it stays"
+        until("it is turned away", lambda: away() == i + 2)
+    s = socket.create_connection(("127.0.0.1", int(PORT)))
+    s.sendall(b"BRZLINK\1" + b"k" * 32 + bytes.fromhex("030000130ee000000000000100080001000000"))
+    s.settimeout(3)
+    try:
+        assert s.recv(100) == b"", "the other port knows the header"
+    except (TimeoutError, ConnectionError):
+        pass
+    s.close()
+    assert "device" not in log("host").replace("for devices", "") and "Signed in" not in log("host")
+    print("ok  who does not say who comes has to leave, and the other port knows nothing of it")
+
+    def tunnel(key):
+        """A port that leads to that door, as the tunnel would."""
+        front = socket.create_server(("127.0.0.1", 0))
+
+        def copy(a, b):
+            try:
+                while data := a.recv(65536):
+                    b.sendall(data)
+            except OSError:
+                pass
+            for s in (a, b):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def work():
+            while True:
+                a = front.accept()[0]
+                b = socket.socket(socket.AF_UNIX)
+                b.connect(path)
+                b.sendall(b"BRZLINK\1" + key)
+                for pair in ((a, b), (b, a)):
+                    threading.Thread(target=copy, args=pair, daemon=True).start()
+
+        threading.Thread(target=work, daemon=True).start()
+        return front.getsockname()[1]
+
+    def sign(password, port, size=(1280, 800)):
+        return start("xfreerdp3", f"/v:127.0.0.1:{port}", f"/u:{me}", f"/p:{password}", "/cert:ignore", f"/size:{size[0]}x{size[1]}", "/sec:tls", "/gfx",
+                     "/log-level:WARN", "-decorations", "/window-position:0x0", "-grab-keyboard", log="sign", DISPLAY=VIEW)
+
+    one, two = tunnel(b"\xaa" * 32), tunnel(b"\xbb" * 32)
+    failed = lambda who: log("host").count(f"Sign-in from {who} failed")
+    for i in range(5):
+        bad = sign(f"wrong one {i}", one)
+        until("a wrong password", lambda: bad.poll() is not None)
+    assert failed("device aaaaaaaa") == 5, log("host")[-1500:]
+    bad = sign("right one", one)
+    until("the right one after five wrong ones", lambda: bad.poll() is not None)
+    assert "device aaaaaaaa refused, too many" in log("host") and "Signed in" not in log("host")
+    a = sign("right one", two)
+    until("another device gets in", lambda: same((1280, 800)), 40)
+    b = sign("right one", PORT, (1024, 768))
+    until("and an address", lambda: a.poll() is not None and same((1024, 768)), 40)
+    print("ok  wrong passwords of a device lock only that device")
+
+    with open(f"{ROOT}/home/.config/breezerdp/code", "w") as f:
+        f.write("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\n127.0.0.0/8")
+    os.chmod(f"{ROOT}/home/.config/breezerdp/code", 0o600)
+    a = sign("right one", PORT)
+    until("a trusted address needs no code", lambda: b.poll() is not None and same((1280, 800)), 40)
+    b = sign("right one", two)
+    until("a device does", lambda: "Code needed" in log("host"), 40)
+    time.sleep(3)
+    # Its page covers the other window.
+    assert a.poll() is None and log("host").count("At display") == 3
+    stop(b)
+    stop(a)
+    print("ok  a trusted address does not spare a device the code")
+    second = start(*[w.replace(PORT, str(int(PORT) + 1)) for w in here], log="second")
+    assert second.wait(20) and "Another host has" in log("second")
+    stop(door, signal.SIGKILL)
+    door = start(*here, log="again")
+    until("a host that died leaves no closed door", lambda: "Ready on" in log("again") and door.poll() is None)
+    print("ok  one host has the door, also after another one died")
     stop(door)
 
 
 try:
-    {"displays": displays, "sound": sound, "files": files, "account": account}.get(os.environ.get("ONLY"), main)()
+    {"displays": displays, "sound": sound, "files": files, "account": account, "link": link}.get(os.environ.get("ONLY"), main)()
     print("All session checks passed.")
 finally:
     for p in reversed(running):

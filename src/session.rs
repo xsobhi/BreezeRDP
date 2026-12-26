@@ -87,6 +87,10 @@ pub enum Action {
         /// loses packets, the first picture does not
         #[arg(long)]
         udp: bool,
+        /// Let devices in that BreezeRDP Link brings, each with its own count of
+        /// wrong passwords
+        #[arg(long, requires = "system_password")]
+        link: bool,
         /// Only write the files, start nothing
         #[arg(long)]
         no_start: bool,
@@ -127,6 +131,8 @@ pub enum Action {
         udp: bool,
         #[arg(long)]
         system_password: bool,
+        #[arg(long, requires = "system_password")]
+        link: bool,
     },
 }
 
@@ -153,11 +159,14 @@ pub fn run(action: Action) -> Result<()> {
             keyboard,
             no_sound,
             udp,
+            link,
             no_start,
             desktop,
         } => {
             let sign_in = (!system_password).then_some((user, generate));
-            setup(bind, sign_in, keyboard, no_sound, udp, no_start, desktop)
+            setup(
+                bind, sign_in, keyboard, no_sound, udp, link, no_start, desktop,
+            )
         }
         Action::Code {
             trust,
@@ -171,6 +180,7 @@ pub fn run(action: Action) -> Result<()> {
             no_sound,
             udp,
             system_password,
+            link,
         } => {
             // Every display is opened with its cookie from this file.
             // SAFETY: no other thread runs yet.
@@ -188,6 +198,7 @@ pub fn run(action: Action) -> Result<()> {
                     !no_sound,
                     udp,
                     system_password,
+                    link,
                 )))
         }
     }
@@ -312,6 +323,7 @@ fn setup(
     keyboard: Option<String>,
     no_sound: bool,
     udp: bool,
+    link: bool,
     no_start: bool,
     desktop: Vec<String>,
 ) -> Result<()> {
@@ -364,6 +376,9 @@ fn setup(
     }
     if system_password {
         host.push("--system-password");
+    }
+    if link {
+        host.push("--link");
     }
     let mut inner = vec![program, "session", "desktop"];
     if !desktop.is_empty() {
@@ -798,7 +813,7 @@ pub async fn accept(listener: &TcpListener) -> std::io::Result<(TcpStream, Socke
     Ok((stream, peer))
 }
 
-fn set(stream: &TcpStream, level: i32, option: i32, value: i32) -> std::io::Result<()> {
+pub fn set(stream: &impl AsRawFd, level: i32, option: i32, value: i32) -> std::io::Result<()> {
     // SAFETY: an open socket and an int that lives through the call.
     let done = unsafe {
         libc::setsockopt(
@@ -823,7 +838,9 @@ pub struct Host {
     keyboard: Option<String>,
     sound: bool,
     udp: bool,
-    folder: PathBuf,
+    /// Also let devices in that come through our tunnel.
+    pub link: bool,
+    pub folder: PathBuf,
     left: Left,
 }
 
@@ -837,12 +854,13 @@ pub struct Place {
 }
 
 impl Host {
-    pub fn seat(&self) -> Place {
+    /// `udp`: whether this visitor may be offered it.
+    pub fn seat(&self, udp: bool) -> Place {
         let layout = Layout::session(FIRST_SIZE);
         let graphics = Graphics::default();
         crate::pasted::tidy();
         let clipboard = Clipboard::default();
-        let sound = self.sound.then(|| Sound::new(self.udp));
+        let sound = self.sound.then(|| Sound::new(self.udp && udp));
         Place {
             seat: Seat::new(
                 self.folder.clone(),
@@ -860,7 +878,13 @@ impl Host {
         }
     }
 
-    pub fn server(&self, at: &Place, nla: bool, door: Box<dyn ConnectionHandler>) -> RdpServer {
+    pub fn server(
+        &self,
+        at: &Place,
+        nla: bool,
+        udp: bool,
+        door: Box<dyn ConnectionHandler>,
+    ) -> RdpServer {
         let display = Display {
             layout: at.layout.clone(),
             max_kbps: None,
@@ -887,7 +911,7 @@ impl Host {
             .with_connection_handler(Some(door))
             .with_connection_policy(ConnectionPolicy::Preempt)
             .with_honor_client_desktop_size(Some(x11::LARGEST));
-        if self.udp {
+        if self.udp && udp {
             // Bound for each connection, after its sign-in.
             server = server.with_udp_transport(self.bind);
         }
@@ -903,6 +927,7 @@ async fn host(
     sound: bool,
     udp: bool,
     system_password: bool,
+    link: bool,
 ) -> Result<()> {
     ensure!(
         local_address(bind.ip()),
@@ -915,6 +940,7 @@ async fn host(
         keyboard,
         sound,
         udp,
+        link,
         folder: runtime()?,
         left: Left::default(),
     };
@@ -931,12 +957,12 @@ async fn host(
     let Some(own) = own else {
         return account::serve(host, dir, listener).await;
     };
-    let at = host.seat();
+    let at = host.seat(true);
     let door = Door {
         tries: Tries::default(),
         seat: at.seat.clone(),
     };
-    let mut server = host.server(&at, true, Box::new(door));
+    let mut server = host.server(&at, true, true, Box::new(door));
     server.set_credentials(Some(own));
     Ok(server.serve(&mut Listener(listener)).await?)
 }

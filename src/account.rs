@@ -6,7 +6,8 @@
 //! of its own here, and leaves the others alone until its password was right.
 use crate::{
     code::Codes,
-    guests::{Guests, Place, home},
+    guests::{Guests, Place, Visitor, home},
+    link,
     seat::Seat,
     session::{self, Host},
 };
@@ -20,7 +21,6 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::CStr,
     io::Write,
-    net::{IpAddr, SocketAddr},
     os::fd::AsFd,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -28,8 +28,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UnixListener},
     sync::{Mutex as Queue, Notify, mpsc, oneshot},
     time::{sleep, timeout},
 };
@@ -141,7 +141,7 @@ impl Guard {
 
     async fn admits(
         self: &Arc<Self>,
-        from: IpAddr,
+        from: Visitor,
         credentials: &Credentials,
         origin: CredentialOrigin,
     ) -> Answer {
@@ -169,7 +169,7 @@ impl Guard {
     }
 
     /// None if that was the last try from there for a while.
-    async fn code(&self, from: IpAddr, code: &str) -> Option<bool> {
+    async fn code(&self, from: Visitor, code: &str) -> Option<bool> {
         let friend = self.guests.lock().unwrap().friend(from);
         let turn = if friend {
             None
@@ -207,7 +207,7 @@ impl Guard {
     }
 
     /// None if the password was not looked at.
-    async fn tries(&self, from: IpAddr, credentials: &Credentials) -> Option<Answer> {
+    async fn tries(&self, from: Visitor, credentials: &Credentials) -> Option<Answer> {
         let mut hash = Sha256::new_with_prefix(self.salt);
         hash.update(&credentials.username);
         hash.update([0]);
@@ -291,7 +291,7 @@ struct Entry {
     guard: Arc<Guard>,
     present: Arc<Queue<Option<Session>>>,
     new: Mutex<Option<Session>>,
-    from: IpAddr,
+    from: Visitor,
     /// A place among those at the door, given back by whoever signs in.
     stranger: Mutex<Option<Place>>,
     seat: Arc<Seat>,
@@ -391,8 +391,13 @@ pub async fn serve(host: Host, folder: PathBuf, listener: TcpListener) -> Result
     let guard = Arc::new(Guard::new(folder, CHECKER.into(), name()?));
     let host = Arc::new(host);
     let present = Arc::new(Queue::new(None));
+    let door = host.link.then(|| link::open(&host.folder)).transpose()?;
     tokio::task::LocalSet::new()
         .run_until(async {
+            if let Some(door) = door {
+                let (host, guard, present) = (host.clone(), guard.clone(), present.clone());
+                tokio::task::spawn_local(devices(door, host, guard, present));
+            }
             loop {
                 let (stream, peer) = match session::accept(&listener).await {
                     Ok(new) => new,
@@ -403,28 +408,62 @@ pub async fn serve(host: Host, folder: PathBuf, listener: TcpListener) -> Result
                 };
                 let (host, guard, present) = (host.clone(), guard.clone(), present.clone());
                 tokio::task::spawn_local(async move {
-                    connection(&host, guard, present, stream, peer).await;
+                    let from = Visitor::Address(home(peer.ip()));
+                    connection(&host, guard, present, stream, from, peer.to_string()).await;
                 });
             }
         })
         .await
 }
 
-async fn connection(
+/// Those who come through our tunnel.
+async fn devices(
+    door: UnixListener,
+    host: Arc<Host>,
+    guard: Arc<Guard>,
+    present: Arc<Queue<Option<Session>>>,
+) {
+    loop {
+        let mut stream = match door.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                eprintln!("A connection failed: {e}");
+                sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let (host, guard, present) = (host.clone(), guard.clone(), present.clone());
+        tokio::task::spawn_local(async move {
+            match link::meet(&mut stream).await {
+                Ok(key) => {
+                    let from = Visitor::Device(key);
+                    connection(&host, guard, present, stream, from, from.to_string()).await;
+                }
+                Err(e) => eprintln!("Turned away at the door for devices: {e:#}"),
+            }
+        });
+    }
+}
+
+async fn connection<S>(
     host: &Host,
     guard: Arc<Guard>,
     present: Arc<Queue<Option<Session>>>,
-    stream: TcpStream,
-    peer: SocketAddr,
-) {
+    stream: S,
+    from: Visitor,
+    name: String,
+) where
+    S: AsyncRead + AsyncWrite + AsFd + Send + Sync + Unpin,
+{
     // These go in the opposite order: the server, the seat, then the news.
     let (_here, gone) = oneshot::channel::<()>();
     let start = Instant::now();
-    let seat = host.seat();
+    // Only a visitor with an address has one that UDP can go to.
+    let udp = matches!(from, Visitor::Address(_));
+    let seat = host.seat(udp);
     let mut leaving = Leaving(seat.seat.clone(), true);
-    let mut server = host.server(&seat, false, Box::new(Welcome(seat.seat.clone())));
+    let mut server = host.server(&seat, false, udp, Box::new(Welcome(seat.seat.clone())));
     let cut = Arc::new(Notify::new());
-    let from = home(peer.ip());
     let place = Place::take(&guard.guests, from, cut.clone());
     let (codes, entered) = mpsc::unbounded_channel();
     let entry = Arc::new(Entry {
@@ -465,7 +504,7 @@ async fn connection(
     };
     leaving.1 = end.is_err();
     let why = end.err().map(|e| format!(": {e:#}")).unwrap_or_default();
-    eprintln!("{peer} left after {} s{why}", start.elapsed().as_secs());
+    eprintln!("{name} left after {} s{why}", start.elapsed().as_secs());
     if stranger()
         && let Ok(line) = line
     {
@@ -475,6 +514,7 @@ async fn connection(
 
 /// The server has dropped its end. Closing with something unread would throw
 /// away the refusal before the client sees it.
+/// All this does with it works for a Unix socket as well.
 async fn last_words(line: std::net::TcpStream) -> std::io::Result<()> {
     let mut line = TcpStream::from_std(line)?;
     line.shutdown().await?;
@@ -485,12 +525,12 @@ async fn last_words(line: std::net::TcpStream) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::{net::IpAddr, os::unix::fs::PermissionsExt};
 
     /// Stands in for the program of the system. It wants "right one" and a
     /// zero byte, writes down each call, and hangs for "slow".
-    fn guard() -> (Arc<Guard>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("breeze-checker-{}", std::process::id()));
+    fn guard(test: &str) -> (Arc<Guard>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("breeze-{test}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("checker");
         let text = "#!/bin/sh
@@ -506,17 +546,21 @@ given=$(/usr/bin/od -An -c | /usr/bin/tr -d ' \\n')
         (guard, dir)
     }
 
-    const MINE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1));
+    const MINE: Visitor = at([10, 0, 0, 1]);
+
+    const fn at([a, b, c, d]: [u8; 4]) -> Visitor {
+        Visitor::Address(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)))
+    }
 
     async fn ask(guard: &Arc<Guard>, user: &str, password: &str) -> bool {
         ask_from(MINE, guard, user, password).await
     }
 
-    async fn ask_from(from: IpAddr, guard: &Arc<Guard>, user: &str, password: &str) -> bool {
+    async fn ask_from(from: Visitor, guard: &Arc<Guard>, user: &str, password: &str) -> bool {
         answer(from, guard, user, password).await == Answer::Yes
     }
 
-    async fn answer(from: IpAddr, guard: &Arc<Guard>, user: &str, password: &str) -> Answer {
+    async fn answer(from: Visitor, guard: &Arc<Guard>, user: &str, password: &str) -> Answer {
         let credentials = Credentials {
             username: user.into(),
             password: password.into(),
@@ -529,7 +573,7 @@ given=$(/usr/bin/od -An -c | /usr/bin/tr -d ' \\n')
 
     #[tokio::test]
     async fn the_system_decides_about_passwords() {
-        let (guard, dir) = guard();
+        let (guard, dir) = guard("checker");
         let calls = || std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
         assert!(!ask(&guard, "me", "").await);
         assert!(!ask(&guard, "root", "right one").await);
@@ -558,14 +602,14 @@ given=$(/usr/bin/od -An -c | /usr/bin/tr -d ' \\n')
         assert!(!ask(&guard, "me", "right one").await, "closed by now");
         assert_eq!(calls(), before);
         // Only that address: the owner still gets in from another one.
-        let other = IpAddr::from([10, 0, 0, 2]);
+        let other = at([10, 0, 0, 2]);
         assert!(ask_from(other, &guard, "me", "right one").await);
         assert!(!ask(&guard, "me", "right one").await, "still closed");
 
         // With codes the password is only the first half, and does not make
         // up for wrong ones before.
-        let other = IpAddr::from([10, 0, 0, 3]);
-        let home = IpAddr::from([192, 168, 0, 1]);
+        let other = at([10, 0, 0, 3]);
+        let home = at([192, 168, 0, 1]);
         let key = b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\n192.168.0.0/16";
         session::write_private(&dir.join("code"), key).unwrap();
         assert!(ask_from(home, &guard, "me", "right one").await);
@@ -588,6 +632,25 @@ given=$(/usr/bin/od -An -c | /usr/bin/tr -d ' \\n')
         assert!(start.elapsed() < CHECK * 2);
         assert!(check(&dir.join("none"), "me", "right one").is_err());
         assert!(check(&guard.program, "me", "broken").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_device_locks_only_itself_and_is_always_asked_for_a_code() {
+        let (guard, dir) = guard("devices");
+        let [one, two] = [Visitor::Device([1; 32]), Visitor::Device([2; 32])];
+        let here = at([127, 0, 0, 1]);
+        for wrong in ["1", "2", "3", "4", "5"] {
+            assert!(!ask_from(one, &guard, "me", wrong).await);
+        }
+        assert!(!ask_from(one, &guard, "me", "right one").await, "closed");
+        assert!(ask_from(two, &guard, "me", "right one").await);
+        assert!(ask_from(here, &guard, "me", "right one").await);
+
+        let key = b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\n127.0.0.0/8\n0.0.0.0/0\n::/0";
+        session::write_private(&dir.join("code"), key).unwrap();
+        assert!(ask_from(here, &guard, "me", "right one").await);
+        assert_eq!(answer(two, &guard, "me", "right one").await, Answer::Code);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

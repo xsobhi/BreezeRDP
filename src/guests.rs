@@ -1,8 +1,9 @@
 //! Who is at the door. Wrong passwords and unfinished sign-ins are counted for
-//! each address, so that nobody can lock out anybody else.
+//! each visitor, so that nobody can lock out anybody else.
 use crate::session::Tries;
 use std::{
     collections::HashMap,
+    fmt,
     net::{IpAddr, Ipv6Addr},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
@@ -11,12 +12,31 @@ use tokio::sync::Notify;
 
 /// Clients that are refused try the same password again by themselves.
 const AGAIN: Duration = Duration::from_secs(10);
-/// Addresses remembered.
-const ADDRESSES: usize = 4096;
-/// Connections at a time that have not signed in: from one address, and from
+/// Visitors remembered.
+const VISITORS: usize = 4096;
+/// Connections at a time that have not signed in: from one visitor, and from
 /// all that never did.
 const EACH: usize = 4;
 const ALL: usize = 32;
+
+/// Whose tries count together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Visitor {
+    Address(IpAddr),
+    /// The key of a device that came through our tunnel.
+    Device([u8; 32]),
+}
+
+impl fmt::Display for Visitor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Address(address) => address.fmt(f),
+            Self::Device([a, b, c, d, ..]) => {
+                write!(f, "device {a:02x}{b:02x}{c:02x}{d:02x}")
+            }
+        }
+    }
+}
 
 struct Guest {
     tries: Tries,
@@ -31,14 +51,14 @@ struct Guest {
 
 struct Waiting {
     id: u64,
-    from: IpAddr,
+    from: Visitor,
     friend: bool,
     cut: Arc<Notify>,
 }
 
 #[derive(Default)]
 pub struct Guests {
-    known: HashMap<IpAddr, Guest>,
+    known: HashMap<Visitor, Guest>,
     /// In the order they came.
     waiting: Vec<Waiting>,
     next: u64,
@@ -53,34 +73,34 @@ pub fn home(address: IpAddr) -> IpAddr {
 }
 
 impl Guests {
-    pub fn closed(&self, from: IpAddr, now: Instant) -> bool {
+    pub fn closed(&self, from: Visitor, now: Instant) -> bool {
         self.known.get(&from).is_some_and(|g| g.tries.closed(now))
     }
 
-    pub fn friend(&self, from: IpAddr) -> bool {
+    pub fn friend(&self, from: Visitor) -> bool {
         self.known.get(&from).is_some_and(|g| g.friend)
     }
 
-    pub fn code(&self, from: IpAddr) -> Option<([u8; 32], SystemTime)> {
+    pub fn code(&self, from: Visitor) -> Option<([u8; 32], SystemTime)> {
         self.known.get(&from)?.code
     }
 
-    pub fn coded(&mut self, from: IpAddr, key: [u8; 32], now: SystemTime) {
+    pub fn coded(&mut self, from: Visitor, key: [u8; 32], now: SystemTime) {
         if let Some(guest) = self.known.get_mut(&from) {
             guest.code = Some((key, now));
         }
     }
 
     /// The same wrong password as just before is no new try.
-    pub fn repeats(&self, from: IpAddr, hash: &[u8; 32], now: Instant) -> bool {
+    pub fn repeats(&self, from: Visitor, hash: &[u8; 32], now: Instant) -> bool {
         let last = self.known.get(&from).and_then(|g| g.wrong);
         last.is_some_and(|(wrong, at)| wrong == *hash && now - at < AGAIN)
     }
 
-    pub fn result(&mut self, from: IpAddr, hash: [u8; 32], right: bool, now: Instant) {
-        if self.known.len() >= ADDRESSES && !self.known.contains_key(&from) {
+    pub fn result(&mut self, from: Visitor, hash: [u8; 32], right: bool, now: Instant) {
+        if self.known.len() >= VISITORS && !self.known.contains_key(&from) {
             // Who is locked stays so, and friends go last of all.
-            let least = |(_, g): &(&IpAddr, &Guest)| (g.friend, g.tries.closed(now), g.seen);
+            let least = |(_, g): &(&Visitor, &Guest)| (g.friend, g.tries.closed(now), g.seen);
             if let Some(gone) = self.known.iter().min_by_key(least).map(|(a, _)| *a) {
                 self.known.remove(&gone);
             }
@@ -99,9 +119,9 @@ impl Guests {
     }
 
     /// Whose connection has to end when one more comes from there: the oldest
-    /// of an address that has too many, never one of a friend for a stranger.
-    fn crowded(&self, from: IpAddr) -> Option<usize> {
-        let count = |a: IpAddr| self.waiting.iter().filter(|w| w.from == a).count();
+    /// of a visitor that has too many, never one of a friend for a stranger.
+    fn crowded(&self, from: Visitor) -> Option<usize> {
+        let count = |a: Visitor| self.waiting.iter().filter(|w| w.from == a).count();
         if count(from) >= EACH {
             return self.waiting.iter().position(|w| w.from == from);
         }
@@ -121,7 +141,7 @@ pub struct Place(Arc<Mutex<Guests>>, u64);
 
 impl Place {
     /// `cut` is told when somebody else needs the place.
-    pub fn take(guests: &Arc<Mutex<Guests>>, from: IpAddr, cut: Arc<Notify>) -> Self {
+    pub fn take(guests: &Arc<Mutex<Guests>>, from: Visitor, cut: Arc<Notify>) -> Self {
         let mut all = guests.lock().unwrap();
         if let Some(i) = all.crowded(from) {
             all.waiting.remove(i).cut.notify_one();
@@ -148,8 +168,8 @@ impl Drop for Place {
 mod tests {
     use super::*;
 
-    fn address(n: u32) -> IpAddr {
-        std::net::Ipv4Addr::from_bits(0x0a00_0000 + n).into()
+    fn address(n: u32) -> Visitor {
+        Visitor::Address(std::net::Ipv4Addr::from_bits(0x0a00_0000 + n).into())
     }
 
     #[test]
@@ -167,7 +187,7 @@ mod tests {
         let at = |a: &str| home(a.parse().unwrap());
         assert_eq!(at("2001:db8:1:2:3::4"), at("2001:db8:1:2:ffff::"));
         assert_ne!(at("2001:db8:1:2::"), at("2001:db8:1:3::"));
-        assert_eq!(at("::ffff:10.0.0.1"), address(1));
+        assert_eq!(Visitor::Address(at("::ffff:10.0.0.1")), address(1));
     }
 
     #[test]
@@ -177,11 +197,11 @@ mod tests {
         for i in 0..5 {
             guests.result(address(1), [i; 32], false, now);
         }
-        for n in 2..3 * ADDRESSES as u32 {
+        for n in 2..3 * VISITORS as u32 {
             let later = now + Duration::from_millis(n.into());
             guests.result(address(n), [9; 32], false, later);
         }
-        assert_eq!(guests.known.len(), ADDRESSES);
+        assert_eq!(guests.known.len(), VISITORS);
         assert!(guests.friend(address(0)), "a friend was forgotten");
         let later = now + Duration::from_secs(13);
         assert!(guests.closed(address(1), later), "a lock was forgotten");

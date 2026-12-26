@@ -24,6 +24,8 @@ mod guests;
 mod host;
 mod input;
 mod layout;
+#[cfg(target_os = "linux")]
+mod link;
 #[cfg(any(windows, test))]
 mod native;
 #[cfg(target_os = "linux")]

@@ -1,7 +1,10 @@
 //! Two-step sign-in: a six-digit code (TOTP, RFC 6238) from an app on the
 //! phone, asked after the password. The key is in a private file, and so is
 //! the time of the last code used, because no code may count twice.
-use crate::session::{read_private, write_private};
+use crate::{
+    guests::Visitor,
+    session::{read_private, write_private},
+};
 use anyhow::{Context, Result, bail, ensure};
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, KeyInit, Mac};
@@ -117,8 +120,12 @@ impl Codes {
         write_private(&self.folder.join("code"), text.as_bytes())
     }
 
-    pub fn asks(&self, address: IpAddr) -> bool {
-        !self.trusted.iter().any(|net| net.has(address))
+    /// A device has no address that could be trusted.
+    pub fn asks(&self, from: Visitor) -> bool {
+        match from {
+            Visitor::Address(address) => !self.trusted.iter().any(|net| net.has(address)),
+            Visitor::Device(_) => true,
+        }
     }
 
     /// Stands for the key where the key itself should not be.
@@ -315,7 +322,7 @@ mod tests {
         );
         let codes = new;
 
-        let asks = |a: &str| codes.asks(a.parse().unwrap());
+        let asks = |a: &str| codes.asks(Visitor::Address(a.parse().unwrap()));
         assert!(!asks("10.255.0.1") && asks("11.0.0.1") && asks("::a00:1"));
         assert!(!asks("2001:db8:0:9::") && asks("2001:db8:1::"));
         assert!("10.0.0.0/33".parse::<Net>().is_err() && "home".parse::<Net>().is_err());
