@@ -1,7 +1,6 @@
 //! The door for devices that come through our own tunnel. To this computer all
 //! of them would have its own address, so the tunnel says in front of each
 //! connection whose key it has checked: `BRZLINK`, the version, the key.
-use crate::session;
 use anyhow::{Context, Result, ensure};
 use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration};
 use tokio::{
@@ -11,8 +10,6 @@ use tokio::{
 };
 
 const HELLO: &[u8; 8] = b"BRZLINK\x01";
-/// Bytes that may wait in the socket. What the user types waits behind them.
-const QUEUE: i32 = 16_384;
 const PATIENCE: Duration = Duration::from_secs(2);
 
 /// A socket in `folder` that only this user can open.
@@ -46,6 +43,5 @@ pub async fn meet(stream: &mut UnixStream) -> Result<[u8; 32]> {
         .context("Too slow")??;
     let (name, key) = hello.split_at(HELLO.len());
     ensure!(name == HELLO, "Not the tunnel");
-    session::set(stream, libc::SOL_SOCKET, libc::SO_SNDBUF, QUEUE)?;
     Ok(key.try_into()?)
 }

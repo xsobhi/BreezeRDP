@@ -813,7 +813,7 @@ pub async fn accept(listener: &TcpListener) -> std::io::Result<(TcpStream, Socke
     Ok((stream, peer))
 }
 
-pub fn set(stream: &impl AsRawFd, level: i32, option: i32, value: i32) -> std::io::Result<()> {
+fn set(stream: &TcpStream, level: i32, option: i32, value: i32) -> std::io::Result<()> {
     // SAFETY: an open socket and an int that lives through the call.
     let done = unsafe {
         libc::setsockopt(
