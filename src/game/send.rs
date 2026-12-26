@@ -28,8 +28,7 @@ pub struct Sender {
     /// Last closed picture and the viewer's count at that point.
     closed: (u32, u32),
     probe: Instant,
-    /// The way loses nothing, but may stand still for a moment. Spare pieces and
-    /// repeats would only fill it.
+    /// The way loses nothing, but may stand still. More than needed only fills it.
     pub sure: bool,
     repair: Option<Repair>,
     repaired: Option<Instant>,
@@ -60,8 +59,9 @@ impl Sender {
         let late = self.rate.shortest() + BEHIND;
         let mut skip = oldest.is_some_and(|at| now - at > late)
             || self.queue.is_long() && self.repair.is_none();
-        // Without a word from the viewer, one picture now and then finds out whether it is back.
-        if skip && now - self.heard_at.max(self.probe) > Duration::from_millis(100) {
+        // One now and then finds out if the viewer is back. A full channel stops the sound.
+        let wait = Duration::from_millis(if self.sure { 1000 } else { 100 });
+        if skip && now - self.heard_at.max(self.probe) > wait {
             self.probe = now;
             skip = false;
         }

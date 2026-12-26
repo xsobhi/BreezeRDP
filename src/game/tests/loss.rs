@@ -164,3 +164,21 @@ fn packets_may_overtake_each_other() {
     let shown = std::iter::from_fn(|| receiver.picture());
     assert_eq!(shown.map(|w| w.number).collect::<Vec<_>>(), [0, 1, 2]);
 }
+
+#[test]
+fn a_channel_that_stands_still_is_not_filled() {
+    let (zero, mut encoder) = (Instant::now(), Synthetic::new(false));
+    let mut sender = Sender::new(zero, FULL, 20_000_000);
+    sender.sure = true;
+    let sent = (0..5000).step_by(16).filter(|ms| {
+        let at = Duration::from_millis(*ms);
+        let order = sender.order(zero + at);
+        if !order.skip {
+            sender.picture(zero + at, &encoder.picture(&order, at), 1200);
+            while sender.next(zero + at).is_some() {}
+        }
+        !order.skip
+    });
+    let sent = sent.count();
+    assert!((10..30).contains(&sent), "{sent}");
+}

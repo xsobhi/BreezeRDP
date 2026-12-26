@@ -137,6 +137,31 @@ fn every_encoder_follows_its_bits() {
     }
 }
 
+/// Handles of this process while encoders come and go, as they do when the size
+/// changes. Intel's keeps three of each, however it is ended.
+#[test]
+#[ignore = "for a look at a new computer"]
+fn encoders_that_go_leave_nothing_open() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    media::start().unwrap();
+    let gpu = Gpu::first().unwrap();
+    let there = Nv12::new(&gpu, (FULL.width, FULL.height)).unwrap();
+    for kind in list::encoders(Some(&gpu), Codec::H264).unwrap() {
+        let kind = (Codec::H264, kind);
+        let count = |_| {
+            for _ in 0..5 {
+                let mut encoder = Encoder::new(&gpu, &kind, FULL, 8_000_000).unwrap();
+                encoder.encode(&gpu, &there, false).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let mut open = 0;
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut open) }.unwrap();
+            open
+        };
+        println!("{}: {:?}", list::name(&kind.1), [0; 5].map(count));
+    }
+}
+
 /// What Windows says about full screens, before, during and after one.
 #[test]
 #[ignore = "by hand, covers the screen"]
