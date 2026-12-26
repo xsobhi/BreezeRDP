@@ -342,7 +342,7 @@ pub async fn open(
                     window.set_title("BreezeRDP");
                     session = new_session;
                     // Not where the whole line was gone.
-                    if quick && let Err(e) = udp::avoid(&address, &format!("{failure:#}")) {
+                    if quick && let Err(e) = udp::avoid(&address, &failure) {
                         eprintln!("{e:#}");
                     }
                     if was_full {

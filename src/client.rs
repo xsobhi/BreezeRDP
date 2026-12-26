@@ -951,7 +951,7 @@ impl Session {
                     self.socket.write_all(&packet).await?;
                 }
             }
-            silence::Act::Lost => return Err(udp::Lost("silent".into()).into()),
+            silence::Act::Lost => return Err(udp::Lost(udp::SILENT.into()).into()),
         }
         Ok(())
     }
