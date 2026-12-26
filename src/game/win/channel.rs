@@ -1,6 +1,11 @@
 //! Our channel to the viewer, opened by a program inside the remote session. The
 //! order of calls is that of Microsoft's example, see DESIGN-GAME.md.
-use crate::game::{link::NAME, pipe::ROOM, stay::Ends};
+use crate::game::{
+    link::NAME,
+    pipe::ROOM,
+    stay::Ends,
+    trace::{Step, count},
+};
 use anyhow::{Context as _, Result, bail};
 use std::{
     ffi::CString,
@@ -113,6 +118,7 @@ impl Channel {
     fn speak(&self, mut out: Receiver<Vec<u8>>) -> Result<()> {
         while let Some(message) = out.blocking_recv() {
             self.wait(|file, state| unsafe { WriteFile(file, Some(&message), None, Some(state)) })?;
+            count(Step::Written);
         }
         Ok(())
     }

@@ -11,7 +11,6 @@ use crate::game::{
         now::now,
         nv12::{Nv12, view},
         pattern::Pattern,
-        stand::Stand,
         window,
     },
 };
@@ -136,16 +135,6 @@ fn every_encoder_follows_its_bits() {
             }
         }
     }
-}
-
-/// Something to look at and to film, for the tests in a remote session.
-#[test]
-#[ignore = "by hand, covers the screen"]
-fn a_picture_that_moves() {
-    let long = std::env::var("BREEZE_LONG").map_or(90, |s| s.parse().unwrap());
-    let stand = Stand::open().unwrap();
-    println!("{:?}", stand.full);
-    std::thread::sleep(Duration::from_secs(long));
 }
 
 /// What Windows says about full screens, before, during and after one.

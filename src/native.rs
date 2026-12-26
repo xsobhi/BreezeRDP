@@ -18,6 +18,9 @@ pub struct WindowsClient {
     pub(crate) multimon: bool,
 }
 
+#[cfg(all(windows, test))]
+pub use window::ALONE;
+
 /// With its whole path: a file of that name beside ours is not what we want.
 #[cfg(windows)]
 pub fn system_program(name: &str) -> Result<std::path::PathBuf> {
@@ -228,7 +231,15 @@ mod window {
         WINDOW.load(Relaxed)
     }
 
+    /// A test where Windows never brings a window to the front.
+    #[cfg(test)]
+    pub static ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     pub fn focused() -> bool {
+        #[cfg(test)]
+        if ALONE.load(Relaxed) {
+            return true;
+        }
         // Ctrl+Alt+Del and permission prompts take the keyboard away without a
         // message to the window.
         // SAFETY: no conditions.

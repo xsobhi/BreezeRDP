@@ -3,6 +3,7 @@
 //! came late once does not stay late.
 // shortcut: only on Windows, other systems would need their sound headers for
 // the build; widen the dependency when a viewer for them is wanted.
+use crate::game::trace::{Step, count};
 use ironrdp_connector::ClientConnector;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr};
@@ -119,6 +120,7 @@ impl<S: RdpsndClientHandler> RdpsndClientHandler for Short<S> {
         self.speaker.choose_formats(offered)
     }
     fn wave(&mut self, format: &AudioFormat, at: u32, data: Cow<'_, [u8]>) {
+        count(Step::Sound);
         let (now, before) = (Instant::now(), self.speaker.playback_latency());
         let spare = self.spare(now, before);
         if !spare {
@@ -221,7 +223,12 @@ mod tests {
             offered.to_vec()
         }
         fn wave(&mut self, format: &AudioFormat, _: u32, data: Cow<'_, [u8]>) {
-            HEARD.lock().unwrap().push((format.format, data.to_vec()));
+            count(Step::Sound);
+            let mut heard = HEARD.lock().unwrap();
+            // The by-hand tests run for long.
+            if heard.len() < 1000 {
+                heard.push((format.format, data.to_vec()));
+            }
         }
         fn set_volume(&mut self, _: VolumePdu) {}
         fn set_pitch(&mut self, _: PitchPdu) {}

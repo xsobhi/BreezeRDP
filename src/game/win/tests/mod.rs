@@ -1,8 +1,11 @@
 //! One picture at a time, on whatever this computer has; without a graphics
 //! card on the processor.
+mod afar;
 mod cards;
 mod input;
+mod marks;
 mod sound;
+mod viewer;
 mod way;
 mod window;
 

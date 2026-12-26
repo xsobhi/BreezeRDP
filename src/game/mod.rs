@@ -42,6 +42,7 @@ mod talk;
 #[cfg(test)]
 pub mod tests;
 mod ticket;
+pub mod trace;
 mod trips;
 #[cfg(windows)]
 mod win;

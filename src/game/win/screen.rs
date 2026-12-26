@@ -4,7 +4,11 @@ use super::{
     gpu::{self, Gpu, region},
     nv12::{View, view},
 };
-use crate::game::{camera::Again, size::Size};
+use crate::game::{
+    camera::Again,
+    size::Size,
+    trace::{Step, count, say},
+};
 use anyhow::{Context as _, Result, bail, ensure};
 use std::time::{Duration, Instant};
 use windows::{
@@ -147,6 +151,8 @@ impl Source for Screen {
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
             // The second one when a viewer minimises its window: no screen any more.
             Err(e) if [DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL].contains(&e.code()) => {
+                count(Step::Lost);
+                say(&e);
                 self.duplication = None;
                 return Ok(None);
             }

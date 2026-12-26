@@ -2,7 +2,12 @@
 //! window that is being dragged holds up the network, the sound or the input.
 #[cfg(windows)]
 use crate::game::{Visit, Wish};
-use crate::{client::Session, monitors::Want, scene::Shared};
+use crate::{
+    client::Session,
+    game::trace::{Step, count},
+    monitors::Want,
+    scene::Shared,
+};
 use anyhow::Result;
 use ironrdp_input::Operation;
 use ironrdp_session::ActiveStageOutput;
@@ -81,6 +86,10 @@ async fn clipboard(session: &mut Session, shared: &Shared) -> Result<()> {
     Ok(())
 }
 
+/// For a test: this connection is gone.
+#[cfg(test)]
+pub static CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 async fn pass(
     session: &mut Session,
     shared: &Shared,
@@ -102,6 +111,11 @@ async fn pass(
                     Some(order)
                 }
                 _ = tick.tick() => {
+                    #[cfg(test)]
+                    if CUT.swap(false, Relaxed) {
+                        return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+                    }
+                    session.watch().await?;
                     clipboard(session, shared).await?;
                     shared.monitors.store(session.monitors(), Relaxed);
                     // The server may not be ready for a new size yet.
@@ -129,6 +143,7 @@ async fn pass(
                         }
                     }
                     if !areas.is_empty() {
+                        count(Step::Desktop);
                         shared.update(&session.image, &areas);
                     }
                     session.outputs(outputs).await?;

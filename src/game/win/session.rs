@@ -2,7 +2,7 @@
 use super::{channel, film::camera, now::now};
 use crate::{
     auth,
-    game::{Camera, camera::Now, stay::serve},
+    game::{Camera, camera::Now, stay::serve, trace},
 };
 use anyhow::{Result, ensure};
 use std::time::Duration;
@@ -28,6 +28,7 @@ pub async fn session() -> Result<()> {
         unsafe { GetLastError() } != ERROR_ALREADY_EXISTS,
         "The helper already runs in this session"
     );
+    trace::start();
     let identity = auth::identity()?;
     let camera = Camera {
         // The whole desktop is to come from the graphics card, not only games.
@@ -46,7 +47,9 @@ pub async fn session() -> Result<()> {
         if seen.is_some() && tries < TRIES {
             tries += 1;
             if let Ok(ends) = channel::open() {
+                trace::say("The channel is open");
                 serve(ends, &identity, camera.clone()).await;
+                trace::say("The channel is closed");
                 // The next one may come at once, or this one again.
                 tries = 0;
             }

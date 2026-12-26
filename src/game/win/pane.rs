@@ -76,6 +76,12 @@ impl Pane {
     }
 }
 
+/// For a test: every picture of the viewer, after the decoder.
+#[cfg(test)]
+pub type Watch = Box<dyn FnMut(&Way, &Gpu, &Nv12) + Send>;
+#[cfg(test)]
+pub static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+
 pub struct Onto(pub Arc<Pane>);
 
 impl Stage for Onto {
@@ -88,7 +94,12 @@ impl Stage for Onto {
     fn labels(&self) -> Vec<Label> {
         self.0.labels.lock().unwrap().clone()
     }
-    fn passed(&mut self, way: &Way, _: &Gpu, _: &Nv12) -> Result<()> {
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn passed(&mut self, way: &Way, gpu: &Gpu, picture: &Nv12) -> Result<()> {
+        #[cfg(test)]
+        if let Some(watch) = &mut *WATCH.lock().unwrap() {
+            watch(way, gpu, picture);
+        }
         self.0.numbers.lock().unwrap().add(*way);
         if way.shown.is_some() {
             self.0.shown.store(true, Relaxed);

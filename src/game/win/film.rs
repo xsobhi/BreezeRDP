@@ -18,6 +18,7 @@ use crate::game::{
     pace::{Due, Pace},
     run::Host,
     size::Size,
+    trace::{Step, count},
 };
 use anyhow::{Context as _, Result, anyhow};
 use quinn::Connection;
@@ -91,6 +92,7 @@ pub fn film(
         if let Some(at) = source.next(gpu, wait)? {
             new = Some(at);
             last = at;
+            count(Step::New);
         }
         let order = host.order();
         let start = Instant::now();
@@ -99,6 +101,9 @@ pub fn film(
             (_, Some(_)) => Due::New,
             _ => Due::Same,
         };
+        if order.skip {
+            count(Step::Skipped);
+        }
         if order.skip || !pace.now(start, what, order.size.fps) {
             continue;
         }
@@ -144,6 +149,7 @@ pub fn film(
             base: (!key).then(|| number - 1),
             data: head.before(&data),
         });
+        count(Step::Encoded);
         number += 1;
         new = None;
         // An encoder that cannot do as it is told starts again, with a key picture.

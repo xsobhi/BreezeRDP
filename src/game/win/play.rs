@@ -10,7 +10,14 @@ use super::{
     pattern::Reader,
     show::{Label, Show},
 };
-use crate::game::{Codec, camera::Again, head::Head, numbers::Way, recv::Whole};
+use crate::game::{
+    Codec,
+    camera::Again,
+    head::Head,
+    numbers::Way,
+    recv::Whole,
+    trace::{Step, count},
+};
 use anyhow::{Context as _, Result, anyhow};
 use std::{sync::Arc, time::Instant};
 use tokio::sync::{Notify, mpsc::Receiver};
@@ -46,6 +53,10 @@ impl Player {
     pub fn new(window: Option<HWND>) -> Result<Self> {
         media::start()?;
         let gpu = Gpu::first()?;
+        // Without a desktop Windows has no swap chain for anybody (0x887A0022).
+        #[cfg(test)]
+        let window =
+            window.filter(|_| !crate::native::ALONE.load(std::sync::atomic::Ordering::Relaxed));
         let canvas = match window {
             Some(window) => Canvas::Window(Show::new(&gpu, window)?),
             None => {
@@ -119,6 +130,7 @@ impl Player {
                     match self.decode(&whole.data) {
                         Ok(head) => {
                             failures = 0;
+                            count(Step::Decoded);
                             let this = Way {
                                 head,
                                 key: whole.key,
@@ -152,6 +164,7 @@ impl Player {
                 next = pictures.try_recv().ok();
             }
             self.show(stage)?;
+            count(Step::Shown);
             if let (Some(way), Some(picture)) = (&mut way, &self.picture) {
                 way.shown = Some(Instant::now());
                 stage.passed(way, &self.gpu, picture)?;

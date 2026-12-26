@@ -5,6 +5,7 @@ use crate::{
     late::Late,
     monitors::{self, Want},
     pictures::{self, Pictures},
+    silence::{self, Silence},
     sound,
     trust::{self, Seen, Store},
     udp, vault,
@@ -40,7 +41,12 @@ use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, DrawingOrdersConfig, image::DecodedImage,
 };
 use ironrdp_tokio::{self as rdp, FramedWrite, TokioFramed, reqwest::ReqwestNetworkClient};
-use std::{collections::VecDeque, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{net::TcpStream, sync::mpsc::Receiver, time::timeout};
 use tokio_rustls::{client::TlsStream, rustls::pki_types::ServerName};
 
@@ -297,6 +303,7 @@ pub struct Session {
     replies: Vec<TunnelMessage>,
     /// "This picture is drawn", kept back so that the server draws no more.
     held: Option<Vec<Vec<u8>>>,
+    silence: Silence,
     input: Database,
     late: Late,
     pub image: DecodedImage,
@@ -701,6 +708,7 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         udp,
         replies: Vec::new(),
         held: None,
+        silence: Silence::new(Instant::now()),
         image,
         input: Database::new(),
         late: Late::default(),
@@ -824,6 +832,7 @@ impl Session {
                     .collect())
             }
             udp::Event::Data(data) => {
+                self.silence.heard(Instant::now());
                 if data.is_empty() {
                     Ok(Vec::new())
                 } else if self.stage.reliable_udp_dvc_tunnel_in_use() {
@@ -940,6 +949,7 @@ impl Session {
             None => self.input.release_all(),
         };
         self.late.note(&events);
+        self.silence.input();
         let outputs = self
             .stage
             .process_fastpath_input(&mut self.image, &events)?;
@@ -955,6 +965,24 @@ impl Session {
             .stage
             .process_fastpath_input(&mut self.image, &[event])?;
         self.outputs(outputs).await?;
+        Ok(())
+    }
+
+    /// Call it often. Fails when UDP carries the desktop and went silent.
+    pub async fn watch(&mut self) -> Result<()> {
+        if !self.over_udp() || !self.refresh {
+            return Ok(());
+        }
+        let tcp = self.socket.get_inner().0.get_ref().0;
+        match self.silence.next(Instant::now(), || silence::clear(tcp)) {
+            silence::Act::Nothing => {}
+            silence::Act::Ask => {
+                for packet in self.stage.request_full_redraw(16, 16, true, false)? {
+                    self.socket.write_all(&packet).await?;
+                }
+            }
+            silence::Act::Lost => return Err(udp::Lost(udp::SILENT.into()).into()),
+        }
         Ok(())
     }
 
@@ -987,7 +1015,7 @@ impl Session {
             let Some(part) = clipboard.queue().part() else {
                 break;
             };
-            let (length, start) = (part.len(), std::time::Instant::now());
+            let (length, start) = (part.len(), Instant::now());
             self.socket.write_all(part).await?;
             clipboard.queue().wrote(length, start.elapsed());
         }
@@ -1049,6 +1077,7 @@ impl Session {
             let all = (self.image.width(), self.image.height());
             let packet = self.stage.encode_suppress_output((!pause).then_some(all))?;
             self.socket.write_all(&packet).await?;
+            self.silence.rest(Instant::now(), pause);
         }
         Ok(())
     }
@@ -1064,6 +1093,7 @@ impl Session {
             }
             self.send_replies().await?;
         }
+        self.silence.rest(Instant::now(), hold);
         Ok(())
     }
 

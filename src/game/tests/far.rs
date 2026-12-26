@@ -54,13 +54,11 @@ impl H264Decoder for Blind {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "by hand, with a Windows computer"]
-async fn count_pictures() {
-    let file = std::fs::read_to_string(var("BREEZE_FAR").unwrap()).unwrap();
+/// What the five lines and the variables say.
+pub fn login(file: &str) -> client::Options {
     let mut lines = file.lines().map(str::to_owned);
     let mut next = || lines.next().expect("five lines");
-    let options = client::Options {
+    client::Options {
         host: next(),
         port: next().parse().unwrap(),
         user: next(),
@@ -73,7 +71,13 @@ async fn count_pictures() {
         clipboard: false,
         sound: false,
         pictures: false,
-    };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "by hand, with a Windows computer"]
+async fn count_pictures() {
+    let options = login(&std::fs::read_to_string(var("BREEZE_FAR").unwrap()).unwrap());
     let (host, port) = (options.host.clone(), options.port);
     let mut session = client::connect(options).await.unwrap();
     let (width, height) = (session.image.width(), session.image.height());

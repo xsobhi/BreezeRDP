@@ -22,6 +22,8 @@ use tokio::{task::JoinHandle, time::timeout};
 /// still works.
 #[derive(Debug)]
 pub struct Lost(pub String);
+pub const SILENT: &str = "silent";
+
 impl std::fmt::Display for Lost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -145,6 +147,8 @@ async fn ending(transport: UdpTransport) -> String {
 /// How long a computer that lost UDP under a desktop gets TCP alone. Not for
 /// ever: it may have been the line, or a laptop that slept.
 const AVOID: u64 = 7 * 24 * 3600;
+/// Silence proves less: the computer itself may have stood still.
+const AVOID_SILENT: u64 = 3600;
 
 /// Lines of `address  seconds since 1970  reason`.
 fn avoided_in(list: &str, address: &str, now: u64) -> bool {
@@ -179,9 +183,23 @@ pub fn avoided(address: &str) -> bool {
     list.is_ok_and(|list| avoided_in(&list, address, now()))
 }
 
-pub fn avoid(address: &str, why: &str) -> Result<()> {
+pub fn avoid(address: &str, why: &anyhow::Error) -> Result<()> {
     let path = trust::config_file(LIST)?;
-    trust::write(&path, avoid_in(&trust::read(&path)?, address, now(), why))
+    let at = written(now(), why);
+    let list = avoid_in(&trust::read(&path)?, address, at, &format!("{why:#}"));
+    trust::write(&path, list)
+}
+
+/// The time to write down, so that the entry ends when it should.
+fn written(now: u64, why: &anyhow::Error) -> u64 {
+    if why
+        .downcast_ref::<Lost>()
+        .is_some_and(|lost| lost.0 == SILENT)
+    {
+        now.saturating_sub(AVOID - AVOID_SILENT)
+    } else {
+        now
+    }
 }
 
 #[test]
@@ -194,6 +212,11 @@ fn a_computer_that_lost_udp_gets_tcp_for_a_week() {
     assert!(!avoided_in(&list, "a:3389", 2000 + AVOID));
     assert!(!avoided_in(&list, "a:33", 2000));
     assert!(!avoided_in("a:3389\na:3389 x\n", "a:3389", 0));
+    // After a silence for an hour only.
+    let now = AVOID * 9;
+    let list = avoid_in("", "a:3389", written(now, &Lost(SILENT.into()).into()), "");
+    assert!(avoided_in(&list, "a:3389", now + AVOID_SILENT - 1));
+    assert!(!avoided_in(&list, "a:3389", now + AVOID_SILENT));
 }
 
 /// The certificate must be the very one accepted on TCP, whether by pin, by a

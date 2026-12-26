@@ -1,6 +1,9 @@
 //! Game mode's connection inside the channel of the signed-in session, for a
 //! computer that takes nothing on another port. To QUIC it looks like a UDP socket.
-use super::link::{LONGEST, PACKET};
+use super::{
+    link::{LONGEST, PACKET},
+    trace::{Step, count},
+};
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
@@ -43,9 +46,11 @@ impl AsyncUdpSocket for Pipe {
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         match self.go.try_send([&[PACKET], transmit.contents].concat()) {
-            Err(TrySendError::Closed(_)) => Err(BrokenPipe.into()),
-            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+            Err(TrySendError::Closed(_)) => return Err(BrokenPipe.into()),
+            Ok(()) => count(Step::Out),
+            Err(TrySendError::Full(_)) => count(Step::Full),
         }
+        Ok(())
     }
 
     fn poll_recv(
@@ -57,6 +62,7 @@ impl AsyncUdpSocket for Pipe {
         let Some(message) = ready!(self.come.lock().unwrap().poll_recv(cx)) else {
             return Poll::Ready(Err(BrokenPipe.into()));
         };
+        count(Step::In);
         let packet = message.get(1..).unwrap_or_default();
         let len = packet.len().min(bufs[0].len());
         bufs[0][..len].copy_from_slice(&packet[..len]);

@@ -2,6 +2,7 @@ use crate::{
     Profile,
     client::{self, Options, Session},
     flow::{self, Order},
+    game::trace,
     monitors::Want,
     scene::{Scene, Shared},
     udp,
@@ -243,6 +244,7 @@ pub async fn open(
 ) -> Result<()> {
     #[cfg(windows)]
     crate::fullscreen::prepare();
+    trace::start();
     let profile = options.profile;
     let address = crate::trust::address(&options.host, options.port);
     options.udp &= !udp::avoided(&address);
@@ -303,6 +305,7 @@ pub async fn open(
         template.udp &= !lost_udp;
         template.size = Some(window.get_size());
         eprintln!("{failure:#}");
+        trace::say("Signing in again");
         // While the title bar shows how it goes the keyboard is free. Only
         // the change to TCP is quick enough to keep the picture meanwhile.
         let (mut quick, since) = (lost_udp, Instant::now());
@@ -347,7 +350,7 @@ pub async fn open(
                     window.set_title("BreezeRDP");
                     session = new_session;
                     // Not where the whole line was gone.
-                    if quick && let Err(e) = udp::avoid(&address, &format!("{failure:#}")) {
+                    if quick && let Err(e) = udp::avoid(&address, &failure) {
                         eprintln!("{e:#}");
                     }
                     if was_full {
@@ -545,6 +548,7 @@ async fn look(
         }
         if let Some(notice) = shared.frame().notice.take() {
             window.set_title(&format!("BreezeRDP    {notice}"));
+            trace::say(&notice);
             told = Some(Instant::now());
             #[cfg(windows)]
             screen.tell(notice);

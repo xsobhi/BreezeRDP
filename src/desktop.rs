@@ -16,7 +16,11 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{self, Receiver},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -425,6 +429,8 @@ struct Desktop {
     question: Option<Question>,
     sharing: Option<Sharing>,
     viewer: Option<Viewer>,
+    /// A thread will ask for the next drawing.
+    waiting: Arc<AtomicBool>,
     info: String,
     error: String,
 }
@@ -461,6 +467,7 @@ impl Default for Desktop {
             saved: Default::default(),
             sharing: None,
             viewer: None,
+            waiting: Arc::default(),
             info: String::new(),
             error: String::new(),
         }
@@ -1350,6 +1357,19 @@ impl Desktop {
         }
     }
 
+    /// Draws again in 150 ms. The window library takes `request_repaint_after`
+    /// for "at once", which kept a processor core busy as long as a viewer ran.
+    fn look_again(&self, ctx: &egui::Context) {
+        if !self.waiting.swap(true, Relaxed) {
+            let (waiting, ctx) = (self.waiting.clone(), ctx.clone());
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(150));
+                waiting.store(false, Relaxed);
+                ctx.request_repaint();
+            });
+        }
+    }
+
     fn draw(&mut self, ui: &mut Ui) {
         self.poll();
         let busy = self.viewer.is_some()
@@ -1357,7 +1377,7 @@ impl Desktop {
             || self.check.is_some()
             || self.question.is_some();
         if busy {
-            ui.ctx().request_repaint_after(Duration::from_millis(150));
+            self.look_again(ui.ctx());
         }
         let panel = egui::Frame::new().fill(PAPER).inner_margin(22);
         let card = egui::Frame::new()
@@ -1398,6 +1418,8 @@ fn style(ctx: &egui::Context) {
         s.visuals.widgets.hovered.bg_stroke = Stroke::new(1_f32, BLUE);
         s.visuals.widgets.active.bg_stroke = Stroke::new(1_f32, BLUE);
         s.visuals.extreme_bg_color = PAPER;
+        // Blinking would draw without a pause, see `look_again`.
+        s.visuals.text_cursor.blink = false;
         s.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         s.text_styles
             .insert(egui::TextStyle::Body, egui::FontId::proportional(14.));

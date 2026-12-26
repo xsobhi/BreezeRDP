@@ -3,7 +3,7 @@
 use super::{decoders, pane::Pane, together::play};
 use crate::{
     client::Session,
-    game::{Answer, Codec, FULL, auto::Auto, camera::Again, ticket_for},
+    game::{Answer, Codec, FULL, auto::Auto, camera::Again, ticket_for, trace},
 };
 use anyhow::Result;
 use std::{
@@ -146,6 +146,7 @@ impl Visit {
             let quiet = pane.shown.load(Relaxed);
             if quiet != self.quiet {
                 self.quiet = quiet;
+                trace::say(format_args!("Windows' own picture held back: {quiet}"));
                 // A session of Windows would stop drawing, with nothing left to film.
                 if pane.beside.load(Relaxed) {
                     session.hold(quiet).await?;
@@ -153,6 +154,9 @@ impl Visit {
                     session.pause(quiet).await?;
                 }
             }
+        }
+        if let Some(why) = &ended {
+            trace::say(why);
         }
         Ok(ended.map(Wish::Tell))
     }

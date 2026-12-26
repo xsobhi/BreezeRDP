@@ -15,16 +15,18 @@ use crate::{
     flow::{self, Order},
     game::{
         Camera,
+        line::Line,
         size::Size,
         tests::{
             measure::relay,
             session::{REAL, with_host},
         },
+        word::Word,
     },
     scene::Shared,
 };
 use std::{
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc::unbounded_channel, time::sleep};
@@ -64,6 +66,9 @@ async fn video_over_a_bad_line() {
     }
 }
 
+/// What viewers said to `camera`.
+pub static HEARD: Mutex<Vec<Word>> = Mutex::new(Vec::new());
+
 /// Films the test picture.
 pub fn camera() -> Camera {
     let film = |connection: quinn::Connection, formats: u8| {
@@ -77,6 +82,7 @@ pub fn camera() -> Camera {
         };
         let encoders = Encoders::new(&gpu, formats, |text| println!("{text}"))?;
         let zero = Instant::now();
+        let line = Line::new(connection.clone());
         film(
             connection,
             &gpu,
@@ -84,7 +90,7 @@ pub fn camera() -> Camera {
             encoders,
             (size, 10_000_000),
             zero,
-            |_| {},
+            move |packet| HEARD.lock().unwrap().extend(line.hear(packet)),
         )
     };
     Camera {

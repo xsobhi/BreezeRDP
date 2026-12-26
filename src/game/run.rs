@@ -5,6 +5,7 @@ use super::{
     recv::{Receiver, Whole},
     send::Sender,
     size::Size,
+    trace::{Step, count},
     wire::{SOUND, TALK, ToHost},
 };
 use anyhow::Result;
@@ -128,6 +129,7 @@ pub async fn view(
             let _ = connection.send_datagram(message.write().into());
         }
         while let Some(picture) = receiver.picture() {
+            count(Step::Whole);
             match pictures.try_send(Some(picture)) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => receiver.refuse(),
