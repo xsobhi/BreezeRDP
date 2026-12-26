@@ -53,6 +53,9 @@ struct Open {
 
 #[derive(Debug, Default)]
 struct State {
+    /// Each computer that has been here since the start. A device may come
+    /// back before its computer does, and then waits for it here.
+    known: HashMap<String, PublicKey>,
     open: HashMap<ConnectionId, Open>,
     /// New connections in this minute.
     tries: HashMap<Who, u32>,
@@ -70,12 +73,6 @@ impl State {
         let n = self.tries.entry(who).or_default();
         *n = n.saturating_add(1);
         *n <= tries && self.count(who) < open
-    }
-
-    /// The name of a computer that is connected now.
-    fn name(&self, home: PublicKey) -> Option<String> {
-        let mut open = self.open.values();
-        Some(open.find(|o| o.who[1] == Who::Home(home))?.name.clone())
     }
 }
 
@@ -114,6 +111,13 @@ impl Door {
     pub fn new(homes: Homes) -> Self {
         let state = Mutex::default();
         Self { homes, state }
+    }
+
+    /// The name of a computer that has been here and may still come.
+    fn name(&self, state: &State, home: PublicKey) -> Option<String> {
+        let mut known = state.known.iter();
+        let name = known.find(|k| *k.1 == home)?.0;
+        self.homes.has(name).then(|| name.clone())
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -155,12 +159,16 @@ impl Door {
             }
             _ if !token.holds(&key, now) => return Err("a pass that does not hold".into()),
             Token::Device { home, device, .. } => {
-                let name = state.name(home).ok_or("a device, its computer is away")?;
+                let name = self
+                    .name(&state, home)
+                    .ok_or("a device of an unknown computer")?;
                 let who = vec![at, Who::Devices(home), Who::Device(device)];
                 (who, name, "a device")
             }
             Token::Guest { home, .. } => {
-                let name = state.name(home).ok_or("a guest, the computer is away")?;
+                let name = self
+                    .name(&state, home)
+                    .ok_or("a guest of an unknown computer")?;
                 (vec![at, Who::Guests(home)], name, "pairing")
             }
         };
@@ -168,6 +176,9 @@ impl Door {
             if !state.room(one) {
                 return Err(format!("{name}: too much from {what}"));
             }
+        }
+        if let Who::Home(key) = who[1] {
+            state.known.insert(name.clone(), key);
         }
         let line = format!("{name}: {what} is here, from {}", short(from));
         let since = Instant::now();
@@ -326,9 +337,17 @@ mod tests {
         // The word of a computer that is here is no use to another one.
         let word = || Token::Home(c.word.clone());
         assert!(c.come(anybody.public(), word(), "203.0.113.9").is_err());
+        // It is away for a moment: its devices may wait for it here.
         c.door.on_disconnect(c.home.public(), computer);
+        c.device(&device, "203.0.113.5").unwrap();
+        // Set up anew, or removed: the old devices have no computer any more.
+        let anew = c.come(anybody.public(), word(), "203.0.113.9").unwrap();
         assert!(c.device(&device, "203.0.113.5").is_err());
-        c.come(anybody.public(), word(), "203.0.113.9").unwrap();
+        c.door.on_disconnect(anybody.public(), anew);
+        c.computer().unwrap();
+        c.device(&device, "203.0.113.5").unwrap();
+        c.door.homes.remove("Home").unwrap();
+        assert!(c.device(&device, "203.0.113.5").is_err());
     }
 
     #[test]

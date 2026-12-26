@@ -42,6 +42,11 @@ impl Homes {
         Some(all.into_iter().find(|h| h.hash == hash)?.name)
     }
 
+    pub fn has(&self, name: &str) -> bool {
+        self.load()
+            .is_ok_and(|all| all.iter().any(|h| h.name == name))
+    }
+
     /// Returns the word, which is kept nowhere.
     pub fn add(&self, name: &str) -> Result<String> {
         let mut all = self.load()?;
