@@ -86,7 +86,7 @@
                  Text="{\WixUI_Font_Bigger}BreezeRDP [ProductVersion]" />
         <Control Id="About" Type="Text" X="135" Y="58" Width="220" Height="96" Transparent="yes" NoPrefix="yes"
                  Text="Setup puts BreezeRDP into the Start menu. An older version is replaced, your saved computers and passwords stay. Uninstalling keeps them too.&#13;&#10;&#13;&#10;Free software under the MIT License. The licences are in the program's folder." />
-        <Control Id="Shortcut" Type="CheckBox" X="135" Y="166" Width="220" Height="18" Property="DESKTOP" CheckBoxValue="1"
+        <Control Id="Shortcut" Type="CheckBox" X="12" Y="243" Width="180" Height="17" Property="DESKTOP" CheckBoxValue="1"
                  Text="&amp;Shortcut on the desktop" />
         <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" ElevationShield="yes" Text="&amp;Install">
           <Publish Event="EndDialog" Value="Return">1</Publish>
