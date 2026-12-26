@@ -13,6 +13,8 @@ pub enum Command {
     /// Game mode on or off, and its numbers.
     Game,
     Numbers,
+    /// The mouse belongs to the game, or not.
+    Mouse,
     Minimize,
     Close,
 }
@@ -184,7 +186,7 @@ impl Bar {
     ) -> bool {
         let [left, top, room] = self.room(window).map(|at| at as f32);
         match *event {
-            Event::Key(..) => true,
+            Event::Key(..) | Event::Slide(..) => true,
             Event::Move(x, y) => {
                 self.x = x - left;
                 if let Some((Part::Name, grip)) = self.pressed {
@@ -444,6 +446,7 @@ const END: u16 = 0xe04f;
 const DELETE: u16 = 0xe053;
 const HOME: u16 = 0xe047;
 const INSERT: u16 = 0xe052;
+const PAGE_UP: u16 = 0xe049;
 
 impl Shortcuts {
     pub fn forget(&mut self) {
@@ -494,6 +497,10 @@ impl Shortcuts {
             }
             INSERT if held(0x1d) && held(0x38) => {
                 commands.push(Command::Numbers);
+                None
+            }
+            PAGE_UP if held(0x1d) && held(0x38) => {
+                commands.push(Command::Mouse);
                 None
             }
             END if held(0x1d) && held(0x38) => Some(DELETE),
@@ -753,6 +760,7 @@ mod window {
                     }
                     Command::Game => native::GAME.set(true),
                     Command::Numbers => native::NUMBERS.set(true),
+                    Command::Mouse => native::MOUSE.set(true),
                     // SAFETY: our own window. SW_MINIMIZE is 6.
                     Command::Minimize => unsafe {
                         self.hook = None;
@@ -1228,6 +1236,8 @@ mod tests {
         assert_eq!(key(HOME, false, true), (None, None));
         assert_eq!(key(INSERT, true, true), (None, Some(Command::Numbers)));
         assert_eq!(key(INSERT, false, true), (None, None));
+        assert_eq!(key(PAGE_UP, true, true), (None, Some(Command::Mouse)));
+        assert_eq!(key(PAGE_UP, false, true), (None, None));
         // Ctrl+Alt+End is Ctrl+Alt+Del, also when Ctrl comes up first.
         assert_eq!(key(END, true, true), (Some(DELETE), None));
         key(0xe01d, false, true);

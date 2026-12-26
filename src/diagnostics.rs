@@ -56,6 +56,7 @@ async fn run() -> Result<()> {
             &identity,
             password,
             Controller::new(false, display.layout.clone())?,
+            false,
             display,
             &host::Control::default(),
         )

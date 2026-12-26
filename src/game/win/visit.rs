@@ -1,16 +1,25 @@
 //! Game mode from the viewer's connection: asks for the ticket, opens the second
 //! connection and keeps the first one quiet meanwhile.
 use super::{
+    pads,
     pane::{Onto, Pane},
     play::Player,
+    speak::Speaker,
 };
 use crate::{
     client::Session,
-    game::{quic::enter, run::view, wire::Ticket},
+    game::{
+        line::Line,
+        quic::enter,
+        run::view,
+        wire::{SOUND, Ticket},
+        word::Word,
+    },
 };
 use anyhow::{Context as _, Result, anyhow};
 use quinn::ConnectionError;
 use std::{
+    future::pending,
     net::IpAddr,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
@@ -59,7 +68,7 @@ impl Visit {
         } else if self.task.is_some() {
             None
         } else if let Some(Ok((at, ticket))) = answer {
-            self.task = Some(tokio::spawn(play(at, ticket, pane.clone())));
+            self.task = Some(tokio::spawn(play(at, ticket, pane.clone(), session.sound)));
             None
         } else if let Some(Err(e)) = answer {
             Some(format!("{e:#}"))
@@ -98,11 +107,28 @@ impl Drop for Visit {
     }
 }
 
+/// Closes the connection however `play` ends, so that the host lets go of
+/// everything at once.
+struct Leave(Arc<Line>, Arc<Pane>);
+impl Drop for Leave {
+    fn drop(&mut self) {
+        self.0.close();
+        *self.1.line.lock().unwrap() = None;
+    }
+}
+
 /// Until one of the two sides ends it.
-async fn play(at: IpAddr, ticket: Ticket, pane: Arc<Pane>) -> Result<()> {
+async fn play(at: IpAddr, ticket: Ticket, pane: Arc<Pane>, sound: bool) -> Result<()> {
     let connection = enter(at, &ticket).await?;
+    let line = Arc::new(Line::new(connection.clone()));
+    let _leave = Leave(line.clone(), pane.clone());
+    // The picture matters more: no speakers here is no reason to stop.
+    let speaker = sound.then(|| Speaker::start().ok()).flatten();
+    line.say([Word::Sound(speaker.is_some())]);
+    *pane.line.lock().unwrap() = Some(line.clone());
+    pads::start(line.clone(), pane.clone());
     let (sink, pictures) = channel(8);
-    *pane.line.lock().unwrap() = Some(sink.downgrade());
+    *pane.pictures.lock().unwrap() = Some(sink.downgrade());
     let help = Arc::default();
     let (asks, onto) = (Arc::clone(&help), pane.clone());
     // Ends by itself when `sink` is gone.
@@ -116,11 +142,22 @@ async fn play(at: IpAddr, ticket: Ticket, pane: Arc<Pane>) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     };
-    let seen = view(connection.clone(), sink, help);
+    let other = |packet: &[u8]| {
+        if packet.first() != Some(&SOUND) {
+            line.hear(packet)
+                .into_iter()
+                .for_each(|word| pane.told(word));
+        } else if let Some(speaker) = &speaker {
+            speaker.hear(packet);
+        }
+    };
+    let seen = view(connection.clone(), sink, help, other);
     let result = tokio::select! {
         played = player => played.context("The player broke down")?,
         seen = seen => seen,
         () = measure => Ok(()),
+        // `view` reports why.
+        () = async { line.run().await; pending().await } => Ok(()),
     };
     result.map_err(|e| match e.downcast_ref() {
         Some(ConnectionError::ApplicationClosed(end)) if !end.reason.is_empty() => {

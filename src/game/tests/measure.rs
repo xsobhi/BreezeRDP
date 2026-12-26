@@ -106,9 +106,9 @@ async fn play(line: Option<Line>) {
         ticket.port = relay(line, ticket.port);
     }
     let (host, viewer) = tokio::join!(door.visitor(), enter(HERE, &ticket));
-    let host = Arc::new(Host::new(host.unwrap(), FULL, 20_000_000));
+    let host = Arc::new(Host::new(host.unwrap(), FULL, 20_000_000, |_| {}));
     let (sink, mut pictures) = channel(64);
-    tokio::spawn(view(viewer.unwrap(), sink, Arc::default()));
+    tokio::spawn(view(viewer.unwrap(), sink, Arc::default(), |_| {}));
     let moving = host.clone();
     tokio::spawn(async move { moving.run().await });
 

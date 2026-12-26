@@ -67,10 +67,16 @@ windows = { version = "0.62", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
 ironrdp-egfx-native = "0.3"
 ironrdp-rdpsnd-native = "0.10"
+cpal = "0.17"
+opus2 = "0.4"
+vigem-client = { version = "0.1", features = ["unstable_xtarget_notification"] }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 ironrdp-cliprdr-native = "0.10"
@@ -84,3 +90,5 @@ debug = 0
 
 [profile.release]
 strip = true
+lto = true
+codegen-units = 1

@@ -188,10 +188,11 @@ pub struct Display {
 
 impl Display {
     /// What films this desktop for game mode, where that exists.
-    pub fn camera(&self) -> Option<Camera> {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    pub fn camera(&self, control: bool) -> Option<Camera> {
         match self.source {
             #[cfg(windows)]
-            Source::Desktop => Some(crate::game::camera(self.max_kbps)),
+            Source::Desktop => Some(crate::game::camera(self.max_kbps, control)),
             #[cfg(not(windows))]
             Source::Desktop => None,
             #[cfg(test)]

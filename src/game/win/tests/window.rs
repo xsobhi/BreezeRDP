@@ -3,9 +3,10 @@ use super::BGRA;
 use crate::game::win::{
     Label,
     convert::Convert,
+    game::Game,
     gpu::Gpu,
     nv12::{Nv12, target, view},
-    pane::{Game, Onto},
+    pane::Onto,
     pattern::Pattern,
     play::Stage as _,
     show::Show,

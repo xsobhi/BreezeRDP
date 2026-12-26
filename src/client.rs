@@ -287,6 +287,9 @@ pub struct Session {
     late: Late,
     pub image: DecodedImage,
     clipboard: Option<Clipboard>,
+    /// The person wants to hear the other computer.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub sound: bool,
 }
 
 pub async fn connect(options: Options) -> Result<Session> {
@@ -686,6 +689,7 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         input: Database::new(),
         late: Late::default(),
         clipboard,
+        sound,
     })
 }
 

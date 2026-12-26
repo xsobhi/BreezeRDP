@@ -4,7 +4,7 @@ use super::{
     recv::{Receiver, Whole},
     send::Sender,
     size::Size,
-    wire::ToHost,
+    wire::{SOUND, TALK, ToHost},
 };
 use anyhow::Result;
 use quinn::Connection;
@@ -20,20 +20,30 @@ use tokio::{
     time::sleep_until,
 };
 
+type Other = Box<dyn Fn(&[u8]) + Send + Sync>;
+
 /// The host's side of a running session, shared with the thread that captures and encodes.
 pub struct Host {
     connection: Connection,
     sender: Mutex<Sender>,
     wake: Notify,
+    /// Gets the packets that are not about pictures.
+    other: Other,
 }
 
 impl Host {
     /// `full`: size and rate of the screen. `most`: the highest video bitrate, in bit/s.
-    pub fn new(connection: Connection, full: Size, most: u32) -> Self {
+    pub fn new(
+        connection: Connection,
+        full: Size,
+        most: u32,
+        other: impl Fn(&[u8]) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             connection,
             sender: Mutex::new(Sender::new(Instant::now(), full, most)),
             wake: Notify::new(),
+            other: Box::new(other),
         }
     }
 
@@ -68,7 +78,10 @@ impl Host {
             };
             tokio::select! {
                 message = self.connection.read_datagram() => {
-                    if let Some(message) = ToHost::read(&message?) {
+                    let message = message?;
+                    if message.first() == Some(&TALK) {
+                        (self.other)(&message);
+                    } else if let Some(message) = ToHost::read(&message) {
                         let rtt = self.connection.rtt();
                         let mut sender = self.sender.lock().unwrap();
                         sender.heard(Instant::now(), message, rtt);
@@ -84,18 +97,26 @@ impl Host {
 /// The viewer's side, until the connection ends or nobody takes the pictures.
 /// A decoder that falls behind gets a key picture instead of a growing queue, and
 /// so does one that rings `help`. The queue also takes None from others, who
-/// want the last picture drawn again.
+/// want the last picture drawn again. `other` gets words and sound.
 pub async fn view(
     connection: Connection,
     pictures: Queue<Option<Whole>>,
     help: Arc<Notify>,
+    mut other: impl FnMut(&[u8]),
 ) -> Result<()> {
     let _clock = Fine::new();
     let mut receiver = Receiver::new(Instant::now());
     loop {
         let wake = receiver.wake(Instant::now());
         tokio::select! {
-            piece = connection.read_datagram() => receiver.piece(Instant::now(), piece?),
+            packet = connection.read_datagram() => {
+                let packet = packet?;
+                if matches!(packet.first(), Some(&(TALK | SOUND))) {
+                    other(&packet);
+                    continue;
+                }
+                receiver.piece(Instant::now(), packet);
+            }
             _ = help.notified() => receiver.refuse(),
             _ = until(wake) => {}
         }
@@ -121,10 +142,10 @@ async fn until(at: Option<Instant>) {
 
 /// While this lives, waiting is exact to about 1 ms. Windows otherwise wakes
 /// tokio only every 15.6 ms, and a picture leaves in pieces less than 1 ms apart.
-struct Fine;
+pub struct Fine;
 
 impl Fine {
-    fn new() -> Self {
+    pub fn new() -> Self {
         #[cfg(windows)]
         unsafe {
             timeBeginPeriod(1);

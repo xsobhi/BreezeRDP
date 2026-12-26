@@ -7,6 +7,7 @@ use crate::{
     game::{
         Camera,
         quic::enter,
+        recv::Whole,
         run::{Host, view},
     },
     host,
@@ -22,7 +23,10 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{mpsc::channel, watch},
+    sync::{
+        mpsc::{Receiver, channel},
+        watch,
+    },
     task::JoinHandle,
     time::{sleep, timeout, timeout_at},
 };
@@ -39,7 +43,7 @@ pub fn camera(desktop: (u16, u16)) -> Camera {
     }
     let _ = desktop;
     Arc::new(|connection| {
-        let host = Arc::new(Host::new(connection, FULL, 20_000_000));
+        let host = Arc::new(Host::new(connection, FULL, 20_000_000, |_| {}));
         let sending = host.clone();
         tokio::spawn(async move { sending.run().await });
         let (mut encoder, start) = (Synthetic::new(false), Instant::now());
@@ -95,7 +99,7 @@ pub async fn with_host<T, F: Future<Output = T>>(
         let (tcp, _) = listener.accept().await.unwrap();
         let input = Controller::new(false, layout).unwrap();
         let control = host::Control::default();
-        let run = host::connection(tcp, &identity, password, input, display, &control);
+        let run = host::connection(tcp, &identity, password, input, false, display, &control);
         // It has a word to say about how the viewer leaves, or not.
         let _ = Box::pin(run).await;
     };
@@ -104,7 +108,7 @@ pub async fn with_host<T, F: Future<Output = T>>(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_signed_in_session_opens_game_mode() {
-    let (connection, seen, port) = with_host(MADE_UP, viewer).await;
+    let (connection, seen, _pictures, port) = with_host(MADE_UP, viewer).await;
     // Game mode ends with the session, and its port is closed.
     let soon = Duration::from_secs(5);
     timeout(soon, connection.closed()).await.unwrap();
@@ -118,7 +122,12 @@ async fn the_signed_in_session_opens_game_mode() {
     timeout(soon, closed).await.expect("the port is still open");
 }
 
-type Left = (Connection, JoinHandle<Result<()>>, u16);
+type Left = (
+    Connection,
+    JoinHandle<Result<()>>,
+    Receiver<Option<Whole>>,
+    u16,
+);
 
 async fn viewer(options: client::Options) -> Left {
     let pin = options.pin.unwrap();
@@ -138,7 +147,7 @@ async fn viewer(options: client::Options) -> Left {
     assert!(ticket.pin == pin, "the certificate of the session");
     let connection = enter(at, &ticket).await.unwrap();
     let (sink, mut pictures) = channel(8);
-    let seen = tokio::spawn(view(connection.clone(), sink, Arc::default()));
+    let seen = tokio::spawn(view(connection.clone(), sink, Arc::default(), |_| {}));
     for number in 0..30 {
         let whole = timeout(Duration::from_secs(5), pictures.recv()).await;
         let whole = whole.unwrap().unwrap().unwrap();
@@ -157,7 +166,7 @@ async fn viewer(options: client::Options) -> Left {
         let outputs = timeout(Duration::from_secs(5), session.read()).await;
         back = session.outputs(outputs.unwrap().unwrap()).await.unwrap();
     }
-    (connection, seen, ticket.port)
+    (connection, seen, pictures, ticket.port)
 }
 
 /// FreeRDP does not know the channel for tickets.

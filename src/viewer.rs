@@ -63,6 +63,8 @@ pub fn requested_size((ww, wh): (usize, usize), profile: Profile) -> Option<(u32
 pub enum Event {
     Key(u16, bool),
     Move(f32, f32),
+    /// The mouse itself, while it belongs to a game.
+    Slide(i32, i32),
     Button(MouseButton, bool),
     /// Vertical or horizontal, 120 units to a wheel step.
     Wheel(bool, i32),
@@ -180,7 +182,7 @@ impl Input {
                         }));
                     }
                 }
-                Event::Wheel(..) => {}
+                Event::Wheel(..) | Event::Slide(..) => {}
             }
         }
         list
@@ -398,6 +400,7 @@ async fn look(
     let mut told = None;
     let mut events = Vec::new();
     let mut sent = Instant::now();
+    let mut played = false;
     #[cfg(windows)]
     let mut game: Option<Game> = None;
     while window.is_open() && !connection.is_finished() {
@@ -410,7 +413,16 @@ async fn look(
 
         // A mouse reports up to a thousand positions a second. All else goes out at once.
         events.append(&mut input.events(window));
-        let urgent = events.iter().any(|e| !matches!(e, Event::Move(..)));
+        #[cfg(windows)]
+        let playing = game.as_ref().is_some_and(Game::plays);
+        #[cfg(not(windows))]
+        let playing = false;
+        if playing && !played {
+            // What was pressed on the desktop is not to stay so.
+            let _ = orders.send(Order::Release);
+        }
+        played = playing;
+        let urgent = playing || events.iter().any(|e| !matches!(e, Event::Move(..)));
         if urgent || sent.elapsed() >= TICK {
             sent = Instant::now();
             #[cfg(windows)]
@@ -425,8 +437,12 @@ async fn look(
             #[cfg(not(windows))]
             let changed = false;
             let events = std::mem::take(&mut events);
+            #[cfg(windows)]
+            if let Some(game) = game.as_mut().filter(|_| playing) {
+                game.input(&events, active, changed);
+            }
             // The connection may just have ended. The loop sees it next time.
-            if active {
+            if active && !playing {
                 #[cfg(windows)]
                 if !focused {
                     let (scroll, num, caps) = crate::native::locks();
@@ -528,6 +544,9 @@ fn play(
         let _ = orders.send(Order::Game(game.as_ref().map(|g| g.pane.clone())));
     }
     if let Some(on) = game {
+        if let Some(notice) = on.notice() {
+            shared.frame().notice = Some(notice);
+        }
         on.numbers ^= crate::native::NUMBERS.take();
         let desktop = shared.frame().size;
         let bar = screen.bar(size).and_then(|part| {

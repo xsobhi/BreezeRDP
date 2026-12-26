@@ -1,9 +1,9 @@
-//! Everything game mode puts on the line, and nothing else. All numbers are
-//! little endian. A change here needs a new `PROTOCOL` name: the handshake then
-//! refuses an older partner instead of misreading it.
+//! Everything game mode puts on the line but the words, which are in `word`, and
+//! the sound, in `sound`. Little endian. A change needs a new `PROTOCOL` name: the
+//! handshake then refuses an older partner instead of misreading it.
 use anyhow::{Context, Result, ensure};
 
-pub const PROTOCOL: &[u8] = b"breeze-game/1";
+pub const PROTOCOL: &[u8] = b"breeze-game/2";
 /// Bytes in front of every piece of a picture.
 pub const PIECE_HEAD: usize = 17;
 
@@ -12,6 +12,10 @@ const PIECE_AGAIN: u8 = 2;
 const REPORT: u8 = 3;
 const MORE: u8 = 4;
 const REPAIR: u8 = 5;
+/// Words both ways, see `talk`.
+pub const TALK: u8 = 6;
+/// Sound for the viewer, see `sound`.
+pub const SOUND: u8 = 7;
 
 /// One part of an encoded picture, or a spare part that can stand in for any other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

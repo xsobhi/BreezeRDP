@@ -3,7 +3,8 @@
 //! films only a picture of its own, and writes only text.
 use super::{
     about,
-    film::{Encoders, film, plenty},
+    encoders::Encoders,
+    film::{film, plenty},
     gpu::Gpu,
     media,
     painted::Painted,
@@ -65,11 +66,19 @@ pub async fn run(
             (gpu, Box::new(painted))
         };
         let encoders = Encoders::new(&gpu, move |text| log.lock().unwrap().push(text))?;
-        film(filming, &gpu, source.as_mut(), encoders, (full, most), zero)
+        film(
+            filming,
+            &gpu,
+            source.as_mut(),
+            encoders,
+            (full, most),
+            zero,
+            |_| {},
+        )
     });
     let (sink, pictures) = channel(8);
     let help = Arc::default();
-    let line = tokio::spawn(view(viewer, sink, Arc::clone(&help)));
+    let line = tokio::spawn(view(viewer, sink, Arc::clone(&help), |_| {}));
     let window = stand.map(|s| s.viewer);
     let width = stand.map_or(full.width, |s| s.size.0);
     let player = std::thread::spawn(move || {

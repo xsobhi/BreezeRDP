@@ -176,6 +176,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
             &identity,
             password,
             Recorder(keys),
+            false,
             display,
             &control,
         ))

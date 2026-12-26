@@ -119,7 +119,7 @@ fn merge<T>(events: Vec<(i32, T)>, grabs: Vec<(i32, T)>) -> Vec<T> {
 
 #[cfg(windows)]
 pub use window::{
-    DISPLAY_CHANGED, FULL, GAME, GRABBED, NUMBERS, STOP_FILES, WANTED, WINDOW, dpi, events,
+    DISPLAY_CHANGED, FULL, GAME, GRABBED, MOUSE, NUMBERS, STOP_FILES, WANTED, WINDOW, dpi, events,
     focused, handle, hook, locks, work_area,
 };
 
@@ -139,6 +139,7 @@ mod window {
     const STOP: usize = 0x0b10;
     const PLAY: usize = 0x0b20;
     const COUNT: usize = 0x0b30;
+    const HOLD: usize = 0x0b40;
 
     type Proc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
     #[link(name = "user32")]
@@ -189,6 +190,8 @@ mod window {
         pub static STOP_FILES: Cell<bool> = const { Cell::new(false) };
         pub static GAME: Cell<bool> = const { Cell::new(false) };
         pub static NUMBERS: Cell<bool> = const { Cell::new(false) };
+        /// Give the mouse to the game, or take it back.
+        pub static MOUSE: Cell<bool> = const { Cell::new(false) };
         pub static DISPLAY_CHANGED: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -206,6 +209,7 @@ mod window {
                 (STOP, c"Stop copying files"),
                 (PLAY, c"Game mode\tCtrl+Alt+Home"),
                 (COUNT, c"Numbers of game mode\tCtrl+Alt+Insert"),
+                (HOLD, c"Mouse to the game and back\tCtrl+Alt+Page Up"),
             ] {
                 AppendMenuA(menu, 0, id, text.as_ptr().cast());
             }
@@ -271,10 +275,11 @@ mod window {
                 }
                 wparam = 0xf120;
             }
-            0x112 if matches!(wparam & 0xfff0, STOP | PLAY | COUNT) => {
+            0x112 if matches!(wparam & 0xfff0, STOP | PLAY | COUNT | HOLD) => {
                 match wparam & 0xfff0 {
                     STOP => STOP_FILES.set(true),
                     PLAY => GAME.set(true),
+                    HOLD => MOUSE.set(true),
                     _ => NUMBERS.set(true),
                 }
                 return 0;
@@ -326,6 +331,17 @@ mod window {
                     *last = position();
                 } else {
                     events.push(position());
+                }
+            }
+            // WM_INPUT, only while a game has the mouse.
+            0x0ff => {
+                if let Some((x, y)) = crate::game::moved(lparam) {
+                    if let Some((_, Event::Slide(sum_x, sum_y))) = events.last_mut() {
+                        *sum_x += x;
+                        *sum_y += y;
+                    } else {
+                        events.push((time, Event::Slide(x, y)));
+                    }
                 }
             }
             0x20a | 0x20e => {

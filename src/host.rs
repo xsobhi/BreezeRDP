@@ -114,6 +114,8 @@ pub async fn connection(
     identity: &auth::Identity,
     password: String,
     input: impl RdpServerInputHandler + 'static,
+    // The same for game mode: whether the viewer may do more than watch.
+    may_control: bool,
     display: Display,
     control: &Control,
 ) -> Result<()> {
@@ -124,7 +126,7 @@ pub async fn connection(
     let bytes = display.bytes.clone();
     let metrics = display.metrics.clone();
     let socket = Meter(stream, display.bytes.clone());
-    let gate = display.camera().map(|camera| Gate {
+    let gate = display.camera(may_control).map(|camera| Gate {
         at: addr,
         cert: identity.cert.clone(),
         key: identity.private.clone(),
@@ -252,6 +254,7 @@ pub async fn serve(
                 &identity,
                 password.to_string(),
                 input,
+                control,
                 display,
                 &lifecycle,
             ))

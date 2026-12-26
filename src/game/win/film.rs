@@ -2,17 +2,18 @@
 //! room for one, and hands its data to the connection.
 use super::{
     convert::Convert,
+    desk::Desk,
     encode::Encoder,
+    encoders::Encoders,
     gpu::Gpu,
-    list, media,
+    media,
     nv12::Nv12,
     screen::{Screen, Source},
-    settings::Settings,
 };
 use crate::game::{
     Camera,
     head::Head,
-    order::{Order, Picture},
+    order::Picture,
     pace::{Due, Pace},
     run::Host,
     size::Size,
@@ -23,7 +24,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use windows::Win32::Media::MediaFoundation::{IMFActivate, MFVideoFormat_H264};
 
 /// How soon a request for a repair is noticed while the screen stands still.
 const LOOK: Duration = Duration::from_millis(4);
@@ -34,9 +34,11 @@ pub fn plenty(size: Size) -> u32 {
     (pixels * 0.3).clamp(10e6, 150e6) as u32
 }
 
-pub fn camera(max_kbps: Option<u32>) -> Camera {
+/// `control`: the viewer may use mouse and keyboard.
+pub fn camera(max_kbps: Option<u32>, control: bool) -> Camera {
     Arc::new(move |connection| {
         media::start()?;
+        let desk = Desk::open(&connection, control);
         let (gpu, mut screen) = Screen::main()?;
         let most = max_kbps.map_or_else(|| plenty(screen.size), |k| k.saturating_mul(1000));
         let encoders = Encoders::new(&gpu, |text| eprintln!("Game mode: {text}"))?;
@@ -48,67 +50,13 @@ pub fn camera(max_kbps: Option<u32>) -> Camera {
             encoders,
             (full, most),
             Instant::now(),
+            move |packet| desk.hear(packet),
         )
     })
 }
 
-/// The encoders of this computer that are worth a try, best first.
-pub struct Encoders {
-    kinds: Vec<IMFActivate>,
-    failed: u32,
-    tell: Box<dyn Fn(String)>,
-}
-
-impl Encoders {
-    /// `tell` gets what happens to them.
-    pub fn new(gpu: &Gpu, tell: impl Fn(String) + 'static) -> Result<Self> {
-        let mut kinds = Vec::new();
-        if gpu.real() {
-            kinds.extend(list::encoders(Some(gpu), &MFVideoFormat_H264)?);
-        }
-        kinds.extend(list::encoders(None, &MFVideoFormat_H264)?);
-        Ok(Self {
-            kinds,
-            failed: 0,
-            tell: Box::new(tell),
-        })
-    }
-
-    fn name(&self) -> String {
-        self.kinds.first().map_or("none".into(), list::name)
-    }
-
-    fn open(&mut self, gpu: &Gpu, order: &Order) -> Result<Encoder> {
-        loop {
-            let kind = self.kinds.first().context("No H.264 encoder works")?;
-            match Encoder::new(gpu, kind, order.size, order.bitrate) {
-                Ok(encoder) => {
-                    let Settings { size, refused, .. } = &encoder.settings;
-                    let Size { width, height, fps } = size;
-                    let name = self.name();
-                    (self.tell)(format!(
-                        "{name}: {width}x{height} at {fps}, does not know {refused:?}"
-                    ));
-                    return Ok(encoder);
-                }
-                Err(e) => self.failed(&e, 1),
-            }
-        }
-    }
-
-    /// Goes on to the next one after `chances` failures.
-    fn failed(&mut self, error: &anyhow::Error, chances: u32) {
-        (self.tell)(format!("{}: {error:#}", self.name()));
-        self.failed += 1;
-        if self.failed >= chances && !self.kinds.is_empty() {
-            self.kinds.remove(0);
-            self.failed = 0;
-        }
-    }
-}
-
 /// `full` and `most`: the largest size and bitrate. `zero`: what the times that
-/// go with the pictures count from.
+/// go with the pictures count from. `other` gets the viewer's words.
 pub fn film(
     connection: Connection,
     gpu: &Gpu,
@@ -116,8 +64,9 @@ pub fn film(
     mut encoders: Encoders,
     (full, most): (Size, u32),
     zero: Instant,
+    other: impl Fn(&[u8]) + Send + Sync + 'static,
 ) -> Result<()> {
-    let host = Arc::new(Host::new(connection, full, most));
+    let host = Arc::new(Host::new(connection, full, most, other));
     let sending = host.clone();
     tokio::spawn(async move { sending.run().await });
     let convert = Convert::new(gpu)?;
