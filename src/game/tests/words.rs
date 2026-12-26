@@ -4,6 +4,7 @@ use super::{measure::relay, sockets::door};
 use crate::game::{line::Line, quic::enter, run::Fine, word::Word};
 use quinn::Connection;
 use std::{
+    net::UdpSocket,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -82,19 +83,41 @@ async fn keys_get_through_a_bad_line() {
     assert!(delays[50] >= Duration::from_millis(15));
 }
 
+/// The same line without us: single packets, to compare with.
+fn bare(line: super::measure::Line) -> Vec<Duration> {
+    let [host, viewer] = [0, 0].map(|port| UdpSocket::bind(("127.0.0.1", port)).unwrap());
+    host.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let relay = relay(line, host.local_addr().unwrap().port());
+    let start = Instant::now();
+    std::thread::spawn(move || {
+        for _ in 0..1000 {
+            let now = start.elapsed().as_micros().to_le_bytes();
+            viewer.send_to(&now, ("127.0.0.1", relay)).unwrap();
+            std::thread::sleep(Duration::from_millis(7));
+        }
+    });
+    let mut packet = [0; 16];
+    let mut delays = Vec::new();
+    while host.recv(&mut packet).is_ok() {
+        let sent = Duration::from_micros(u128::from_le_bytes(packet) as u64);
+        delays.push(start.elapsed() - sent);
+    }
+    delays.sort();
+    delays
+}
+
 /// Goal: 3 ms on top of the line.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement"]
 async fn measure_keys() {
     for line in [None, Some((25e6, 15, 0.)), Some((25e6, 15, 0.01))] {
-        let delays = keys(line, 1000).await;
-        let at = |percent: usize| delays[(delays.len() - 1) * percent / 100];
-        println!(
-            "{line:?}: {:?} {:?} {:?} {:?}",
-            at(50),
-            at(95),
-            at(99),
-            at(100)
-        );
+        let _clock = Fine::new();
+        let bare = line.map(bare);
+        for delays in bare.into_iter().chain([keys(line, 1000).await]) {
+            let at = |percent: usize| delays[(delays.len() - 1) * percent / 100];
+            let all = [50, 95, 99, 100].map(at);
+            println!("{line:?}: {all:?}");
+        }
     }
 }
