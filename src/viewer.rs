@@ -269,9 +269,9 @@ pub async fn open(
         (session.image.width().into(), session.image.height().into()),
     );
     let mut input = Input::new(&mut window);
-    let mut attempts = 0u32;
+    let (mut attempts, mut resumed) = (0u32, false);
     loop {
-        let resumed = attempts > 0;
+        let began = Instant::now();
         let shown = show(
             &mut window,
             &mut input,
@@ -284,6 +284,11 @@ pub async fn open(
         let (Err(failure), over_udp) = Box::pin(shown).await else {
             return Ok(());
         };
+        resumed = true;
+        // Three tries for one loss, not for a long session.
+        if began.elapsed() > Duration::from_secs(60) {
+            attempts = 0;
+        }
         let lost_udp = template.udp && lost_udp(over_udp, &failure);
         let again = lost_udp || reconnect && interrupted(&failure);
         if !window.is_open() || !again || attempts >= 3 {
@@ -601,4 +606,40 @@ fn input_keeps_order_and_whole_wheel_steps() {
     assert_eq!(steps(run(&[Event::Wheel(true, -50); 2])), 0);
     assert_eq!(steps(run(&[Event::Wheel(true, -50)])), 1);
     assert_eq!(steps(run(&[Event::Wheel(true, 390)])), 3);
+}
+
+/// AltGr on a keyboard that has it: Windows itself puts a left Ctrl before the
+/// right Alt, and its own client passes on both. [MS-RDPBCGR] 2.2.8.1.2.2.1:
+/// the right Alt has the code of the left one and the extended flag.
+#[test]
+fn altgr_goes_out_as_left_ctrl_and_right_alt() {
+    use ironrdp_pdu::input::fast_path::{FastPathInputEvent::KeyboardEvent, KeyboardFlags};
+    let mut input = Input {
+        #[cfg(not(windows))]
+        keys: Keys::default(),
+        inside: false,
+        wheel: [0; 2],
+    };
+    let keys = [
+        (0x1d, true),
+        (0xe038, true),
+        (0x10, true),
+        (0x10, false),
+        (0x1d, false),
+        (0xe038, false),
+    ];
+    let events = keys.map(|(code, down)| Event::Key(code, down)).to_vec();
+    let sent = ironrdp_input::Database::new().apply(input.translate(events, (9, 9), (9, 9)));
+    let (up, more) = (KeyboardFlags::RELEASE, KeyboardFlags::EXTENDED);
+    assert_eq!(
+        sent.to_vec(),
+        [
+            KeyboardEvent(KeyboardFlags::empty(), 0x1d),
+            KeyboardEvent(more, 0x38),
+            KeyboardEvent(KeyboardFlags::empty(), 0x10),
+            KeyboardEvent(up, 0x10),
+            KeyboardEvent(up, 0x1d),
+            KeyboardEvent(up | more, 0x38),
+        ]
+    );
 }

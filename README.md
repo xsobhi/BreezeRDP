@@ -108,7 +108,7 @@ breezerdp connect workstation.example.net --user alice --domain EXAMPLE
 
 **Slow lines.** With `--profile slow` the viewer asks for a desktop without wallpaper, animations and window contents while dragging, and says that the line is slow. `balanced` asks for the same plain desktop and lets the server measure the line. `native` leaves everything on. Font smoothing stays on in all three. The server decides what it follows.
 
-**UDP.** If the server offers a UDP connection, the viewer opens it beside TCP on the same port number. Drawing moves there and input stays on TCP. UDP must show exactly the certificate accepted on TCP. If UDP is blocked, the session stays on TCP and sign-in does not wait for it. If UDP stops later, the viewer notices within about 16 seconds and signs in again on TCP alone.
+**UDP.** If the server offers a UDP connection, the viewer opens it beside TCP on the same port number. Drawing moves there and input stays on TCP. UDP must show exactly the certificate accepted on TCP. If UDP is blocked, the session stays on TCP and sign-in does not wait for it. If the UDP connection breaks later, the viewer signs in again on TCP alone at once and keeps the picture, the window and full screen meanwhile. That computer then gets TCP alone for a week: it is listed in `tcp-only.txt` beside `trusted.txt`, with the reason, and removing its line allows UDP again. A line on which UDP falls silent without a word is noticed only after about 16 seconds.
 
 **Pins.** `--pin` followed by the 64 hex digits of the server's SHA-256 fingerprint accepts exactly that certificate and asks nothing. With `--pin`, the default port is 3390 and the default user is `breeze`, as in an invitation.
 
@@ -124,7 +124,7 @@ What you copy, text and pictures included, is announced only while the viewer ha
 
 **Several monitors (Windows).** With **Use all monitors in full screen**, or `--all-monitors`, full screen covers every monitor, and the other computer gets a desktop with the same monitors in the same places. The other computer decides how many it takes. If it takes fewer, or if all of them together have more than 16.7 million pixels (two 4K screens fit, three do not), full screen stays on one monitor. The `slow` and `balanced` profiles make all monitors smaller by the same factor. A desktop shared with BreezeRDP has one monitor. Tried so far against xrdp, not yet with real monitors or a Windows server.
 
-**Sound.** The Windows viewer plays what the other computer plays: Opus, AAC, ADPCM and PCM, whichever the server lists first. About 200 ms are kept ready so that a busy line does not chop the sound, and whatever piles up beyond that during an interruption is left out, so the delay does not grow. Untick **Play sound**, or use `--no-sound`, to leave it off and save the bandwidth. The viewers for Linux and macOS have no sound, and a shared BreezeRDP desktop sends none. The microphone is not passed on.
+**Sound.** The Windows viewer plays what the other computer plays: Opus, AAC, ADPCM and PCM, whichever the server lists first. It starts with 100 ms ready. What stays unused in the queue for half a second is left out, so the delay does not grow. A line with gaps gets up to 240 ms of reserve until it has been calm for a while. Untick **Play sound**, or use `--no-sound`, to leave it off and save the bandwidth. The viewers for Linux and macOS have no sound, and a shared BreezeRDP desktop sends none. The microphone is not passed on.
 
 **Saved password (Windows).** Tick **Save password** and the password goes into the Windows Credential Manager once the desktop has opened with it. Windows encrypts it for your account on this computer. There is one entry for each user and address, and the next connection there needs no typing. **Forget** deletes it, and so does removing the saved computer. Without the tick nothing is saved.
 
@@ -134,7 +134,7 @@ What you copy, text and pictures included, is announced only while the viewer ha
 
 Automatic redirects to another server are disabled.
 
-The viewer and host have been tested together, and the viewer signed in to a private xrdp 0.9.24 and to FreeRDP's shadow server 3.33 (TLS) with drawing and input checked. UDP and H.264 were tested only against IronRDP's own server, H.264 with a single small picture. With Microsoft's service, only negotiation and the certificate step were tested, so its graphics and UDP are untested here. Full interactive sessions with that service and third-party clients still need interoperability testing.
+The viewer and host have been tested together, and the viewer signed in to a private xrdp 0.9.24 and to FreeRDP's shadow server 3.33 (TLS) with drawing and input checked. H.264 was tested only against IronRDP's own server, with a single small picture. On Windows 10 Pro the viewer (run under Wine) signed in with NLA and showed an exact picture over UDP; typing, the mouse, text, pictures and files on the clipboard and sound worked. The UDP connection broke once there, when the first sound played, and the session went on over TCP. H.264, several monitors and long sessions with Windows are untested.
 
 ## Getting a build
 

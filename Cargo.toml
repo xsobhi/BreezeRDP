@@ -1,6 +1,6 @@
 [package]
 name = "breezerdp"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.94"
 description = "Remote desktop host and viewer for interactive work on limited links"
@@ -64,3 +64,5 @@ debug = 0
 
 [profile.release]
 strip = true
+lto = true
+codegen-units = 1
