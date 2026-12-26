@@ -14,7 +14,7 @@ mod flow;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod fullscreen;
 // Capture, encoder and window exist only for Windows so far.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod game;
 #[cfg(test)]
 mod gfx_tests;
