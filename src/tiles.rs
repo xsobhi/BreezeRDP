@@ -1497,7 +1497,8 @@ impl Canvas {
                 }
                 let quiet = at.saturating_duration_since(tile.changed);
                 let need = if quick {
-                    SHARPEN
+                    // Between two steps of scrolling it would be for nothing.
+                    SHARPEN.mul_f32(tile.heat.clamp(1., 4.))
                 } else {
                     REFINE[usize::from(goal == Quality::Exact)]
                 };

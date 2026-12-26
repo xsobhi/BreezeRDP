@@ -6,7 +6,7 @@ use crate::{
     capture::{Display, Snapshot},
     delta::Rect,
     pacing::Pacer,
-    tiles::{self, Canvas, Next, Op, Quality, TILE},
+    tiles::{Canvas, Next, Op, Quality, TILE},
     zgfx::Compressor,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -1035,7 +1035,7 @@ impl Work {
         let time = self.started.elapsed().as_millis() as u32;
         let speed = self.pacer.speed().unwrap_or(125_000.);
         let more = 1. + self.trust.1.elapsed().as_secs_f64().min(1.) * 0.1;
-        let speed = if speed < tiles::THIN {
+        let speed = if speed < crate::tiles::THIN {
             speed * 0.8
         } else {
             speed.max(self.trust.0 * more)
