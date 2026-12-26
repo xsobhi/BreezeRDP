@@ -1,8 +1,9 @@
 //! Keeps `breezerdp link run` going without a window.
 use anyhow::Result;
+use std::path::Path;
 
 #[cfg(target_os = "linux")]
-pub fn on() -> Result<()> {
+pub fn on(_: &Path) -> Result<()> {
     use anyhow::{Context, ensure};
     let program = std::env::current_exe()?;
     let program = program
@@ -34,10 +35,7 @@ WantedBy=default.target
     systemctl(&["restart", UNIT])?;
     println!("On, also after a restart. Pair a device with: breezerdp link show");
     let user = std::env::var("USER").unwrap_or_default();
-    if !std::path::Path::new("/var/lib/systemd/linger")
-        .join(user)
-        .exists()
-    {
+    if !Path::new("/var/lib/systemd/linger").join(user).exists() {
         println!("It runs while you are signed in. For always, run: loginctl enable-linger");
     }
     Ok(())
@@ -73,7 +71,18 @@ fn systemctl(args: &[&str]) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn on() -> Result<()> {
+pub fn on(#[cfg_attr(not(windows), allow(unused_variables))] folder: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if super::service::folder().is_some() {
+        for _ in 0..40 {
+            if super::command::running(folder) {
+                println!("On, also with nobody signed in. Pair a device with: breezerdp link show");
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        anyhow::bail!("The service \"BreezeRDP Link\" does not run. Start it in services.msc.");
+    }
     println!("On. Keep this running in a window: breezerdp link run");
     println!("Then pair a device with: breezerdp link show");
     Ok(())
@@ -82,5 +91,12 @@ pub fn on() -> Result<()> {
 /// A running one notices by itself.
 #[cfg(not(target_os = "linux"))]
 pub fn off() -> Result<()> {
+    Ok(())
+}
+
+/// Before the first settings are written.
+pub fn prepare() -> Result<()> {
+    #[cfg(windows)]
+    super::service::prepare()?;
     Ok(())
 }

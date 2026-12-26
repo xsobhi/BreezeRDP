@@ -21,12 +21,23 @@
               <RegistryValue Key="shell\open\command" Type="string"
                              Value="&quot;[#BreezeExe]&quot; gui &quot;%1&quot;" />
             </RegistryKey>
+            <!-- Link's service, if somebody has turned it on: `link on` made it. -->
+            <ServiceControl Id="LinkStops" Name="BreezeRDPLink" Stop="both" Wait="yes" />
             <Environment Id="BreezePath" Action="set" Name="PATH" Part="last"
                          System="yes" Value="[BREEZEDIR]" Permanent="no" />
           </Component>
         </Directory>
       </Directory>
     </Directory>
+    <CustomAction Id="LinkGoes" FileKey="BreezeExe" ExeCommand="link uninstall"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="LinkStarts" Directory="BREEZEDIR"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; start BreezeRDPLink"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="LinkGoes" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="LinkStarts" After="InstallFiles">NOT REMOVE</Custom>
+    </InstallExecuteSequence>
     <Feature Id="Breeze" Title="BreezeRDP host and viewer" Level="1">
       <ComponentRef Id="BreezeCLI" />
     </Feature>

@@ -1,6 +1,6 @@
 //! `breezerdp link ...`: the far computer's settings, for a person.
 use super::{
-    computer_name, folder, gate, keys, known, list, now,
+    computer_name, far_folder, gate, keys, known, list, now,
     pair::{self, Link},
     pass::Pass,
     settings::{Settings, load, save, server_line},
@@ -52,6 +52,15 @@ pub enum Command {
     Off,
     /// Serve in this window until it is closed. `on` does this by itself on Linux
     Run,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Install { sid: String },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Uninstall,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Service,
     #[cfg(feature = "lab")]
     Lab { link: String, listen: String },
 }
@@ -69,13 +78,13 @@ fn ask_server() -> Result<(String, String, bool)> {
         .context("That is not the line from a meeting server. It looks like https://name/#word")
 }
 
-fn running(folder: &Path) -> bool {
+pub fn running(folder: &Path) -> bool {
     fs::File::open(folder.join(RUNNING))
         .is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
 }
 
 pub fn run(command: Command) -> Result<()> {
-    let folder = folder()?;
+    let folder = far_folder()?;
     match command {
         Command::On {
             port,
@@ -106,8 +115,9 @@ pub fn run(command: Command) -> Result<()> {
                 name: list::clean(&name),
             };
             settings.to.check()?;
+            super::start::prepare()?;
             save(&folder, &settings, true)?;
-            super::start::on()
+            super::start::on(&folder)
         }
         Command::Off => {
             pair::close(&folder)?;
@@ -157,10 +167,28 @@ pub fn run(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Run => serve(&folder),
+        #[cfg(windows)]
+        Command::Install { sid } => super::service::install(&sid),
+        #[cfg(windows)]
+        Command::Uninstall => super::service::uninstall(),
+        #[cfg(windows)]
+        Command::Service => super::service::serve(),
         #[cfg(feature = "lab")]
         Command::Lab { link, listen } => {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(super::lab::run(&link, &listen))
+        }
+    }
+}
+
+/// For a service, which stays also while Link is off.
+#[cfg(windows)]
+pub fn keep_serving(folder: &Path) -> Result<()> {
+    loop {
+        if matches!(load(folder)?, Some((_, true))) {
+            serve(folder)?;
+        } else {
+            sleep(Duration::from_secs(1));
         }
     }
 }

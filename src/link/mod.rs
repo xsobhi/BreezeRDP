@@ -24,6 +24,8 @@ mod net;
 pub mod pair;
 mod pass;
 mod resume;
+#[cfg(windows)]
+mod service;
 mod settings;
 mod start;
 mod target;
@@ -40,6 +42,15 @@ const ALPN: &[u8] = b"breeze-link/1";
 /// Settings, keys and lists of this user on this computer.
 pub fn folder() -> Result<PathBuf> {
     Ok(crate::trust::local_folder()?.join("link"))
+}
+
+/// The far computer's own. On Windows a service may need it, not this user.
+fn far_folder() -> Result<PathBuf> {
+    #[cfg(windows)]
+    if let Some(folder) = service::folder() {
+        return Ok(folder);
+    }
+    folder()
 }
 
 fn now() -> u64 {

@@ -57,7 +57,12 @@ fn private(folder: &Path) -> std::io::Result<()> {
 /// In one step. `first`: fine if there is one already, which then stays.
 pub fn write(path: &Path, bytes: &[u8], first: bool) -> Result<()> {
     #[cfg(windows)]
-    let bytes = &crate::pictures::seal::close(bytes)?[..];
+    let bytes = {
+        // The service and the person who set it up both read these. Who else
+        // may, the folder says.
+        let shared = super::service::folder().is_some_and(|f| path.starts_with(f));
+        &crate::pictures::seal::close(bytes, shared)?[..]
+    };
     let save = || {
         let folder = path.parent().unwrap_or(Path::new("."));
         let mut open = fs::OpenOptions::new();
