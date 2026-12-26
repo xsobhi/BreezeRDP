@@ -54,7 +54,7 @@ pub async fn run(
     let result = pass(&mut session, &shared, orders).await;
     shared.ring();
     let over_udp = session.over_udp();
-    session.keep_pictures();
+    session.keep_pictures().await;
     (result, over_udp)
 }
 

@@ -3,6 +3,7 @@ use crate::{
     clipboard::Clipboard,
     late::Late,
     monitors::{self, Want},
+    paint::{Inlet, Painted, Painter},
     pictures::{self, Pictures},
     silence::{self, Silence},
     sound,
@@ -164,7 +165,7 @@ impl GraphicsPipelineHandler for Graphics {
 fn channels(
     decoder: Option<Box<dyn H264Decoder>>,
     pictures: Option<Pictures>,
-) -> ironrdp_dvc::DrdynvcClient {
+) -> (ironrdp_dvc::DrdynvcClient, Painter) {
     let avc = decoder.is_some();
     let graphics = GraphicsPipelineClient::new(Box::new(Graphics { avc }), decoder)
         .with_h264_decoder_factory(Box::new(h264));
@@ -173,9 +174,11 @@ fn channels(
         None => graphics,
     };
     let display = ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new()));
-    ironrdp_dvc::DrdynvcClient::new()
+    let (painter, inlet): (_, Inlet) = Painter::new(graphics);
+    let channels = ironrdp_dvc::DrdynvcClient::new()
         .with_dynamic_channel(display)
-        .with_dynamic_channel(graphics)
+        .with_dynamic_channel(inlet);
+    (channels, painter)
 }
 
 #[allow(deprecated)]
@@ -291,6 +294,9 @@ pub struct Session {
     input: Database,
     late: Late,
     pub image: DecodedImage,
+    painter: Painter,
+    /// The next picture is the first of a new desktop.
+    anew: bool,
     clipboard: Option<Clipboard>,
 }
 
@@ -597,8 +603,10 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
     let sound = options.sound;
     let entry = options.pictures.then(|| options.entry());
     let pictures = entry.and_then(|entry| pictures::open(&entry).ok());
+    let mut painter = None;
     let channels = async {
-        let channels = channels(decoder.await?, pictures);
+        let (channels, drawing) = channels(decoder.await?, pictures);
+        painter = Some(drawing);
         Ok(if sound {
             sound::dynamic(channels)
         } else {
@@ -688,6 +696,8 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         replies: Vec::new(),
         silence: Silence::new(Instant::now()),
         image,
+        painter: painter.context("no graphics")?,
+        anew: false,
         input: Database::new(),
         late: Late::default(),
         clipboard,
@@ -777,19 +787,60 @@ impl Session {
         {
             return self.desktop_data(&held);
         }
+        let room = self.painter.room();
         let (kind, payload) = match self.early.pop_front() {
             Some(early) => early,
             None => tokio::select! {
-                next = self.socket.read_pdu() => {
+                painted = self.painter.next(&mut self.image) => return self.painted(painted),
+                next = self.socket.read_pdu(), if room => {
                     let (kind, payload) = next.context("The connection to the computer was lost.")?;
                     (kind, payload.into())
                 }
-                event = self.udp.next() => return self.side_channel(event),
+                event = self.udp.next(), if room => return self.side_channel(event),
             },
         };
         Ok(self
             .stage
             .process(&mut self.image, kind, &payload, self.socket.last_read_at())?)
+    }
+
+    fn painted(&mut self, painted: Result<Painted>) -> Result<Vec<ActiveStageOutput>> {
+        let Painted { drawn, answers } = match painted {
+            Err(e) if self.over_udp() => return Err(udp::Lost(format!("{e:#}")).into()),
+            painted => painted?,
+        };
+        let mut outputs = Vec::new();
+        if self
+            .stage
+            .dvc_tunnel_for_channel(answers.channel_id())
+            .is_some()
+        {
+            for message in answers.into_messages() {
+                self.replies.push(message.encode_unframed_pdu()?.into());
+            }
+        } else if !answers.messages().is_empty() {
+            let packet = self.stage.encode_dvc_messages(answers.into_messages())?;
+            outputs.push(ActiveStageOutput::ResponseFrame(packet));
+        }
+        self.anew |= drawn.reset;
+        if let Some(mut area) = drawn.region {
+            if std::mem::take(&mut self.anew) {
+                (area.left, area.top) = (0, 0);
+                (area.right, area.bottom) = (self.image.width() - 1, self.image.height() - 1);
+            }
+            outputs.push(ActiveStageOutput::GraphicsUpdate(area));
+        }
+        Ok(outputs)
+    }
+
+    /// Decode and draw what has already come.
+    async fn finish_painting(&mut self) -> Result<Vec<ActiveStageOutput>> {
+        let mut outputs = Vec::new();
+        while !self.painter.done() {
+            let painted = self.painter.next(&mut self.image).await;
+            outputs.append(&mut self.painted(painted)?);
+        }
+        Ok(outputs)
     }
 
     fn side_channel(&mut self, event: udp::Event) -> Result<Vec<ActiveStageOutput>> {
@@ -886,6 +937,13 @@ impl Session {
                     bail!("Server closed the session ({reason:?})")
                 }
                 ActiveStageOutput::DeactivateAll => {
+                    // What came before belongs to the old desktop.
+                    for output in self.finish_painting().await? {
+                        if let ActiveStageOutput::ResponseFrame(data) = output {
+                            self.socket.write_all(&data).await?;
+                        }
+                    }
+                    self.send_replies().await?;
                     timeout(Duration::from_secs(30), self.reactivate())
                         .await
                         .context("Desktop reactivation timed out")??;
@@ -1021,16 +1079,18 @@ impl Session {
 
     /// Write the picture cache to the disk, if it is to be kept. Nothing can
     /// be drawn after that.
-    pub fn keep_pictures(&mut self) {
+    pub async fn keep_pictures(&mut self) {
+        self.painter.forget();
         let channels = self
             .stage
             .get_svc_processor_mut::<ironrdp_dvc::DrdynvcClient>();
         if let Some(channels) = channels
             && let Some(id) = channels
-                .get_dvc::<GraphicsPipelineClient>()
+                .get_dvc::<Inlet>()
                 .map(|graphics| graphics.channel_id())
         {
             channels.close_channel(id);
+            let _ = self.finish_painting().await;
         }
     }
 

@@ -25,6 +25,7 @@ mod layout;
 mod monitors;
 #[cfg(any(windows, test))]
 mod native;
+mod paint;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pictures;
 mod scene;
