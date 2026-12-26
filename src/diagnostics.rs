@@ -39,6 +39,7 @@ async fn run() -> Result<()> {
         port: listener.local_addr()?.port(),
         pin: Some(identity.pin),
         profile,
+        size: None,
         password: password.clone(),
         user: "breeze".into(),
         domain: None,

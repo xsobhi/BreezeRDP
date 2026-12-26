@@ -1,18 +1,11 @@
 //! The UDP side channel of a session. Optional: whatever fails here leaves the
 //! desktop on TCP. The protocol itself is IronRDP's.
-use crate::auth;
+use crate::{auth, trust};
 use anyhow::{Result, ensure};
-use ironrdp_core::{decode, encode_vec};
-use ironrdp_pdu::rdp::{
-    autodetect::{
-        AutoDetectRequest, AutoDetectResponse, BW_RESULTS_CONTINUOUS, BW_START_RELIABLE_UDP,
-        BW_STOP_RELIABLE_UDP,
-    },
-    multitransport::{MultitransportRequestPdu, RequestedProtocol},
-};
+use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
 use ironrdp_rdpeudp::ConnectionConfig;
 use ironrdp_rdpeudp_tokio::{
-    MultitransportBootstrap, TunnelMessage, UdpTlsConfig, UdpTransport, UdpTransportSender,
+    MultitransportBootstrap, UdpTlsConfig, UdpTransport, UdpTransportSender,
 };
 use ironrdp_tls::CertificateValidation;
 use std::{
@@ -21,16 +14,21 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, SystemTime},
 };
 use tokio::{task::JoinHandle, time::timeout};
 
-/// The desktop had moved to UDP and that connection ended. TCP alone still works.
+/// The desktop had moved to UDP and that connection ended, and why. TCP alone
+/// still works.
 #[derive(Debug)]
-pub struct Lost;
+pub struct Lost(pub String);
 impl std::fmt::Display for Lost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The UDP connection to the computer was lost.")
+        write!(
+            f,
+            "The UDP connection to the computer was lost ({})",
+            self.0
+        )
     }
 }
 
@@ -40,22 +38,23 @@ enum State {
     Off,
     Opening(u32, JoinHandle<Result<UdpTransport>>),
     Open(UdpTransport),
+    Closing(JoinHandle<String>),
 }
 
 pub enum Event {
     /// Answer to the server's request: its number, and whether UDP works.
     Answer(u32, bool),
-    /// Data for the desktop, and what the server's measurements call for.
-    Data(Vec<u8>, Option<TunnelMessage>),
-    Closed,
+    /// Data for the desktop. IronRDP itself answers the server's measurements,
+    /// which come as messages without data.
+    Data(Vec<u8>),
+    /// And why.
+    Closed(String),
 }
 
 pub struct Channel {
     state: State,
     /// Arrived before the server's message on TCP that moves the desktop here.
     pub held: Option<Vec<u8>>,
-    /// Start and bytes so far of a bandwidth measurement by the server.
-    measuring: Option<(Instant, u32)>,
 }
 
 impl Drop for Channel {
@@ -71,7 +70,6 @@ impl Channel {
         Self {
             state: State::Off,
             held: None,
-            measuring: None,
         }
     }
 
@@ -106,7 +104,7 @@ impl Channel {
 
     /// May be cancelled at any time.
     pub async fn next(&mut self) -> Event {
-        {
+        loop {
             match &mut self.state {
                 State::Opening(id, task) => {
                     let (id, opened) = (*id, task.await);
@@ -119,62 +117,83 @@ impl Channel {
                     return Event::Answer(id, !matches!(self.state, State::Off));
                 }
                 State::Open(transport) if self.held.is_none() => {
-                    let Some(message) = transport.recv_message().await else {
-                        self.state = State::Off;
-                        return Event::Closed;
-                    };
-                    let reply = self.measure(&message);
-                    return Event::Data(message.data, reply);
+                    if let Some(message) = transport.recv_message().await {
+                        return Event::Data(message.data);
+                    }
+                    if let State::Open(transport) = std::mem::replace(&mut self.state, State::Off) {
+                        self.state = State::Closing(tokio::spawn(ending(transport)));
+                    }
+                }
+                State::Closing(task) => {
+                    let why = task.await.unwrap_or_else(|e| e.to_string());
+                    self.state = State::Off;
+                    return Event::Closed(why);
                 }
                 _ => std::future::pending().await,
             }
         }
     }
+}
 
-    // MS-RDPBCGR 3.2.5.14: the server times data on the channel it uses.
-    fn measure(&mut self, message: &TunnelMessage) -> Option<TunnelMessage> {
-        let mut sub_headers = Vec::new();
-        if let Some((_, bytes)) = &mut self.measuring {
-            *bytes = bytes.saturating_add(message.data.len() as u32);
-        }
-        for header in &message.sub_headers {
-            let request = encode_vec(header).ok()?;
-            let response = match decode(&request).ok()? {
-                AutoDetectRequest::RttRequest {
-                    sequence_number, ..
-                } => AutoDetectResponse::RttResponse { sequence_number },
-                AutoDetectRequest::BandwidthMeasureStart {
-                    request_type: BW_START_RELIABLE_UDP,
-                    ..
-                } => {
-                    self.measuring = Some((Instant::now(), message.data.len() as u32));
-                    continue;
-                }
-                AutoDetectRequest::BandwidthMeasureStop {
-                    sequence_number,
-                    request_type: BW_STOP_RELIABLE_UDP,
-                    ..
-                } => {
-                    let (time, byte_count) = self
-                        .measuring
-                        .take()
-                        .map_or((0, 0), |(at, bytes)| (at.elapsed().as_millis(), bytes));
-                    AutoDetectResponse::BandwidthMeasureResults {
-                        sequence_number,
-                        response_type: BW_RESULTS_CONTINUOUS,
-                        time_delta_ms: time.clamp(1, u128::from(u32::MAX)) as u32,
-                        byte_count,
-                    }
-                }
-                _ => continue,
-            };
-            sub_headers.push(decode(&encode_vec(&response).ok()?).ok()?);
-        }
-        (!sub_headers.is_empty()).then_some(TunnelMessage {
-            sub_headers,
-            data: Vec::new(),
-        })
+async fn ending(transport: UdpTransport) -> String {
+    match timeout(Duration::from_secs(1), transport.shutdown()).await {
+        Ok(Err(e)) => format!("{:#}", anyhow::Error::from(e)),
+        _ => "the computer closed it".into(),
     }
+}
+
+/// How long a computer that lost UDP under a desktop gets TCP alone. Not for
+/// ever: it may have been the line, or a laptop that slept.
+const AVOID: u64 = 7 * 24 * 3600;
+
+/// Lines of `address  seconds since 1970  reason`.
+fn avoided_in(list: &str, address: &str, now: u64) -> bool {
+    list.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some(address)
+            && words
+                .next()
+                .and_then(|at| at.parse().ok())
+                .is_some_and(|at: u64| now.abs_diff(at) < AVOID)
+    })
+}
+
+fn avoid_in(list: &str, address: &str, now: u64, why: &str) -> String {
+    let others = list
+        .lines()
+        .filter(|line| line.split_whitespace().next() != Some(address));
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    others.fold(String::new(), |all, line| all + line + "\n") + &format!("{address} {now} {why}\n")
+}
+
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_secs())
+}
+
+const LIST: &str = "tcp-only.txt";
+
+/// Whether UDP broke under a desktop of this computer lately.
+pub fn avoided(address: &str) -> bool {
+    let list = trust::config_file(LIST).and_then(|path| trust::read(&path));
+    list.is_ok_and(|list| avoided_in(&list, address, now()))
+}
+
+pub fn avoid(address: &str, why: &str) -> Result<()> {
+    let path = trust::config_file(LIST)?;
+    trust::write(&path, avoid_in(&trust::read(&path)?, address, now(), why))
+}
+
+#[test]
+fn a_computer_that_lost_udp_gets_tcp_for_a_week() {
+    let list = avoid_in("b:3389 5 old\n", "a:3389", 1000, "read:\n end of file");
+    assert_eq!(list, "b:3389 5 old\na:3389 1000 read: end of file\n");
+    let list = avoid_in(&list, "a:3389", 2000, "again");
+    assert_eq!(list, "b:3389 5 old\na:3389 2000 again\n");
+    assert!(avoided_in(&list, "a:3389", 2000 + AVOID - 1));
+    assert!(!avoided_in(&list, "a:3389", 2000 + AVOID));
+    assert!(!avoided_in(&list, "a:33", 2000));
+    assert!(!avoided_in("a:3389\na:3389 x\n", "a:3389", 0));
 }
 
 /// The certificate must be the very one accepted on TCP, whether by pin, by a

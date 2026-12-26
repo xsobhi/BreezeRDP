@@ -51,6 +51,8 @@ pub struct Options {
     pub domain: Option<String>,
     pub pin: Option<[u8; 32]>,
     pub profile: Profile,
+    /// Of the desktop at first. None: what suits this screen.
+    pub size: Option<(usize, usize)>,
     pub password: String,
     /// Offer the computer to send the desktop over UDP.
     pub udp: bool,
@@ -71,10 +73,11 @@ impl Options {
     }
 }
 
-fn first_size(profile: Profile) -> conn::DesktopSize {
+fn first_size(profile: Profile, window: Option<(usize, usize)>) -> conn::DesktopSize {
     #[cfg(windows)]
+    let window = window.or_else(crate::native::work_area);
     if let Some((width, height)) =
-        crate::native::work_area().and_then(|area| crate::viewer::requested_size(area, profile))
+        window.and_then(|area| crate::viewer::requested_size(area, profile))
     {
         return conn::DesktopSize {
             width: width as u16,
@@ -176,7 +179,7 @@ fn config(opts: Options) -> Result<conn::Config> {
     let (connection_type, performance_flags) = experience(opts.profile);
     let codecs = client_codecs_capabilities(&[]).map_err(anyhow::Error::msg)?;
     Ok(conn::Config {
-        desktop_size: first_size(opts.profile),
+        desktop_size: first_size(opts.profile, opts.size),
         monitor_layout: None,
         desktop_scale_factor: 0,
         desktop_physical_size: None,
@@ -397,6 +400,7 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
             domain: None,
             pin: None,
             profile: Profile::Slow,
+            size: None,
             password: String::new(),
             udp: false,
             clipboard: false,
@@ -798,8 +802,7 @@ impl Session {
                     .map(ActiveStageOutput::ResponseFrame)
                     .collect())
             }
-            udp::Event::Data(data, reply) => {
-                self.replies.extend(reply);
+            udp::Event::Data(data) => {
                 if data.is_empty() {
                     Ok(Vec::new())
                 } else if self.stage.reliable_udp_dvc_tunnel_in_use() {
@@ -809,10 +812,10 @@ impl Session {
                     Ok(Vec::new())
                 }
             }
-            udp::Event::Closed if self.stage.reliable_udp_dvc_tunnel_in_use() => {
-                Err(udp::Lost.into())
+            udp::Event::Closed(why) if self.stage.reliable_udp_dvc_tunnel_in_use() => {
+                Err(udp::Lost(why).into())
             }
-            udp::Event::Closed => {
+            udp::Event::Closed(_) => {
                 self.stage.disable_reliable_udp_dvc_tunnel()?;
                 Ok(Vec::new())
             }
@@ -824,7 +827,7 @@ impl Session {
         let (batch, outputs) = self
             .stage
             .process_dvc_tunnel(&mut self.image, udp, data)
-            .context(udp::Lost)?;
+            .map_err(|e| udp::Lost(format!("{:#}", anyhow::Error::from(e))))?;
         for message in batch.into_messages() {
             self.replies.push(message.encode_unframed_pdu()?.into());
         }
@@ -835,9 +838,11 @@ impl Session {
         if self.replies.is_empty() {
             return Ok(());
         }
-        let sender = self.udp.sender().context(udp::Lost)?;
+        let sender = self.udp.sender();
+        let sender = sender.ok_or_else(|| udp::Lost("closed".into()))?;
         for message in self.replies.drain(..) {
-            sender.send_message(message).await.context(udp::Lost)?;
+            let sent = sender.send_message(message).await;
+            sent.map_err(|e| udp::Lost(format!("send: {e}")))?;
         }
         Ok(())
     }
@@ -1066,6 +1071,7 @@ mod tests {
             domain: None,
             pin: None,
             profile: Profile::Slow,
+            size: None,
             password: "secret".into(),
             udp: true,
             clipboard: false,

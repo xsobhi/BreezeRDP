@@ -4,6 +4,7 @@ use crate::{
     flow::{self, Order},
     monitors::Want,
     scene::{Scene, Shared},
+    udp,
 };
 use anyhow::Result;
 use ironrdp_input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
@@ -205,7 +206,7 @@ fn interrupted(error: &anyhow::Error) -> bool {
 /// UDP died under the desktop. Either end can notice first, and a server that
 /// does closes TCP as well.
 pub fn lost_udp(over_udp: bool, error: &anyhow::Error) -> bool {
-    error.is::<crate::udp::Lost>() || over_udp && interrupted(error)
+    error.is::<udp::Lost>() || over_udp && interrupted(error)
 }
 
 #[cfg(windows)]
@@ -214,6 +215,20 @@ use crate::fullscreen::Screen;
 // Linux and macOS. Those keep a normal window.
 #[cfg(not(windows))]
 struct Screen;
+impl Screen {
+    /// No desktop for a while: no picture, no full screen. True: it was on.
+    fn clear(
+        &mut self,
+        #[cfg_attr(not(windows), allow(unused_variables))] window: &Window,
+    ) -> bool {
+        #[cfg(windows)]
+        crate::surface::set(crate::native::handle(), None);
+        #[cfg(windows)]
+        return self.leave(window);
+        #[cfg(not(windows))]
+        false
+    }
+}
 
 pub async fn open(
     mut options: Options,
@@ -224,6 +239,8 @@ pub async fn open(
     #[cfg(windows)]
     crate::fullscreen::prepare();
     let profile = options.profile;
+    let address = crate::trust::address(&options.host, options.port);
+    options.udp &= !udp::avoided(&address);
     // Kept for the whole session: a lost UDP channel means signing in again.
     let secret = Zeroizing::new(std::mem::take(&mut options.password));
     let mut template = options.clone();
@@ -244,6 +261,8 @@ pub async fn open(
         },
     )?;
     window.set_target_fps(0);
+    #[cfg(windows)]
+    let _nothing_after_the_window = crate::surface::Shown;
     #[cfg(windows)]
     crate::fullscreen::place(
         &mut window,
@@ -272,28 +291,40 @@ pub async fn open(
         }
         // A line that loses UDP once gets TCP alone from here on.
         template.udp &= !lost_udp;
-        // The title bar shows how it goes, and the keyboard is free.
-        #[cfg(windows)]
-        let was_full = screen.leave(&window);
+        template.size = Some(window.get_size());
+        eprintln!("{failure:#}");
+        // While the title bar shows how it goes the keyboard is free. Only
+        // the change to TCP is quick enough to keep the picture meanwhile.
+        let (mut quick, since) = (lost_udp, Instant::now());
+        let mut was_full = !quick && screen.clear(&window);
         loop {
             attempts += 1;
+            let wait = if quick { 0 } else { 1 << attempts };
             window.set_title(&format!("BreezeRDP    Reconnecting {attempts}/3"));
             eprintln!("Reconnecting {attempts}/3");
             let mut target = template.clone();
             target.password = secret.to_string();
             // On its own, because dragging the window stops this loop.
             let mut next = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(1 << attempts)).await;
+                tokio::time::sleep(Duration::from_secs(wait)).await;
                 client::connect(target).await
             });
             let result = loop {
                 tokio::select! {
                     r=&mut next=>break r?,
                     _=tokio::time::sleep(Duration::from_millis(32))=>{
+                        if quick && since.elapsed() > Duration::from_secs(4) {
+                            quick = false;
+                            was_full = screen.clear(&window);
+                        }
                         #[cfg(windows)]
                         window.update();
                         #[cfg(not(windows))]
-                        window.update_with_buffer(&[0x102436; 64],8,8)?;
+                        if quick {
+                            window.update();
+                        } else {
+                            window.update_with_buffer(&[0x102436; 64],8,8)?;
+                        }
                         if !window.is_open() {
                             next.abort();
                             return Ok(());
@@ -305,15 +336,23 @@ pub async fn open(
                 Ok(new_session) => {
                     window.set_title("BreezeRDP");
                     session = new_session;
-                    #[cfg(windows)]
+                    // Not where the whole line was gone.
+                    if quick && let Err(e) = udp::avoid(&address, &format!("{failure:#}")) {
+                        eprintln!("{e:#}");
+                    }
                     if was_full {
+                        #[cfg(windows)]
                         screen.enter(&window);
                     }
                     break;
                 }
                 // Retry a failed socket open only. A peer that rejects TLS
                 // or authentication must never be given a second attempt.
-                Err(e) if attempts < 3 && e.is::<client::SocketOpen>() => continue,
+                Err(e) if attempts < 3 && e.is::<client::SocketOpen>() => {
+                    if std::mem::take(&mut quick) {
+                        was_full = screen.clear(&window);
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -352,8 +391,6 @@ async fn show(
     );
     // Its end also closes the channel for orders, which ends the connection.
     let looked = looked.await;
-    #[cfg(windows)]
-    crate::surface::set(crate::native::handle(), None);
     match (looked, connection.await) {
         (Ok(()), Ok(ended)) => ended,
         (Err(error), _) => (Err(error), false),

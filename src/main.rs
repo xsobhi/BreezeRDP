@@ -245,6 +245,7 @@ fn main() -> Result<()> {
                 domain,
                 pin,
                 profile,
+                size: None,
                 password,
                 udp: true,
                 clipboard: !no_clipboard,
