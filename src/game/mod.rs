@@ -4,11 +4,17 @@
 //!
 //! `send`, `recv` and `rate` have no clock and no socket of their own: the
 //! caller passes the time in, so the tests run them on a simulated line.
+mod ask;
+mod gate;
+mod head;
 mod kept;
 mod key;
 mod least;
+mod link;
 mod loss;
+mod numbers;
 mod order;
+mod pace;
 mod pieces;
 mod queue;
 mod quic;
@@ -19,6 +25,14 @@ mod run;
 mod send;
 mod size;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 mod trips;
+#[cfg(windows)]
+mod win;
 mod wire;
+
+pub use ask::Ask;
+pub use gate::{Camera, Gate};
+#[cfg(windows)]
+pub use win::{Game, Label, Pane, Visit, camera, check};
+pub use wire::Ticket;

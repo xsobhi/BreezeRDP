@@ -17,10 +17,10 @@ use std::{
     sync::{Arc, OnceLock, mpsc},
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc::unbounded_channel, time::timeout};
+use tokio::{sync::mpsc::channel, time::timeout};
 
 /// Bits per second, one way in ms, share lost.
-type Line = (f64, u64, f64);
+pub type Line = (f64, u64, f64);
 
 fn wait_until(at: Instant) {
     // Sleeping is exact to 1 ms at best, packets are closer together.
@@ -59,7 +59,7 @@ fn way(line: Line, from: UdpSocket, out: impl Fn(&[u8]) + Send + 'static) {
 }
 
 /// The port at the viewer's end of the line to `host`.
-fn relay(line: Line, host: u16) -> u16 {
+pub fn relay(line: Line, host: u16) -> u16 {
     let near = UdpSocket::bind((HERE, 0)).unwrap();
     let far = UdpSocket::bind((HERE, 0)).unwrap();
     far.connect((HERE, host)).unwrap();
@@ -107,8 +107,8 @@ async fn play(line: Option<Line>) {
     }
     let (host, viewer) = tokio::join!(door.visitor(), enter(HERE, &ticket));
     let host = Arc::new(Host::new(host.unwrap(), FULL, 20_000_000));
-    let (sink, mut pictures) = unbounded_channel();
-    tokio::spawn(view(viewer.unwrap(), sink));
+    let (sink, mut pictures) = channel(64);
+    tokio::spawn(view(viewer.unwrap(), sink, Arc::default()));
     let moving = host.clone();
     tokio::spawn(async move { moving.run().await });
 
@@ -151,7 +151,7 @@ async fn play(line: Option<Line>) {
         late
     });
     let mut shown = Vec::new();
-    while let Ok(Some(whole)) = timeout(Duration::from_secs(1), pictures.recv()).await {
+    while let Ok(Some(Some(whole))) = timeout(Duration::from_secs(1), pictures.recv()).await {
         let at = start.elapsed();
         let late = (at - Synthetic::check(&whole)).as_secs_f64() * 1e3 - one_way;
         shown.push((at.as_secs_f64() * 1e3, late));

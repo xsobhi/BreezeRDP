@@ -208,7 +208,10 @@ pub fn lost_udp(over_udp: bool, error: &anyhow::Error) -> bool {
 }
 
 #[cfg(windows)]
-use crate::fullscreen::Screen;
+use crate::{
+    fullscreen::Screen,
+    game::{Game, Label},
+};
 // shortcut: full screen is for Windows only, the window library has none on
 // Linux and macOS. Those keep a normal window.
 #[cfg(not(windows))]
@@ -376,6 +379,8 @@ async fn look(
     let mut told = None;
     let mut events = Vec::new();
     let mut sent = Instant::now();
+    #[cfg(windows)]
+    let mut game: Option<Game> = None;
     while window.is_open() && !connection.is_finished() {
         #[cfg(windows)]
         shared.wake.wait();
@@ -432,6 +437,8 @@ async fn look(
             anyhow::Ok(())
         })
         .transpose()?;
+        #[cfg(windows)]
+        play(&mut game, screen, shared, &orders, size);
         // shortcut: the window library draws all of it here, every time.
         // Draw parts as on Windows when Linux or macOS get slow.
         #[cfg(not(windows))]
@@ -464,7 +471,52 @@ async fn look(
             told = None;
         }
     }
+    #[cfg(windows)]
+    if game.is_some() {
+        // After signing in again it goes on.
+        crate::native::GAME.set(true);
+    }
     Ok(())
+}
+
+/// Game mode in a window of `size`: on, off, and what lies on top of its picture.
+#[cfg(windows)]
+fn play(
+    game: &mut Option<Game>,
+    screen: &Screen,
+    shared: &Shared,
+    orders: &UnboundedSender<Order>,
+    size: (usize, usize),
+) {
+    if crate::native::GAME.take() {
+        let mut notice = "Game mode is off".into();
+        if game.take().is_none() {
+            match Game::open(crate::native::handle()) {
+                Ok(new) => {
+                    notice = "Game mode is starting. Ctrl+Alt+Home ends it.".into();
+                    *game = Some(new);
+                }
+                Err(e) => notice = format!("Game mode: {e:#}"),
+            }
+        }
+        shared.frame().notice = Some(notice);
+        let _ = orders.send(Order::Game(game.as_ref().map(|g| g.pane.clone())));
+    }
+    if let Some(on) = game {
+        on.numbers ^= crate::native::NUMBERS.take();
+        let desktop = shared.frame().size;
+        let bar = screen.bar(size).and_then(|part| {
+            let (width, pixels) = crate::surface::scene(|scene| scene.cut(part))?;
+            Some(Label {
+                at: (part[0] as u32, part[1] as u32),
+                width: width as u32,
+                pixels,
+            })
+        });
+        if !on.step(size, desktop, bar) {
+            *game = None;
+        }
+    }
 }
 
 #[test]

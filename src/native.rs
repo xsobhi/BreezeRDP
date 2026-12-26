@@ -114,8 +114,8 @@ fn merge<T>(events: Vec<(i32, T)>, grabs: Vec<(i32, T)>) -> Vec<T> {
 
 #[cfg(windows)]
 pub use window::{
-    DISPLAY_CHANGED, FULL, GRABBED, STOP_FILES, WANTED, WINDOW, dpi, events, focused, handle, hook,
-    locks, work_area,
+    DISPLAY_CHANGED, FULL, GAME, GRABBED, NUMBERS, STOP_FILES, WANTED, WINDOW, dpi, events,
+    focused, handle, hook, locks, work_area,
 };
 
 // The window library drops Alt, AltGr and other keys, keeps only the last
@@ -130,13 +130,16 @@ mod window {
         sync::atomic::{AtomicIsize, Ordering::Relaxed},
     };
 
-    /// Our own entry in the window's menu.
+    /// Our own entries in the window's menu.
     const STOP: usize = 0x0b10;
+    const PLAY: usize = 0x0b20;
+    const COUNT: usize = 0x0b30;
 
     type Proc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetWindowLongPtrW(window: isize, index: i32, value: isize) -> isize;
+        fn GetWindowLongPtrW(window: isize, index: i32) -> isize;
         fn CallWindowProcW(
             previous: isize,
             window: isize,
@@ -179,6 +182,8 @@ mod window {
         pub static WANTED: Cell<bool> = const { Cell::new(false) };
         /// Chosen in the window's menu.
         pub static STOP_FILES: Cell<bool> = const { Cell::new(false) };
+        pub static GAME: Cell<bool> = const { Cell::new(false) };
+        pub static NUMBERS: Cell<bool> = const { Cell::new(false) };
         pub static DISPLAY_CHANGED: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -191,8 +196,19 @@ mod window {
         unsafe {
             PREVIOUS.set(SetWindowLongPtrW(handle, GWLP_WNDPROC, ours));
             FOCUSED.set(GetFocus() == handle);
-            let text = b"Stop copying files\0";
-            AppendMenuA(GetSystemMenu(handle, 0), 0, STOP, text.as_ptr());
+            let menu = GetSystemMenu(handle, 0);
+            for (id, text) in [
+                (STOP, c"Stop copying files"),
+                (PLAY, c"Game mode\tCtrl+Alt+Home"),
+                (COUNT, c"Numbers of game mode\tCtrl+Alt+Insert"),
+            ] {
+                AppendMenuA(menu, 0, id, text.as_ptr().cast());
+            }
+            // Game mode draws in a window of its own, over a part of this one.
+            const GWL_STYLE: i32 = -16;
+            const WS_CLIPCHILDREN: isize = 0x0200_0000;
+            let style = GetWindowLongPtrW(handle, GWL_STYLE);
+            SetWindowLongPtrW(handle, GWL_STYLE, style | WS_CLIPCHILDREN);
         }
         WINDOW.store(handle, Relaxed);
     }
@@ -250,8 +266,12 @@ mod window {
                 }
                 wparam = 0xf120;
             }
-            0x112 if wparam & 0xfff0 == STOP => {
-                STOP_FILES.set(true);
+            0x112 if matches!(wparam & 0xfff0, STOP | PLAY | COUNT) => {
+                match wparam & 0xfff0 {
+                    STOP => STOP_FILES.set(true),
+                    PLAY => GAME.set(true),
+                    _ => NUMBERS.set(true),
+                }
                 return 0;
             }
             // Dragged to the top edge.

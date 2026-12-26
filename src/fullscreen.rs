@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Toggle,
+    /// Game mode on or off, and its numbers.
+    Game,
+    Numbers,
     Minimize,
     Close,
 }
@@ -56,8 +59,11 @@ pub struct Bar {
     theirs: Vec<MouseButton>,
     painted: Option<Area>,
     image: Option<(Look, Vec<u32>)>,
-    pen: Option<(egui::Context, EguiSoftwareRender)>,
+    pen: Pen,
 }
+
+/// Draws small pictures without a graphics card.
+pub type Pen = Option<(egui::Context, EguiSoftwareRender)>;
 
 /// What the picture of the bar depends on.
 #[derive(Clone, PartialEq)]
@@ -294,34 +300,44 @@ impl Bar {
     }
 
     fn draw(&mut self, look: &Look) -> Vec<u32> {
-        let scale = self.scale;
-        let (width, height) = look.size;
-        let (ctx, renderer) = self.pen.get_or_insert_with(|| {
-            let renderer = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
-            (egui::Context::default(), renderer)
-        });
-        let full = Rect::from_min_size(
-            pos2(0., 0.),
-            vec2(width as f32 / scale, height as f32 / scale),
-        );
-        let mut input = egui::RawInput {
-            screen_rect: Some(full),
-            ..Default::default()
-        };
-        if let Some(view) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
-            view.native_pixels_per_point = Some(scale);
-        }
-        let mut image = vec![[0u8; 4]; width * height];
-        let out = ctx.run_ui(input, |ui| draw(ui.painter(), full, look));
-        let shapes = ctx.tessellate(out.shapes, out.pixels_per_point);
-        renderer.render(
-            &mut BufferMutRef::new(&mut image, width, height),
-            &shapes,
-            &out.textures_delta,
-            out.pixels_per_point,
-        );
-        image.into_iter().map(u32::from_le_bytes).collect()
+        image(&mut self.pen, look.size, self.scale, |p, full| {
+            draw(p, full, look);
+        })
     }
+}
+
+/// `draw` gets the area in points of `scale` pixels. Returns 0xRRGGBB.
+pub fn image(
+    pen: &mut Pen,
+    (width, height): (usize, usize),
+    scale: f32,
+    draw: impl Fn(&egui::Painter, Rect),
+) -> Vec<u32> {
+    let (ctx, renderer) = pen.get_or_insert_with(|| {
+        let renderer = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
+        (egui::Context::default(), renderer)
+    });
+    let full = Rect::from_min_size(
+        pos2(0., 0.),
+        vec2(width as f32 / scale, height as f32 / scale),
+    );
+    let mut input = egui::RawInput {
+        screen_rect: Some(full),
+        ..Default::default()
+    };
+    if let Some(view) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+        view.native_pixels_per_point = Some(scale);
+    }
+    let mut image = vec![[0u8; 4]; width * height];
+    let out = ctx.run_ui(input, |ui| draw(ui.painter(), full));
+    let shapes = ctx.tessellate(out.shapes, out.pixels_per_point);
+    renderer.render(
+        &mut BufferMutRef::new(&mut image, width, height),
+        &shapes,
+        &out.textures_delta,
+        out.pixels_per_point,
+    );
+    image.into_iter().map(u32::from_le_bytes).collect()
 }
 
 fn draw(p: &egui::Painter, full: Rect, look: &Look) {
@@ -409,6 +425,8 @@ const F11: u16 = 0x57;
 const BREAK: u16 = 0xe046;
 const END: u16 = 0xe04f;
 const DELETE: u16 = 0xe053;
+const HOME: u16 = 0xe047;
+const INSERT: u16 = 0xe052;
 
 impl Shortcuts {
     pub fn forget(&mut self) {
@@ -453,6 +471,14 @@ impl Shortcuts {
                 commands.push(Command::Toggle);
                 None
             }
+            HOME if held(0x1d) && held(0x38) => {
+                commands.push(Command::Game);
+                None
+            }
+            INSERT if held(0x1d) && held(0x38) => {
+                commands.push(Command::Numbers);
+                None
+            }
             END if held(0x1d) && held(0x38) => Some(DELETE),
             _ => return Some(code),
         };
@@ -495,7 +521,7 @@ impl Grab {
 }
 
 #[cfg(windows)]
-pub use window::{Screen, place, prepare};
+pub use window::{Screen, place, prepare, scale};
 
 #[cfg(windows)]
 mod window {
@@ -575,7 +601,7 @@ mod window {
         }
     }
 
-    fn scale(window: isize) -> f32 {
+    pub fn scale(window: isize) -> f32 {
         // SAFETY: exists since Windows 10 1607, takes a window handle.
         let dpi = unsafe {
             let user32 = GetModuleHandleA(c"user32.dll".as_ptr().cast());
@@ -686,6 +712,8 @@ mod window {
                             self.enter(window);
                         }
                     }
+                    Command::Game => native::GAME.set(true),
+                    Command::Numbers => native::NUMBERS.set(true),
                     // SAFETY: our own window. SW_MINIMIZE is 6.
                     Command::Minimize => unsafe {
                         self.hook = None;
@@ -710,13 +738,21 @@ mod window {
             self.before.is_some() && self.bar.lift(pixels, window)
         }
 
-        /// Returns where the bar is now, if it is in sight.
+        /// Returns the same as `bar`.
         pub fn paint(&mut self, pixels: &mut [u32], window: (usize, usize)) -> Option<Part> {
             // A minimized window has no room for it.
             if self.before.is_none() || window.0 < 200 {
                 return None;
             }
             self.bar.paint(pixels, window);
+            self.bar(window)
+        }
+
+        /// Where the bar is now, if it is in sight.
+        pub fn bar(&self, window: (usize, usize)) -> Option<Part> {
+            if self.before.is_none() || window.0 < 200 {
+                return None;
+            }
             let Area {
                 left, width, rows, ..
             } = self.bar.area(window.0);
@@ -1095,8 +1131,15 @@ mod tests {
         assert_eq!(key(F11, false, false), (Some(F11), None));
         assert_eq!(key(END, true, false), (Some(END), None));
         assert_eq!(key(END, false, false), (Some(END), None));
-        // Ctrl+Alt+End is Ctrl+Alt+Del, also when Ctrl comes up first.
+        // With Ctrl as well, two more belong to the viewer.
+        assert_eq!(key(HOME, true, false), (Some(HOME), None));
+        assert_eq!(key(HOME, false, false), (Some(HOME), None));
         key(0xe01d, true, true);
+        assert_eq!(key(HOME, true, true), (None, Some(Command::Game)));
+        assert_eq!(key(HOME, false, true), (None, None));
+        assert_eq!(key(INSERT, true, true), (None, Some(Command::Numbers)));
+        assert_eq!(key(INSERT, false, true), (None, None));
+        // Ctrl+Alt+End is Ctrl+Alt+Del, also when Ctrl comes up first.
         assert_eq!(key(END, true, true), (Some(DELETE), None));
         key(0xe01d, false, true);
         assert_eq!(key(END, false, true), (Some(DELETE), None));

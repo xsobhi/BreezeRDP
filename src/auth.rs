@@ -31,6 +31,9 @@ pub struct Identity {
     pub tls: TlsAcceptor,
     pub key: Vec<u8>,
     pub pin: [u8; 32],
+    /// The same two again, for game mode's own port.
+    pub cert: CertificateDer<'static>,
+    pub private: Arc<PrivatePkcs8KeyDer<'static>>,
     #[cfg(test)]
     pub leaf: Vec<u8>,
 }
@@ -65,11 +68,13 @@ pub fn identity() -> Result<Identity> {
     #[cfg(test)]
     let leaf = cert.to_vec();
     let private = PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
-    let config = server_config(cert, private.into())?;
+    let config = server_config(cert.clone(), private.clone_key().into())?;
     Ok(Identity {
         tls: TlsAcceptor::from(Arc::new(config)),
         key,
         pin,
+        cert,
+        private: Arc::new(private),
         #[cfg(test)]
         leaf,
     })

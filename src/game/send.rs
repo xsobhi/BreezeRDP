@@ -66,6 +66,7 @@ impl Sender {
             bitrate: self.rate.video(),
             size: self.rate.size(),
             repair: self.repair,
+            loss: self.rate.loss(),
         }
     }
 
@@ -189,11 +190,9 @@ impl Sender {
             self.rate.trip(now, &trip);
         }
         if over && sent.total > self.closed.0 {
-            let (sent_before, got_before) = self.closed;
-            self.closed = (sent.total, total);
-            let count = sent.total - sent_before;
-            self.rate
-                .arrived(now, count, total.wrapping_sub(got_before));
+            let before = std::mem::replace(&mut self.closed, (sent.total, total));
+            let (count, got) = (sent.total - before.0, total.wrapping_sub(before.1));
+            self.rate.arrived(now, count, got);
         }
     }
 }

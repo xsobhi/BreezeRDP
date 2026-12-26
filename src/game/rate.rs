@@ -73,6 +73,10 @@ impl Rate {
         (0.05 + 4. * self.loss.worst).min(0.5)
     }
 
+    pub fn loss(&self) -> f64 {
+        self.loss.worst
+    }
+
     /// A picture was cut into `pieces` datagrams of `size` bytes.
     pub fn cut(&mut self, video: usize, pieces: usize, size: usize) {
         let cost = (pieces * (size + AROUND)) as f64 / video.max(1) as f64;

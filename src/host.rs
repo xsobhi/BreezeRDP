@@ -1,6 +1,7 @@
 use crate::{
     Profile, auth,
     capture::{self, Display, Source},
+    game::Gate,
     input::Controller,
 };
 use anyhow::{Result, ensure};
@@ -123,12 +124,22 @@ pub async fn connection(
     let bytes = display.bytes.clone();
     let metrics = display.metrics.clone();
     let socket = Meter(stream, display.bytes.clone());
-    let mut server = RdpServer::builder()
+    let gate = display.camera().map(|camera| Gate {
+        at: addr,
+        cert: identity.cert.clone(),
+        key: identity.private.clone(),
+        camera,
+    });
+    let server = RdpServer::builder()
         .with_addr(addr)
         .with_hybrid(identity.tls.clone(), identity.key.clone())
         .with_input_handler(input)
-        .with_display_handler(display)
-        .build();
+        .with_display_handler(display);
+    let mut server = match gate {
+        Some(gate) => server.with_dynamic_channel_factory(Box::new(gate)),
+        None => server,
+    }
+    .build();
     server.set_credentials(Some(Credentials {
         username: "breeze".to_string(),
         password,

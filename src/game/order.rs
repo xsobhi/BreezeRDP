@@ -9,6 +9,8 @@ pub struct Order {
     pub bitrate: u32,
     pub size: Size,
     pub repair: Option<Repair>,
+    /// Share of the packets lost lately.
+    pub loss: f64,
 }
 
 /// The viewer cannot use changes to the previous picture.

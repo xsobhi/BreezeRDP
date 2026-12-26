@@ -1,4 +1,4 @@
-use crate::{Profile, delta::Damage};
+use crate::{Profile, delta::Damage, game::Camera};
 use anyhow::{Context, Result, ensure};
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_server::{
@@ -184,6 +184,20 @@ pub struct Display {
     pub metrics: Arc<std::sync::OnceLock<ironrdp_server::autodetect::AutoDetectHandles>>,
     pub started: Arc<Notify>,
     pub refresh: Arc<AtomicBool>,
+}
+
+impl Display {
+    /// What films this desktop for game mode, where that exists.
+    pub fn camera(&self) -> Option<Camera> {
+        match self.source {
+            #[cfg(windows)]
+            Source::Desktop => Some(crate::game::camera(self.max_kbps)),
+            #[cfg(not(windows))]
+            Source::Desktop => None,
+            #[cfg(test)]
+            Source::Test(_, size) => Some(crate::game::tests::camera(size)),
+        }
+    }
 }
 
 fn capture_loop(

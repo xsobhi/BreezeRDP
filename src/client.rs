@@ -1,6 +1,7 @@
 use crate::{
     Profile, auth,
     clipboard::Clipboard,
+    game::{Ask, Ticket},
     late::Late,
     sound,
     trust::{self, Seen, Store},
@@ -37,7 +38,7 @@ use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, DrawingOrdersConfig, image::DecodedImage,
 };
 use ironrdp_tokio::{self as rdp, FramedWrite, TokioFramed, reqwest::ReqwestNetworkClient};
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, net::IpAddr, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::{client::TlsStream, rustls::pki_types::ServerName};
 
@@ -147,6 +148,7 @@ fn channels(decoder: Option<Box<dyn H264Decoder>>) -> ironrdp_dvc::DrdynvcClient
     ironrdp_dvc::DrdynvcClient::new()
         .with_dynamic_channel(display)
         .with_dynamic_channel(graphics)
+        .with_dynamic_channel(Ask::default())
 }
 
 #[allow(deprecated)]
@@ -249,6 +251,7 @@ impl std::fmt::Display for SocketOpen {
 }
 
 pub struct Session {
+    peer: IpAddr,
     activation: conn::connection_activation::ConnectionActivationFactory,
     refresh: bool,
     suppress: bool,
@@ -572,6 +575,7 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         })
     };
     let (tcp, mut machine, start, nla) = negotiate(options, channels, remote).await?;
+    let peer = tcp.peer_addr()?.ip();
     ensure!(
         nla || !known.is_some_and(|k| k.nla),
         "This computer used NLA before and does not offer it now. The password was not sent. Connect again and decide in the question that appears."
@@ -644,6 +648,7 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         stage.expect_reliable_udp_dvc_tunnel()?;
     }
     Ok(Session {
+        peer,
         activation: result.activation_factory,
         refresh: result.refresh_rect_support,
         suppress: result.suppress_output_support,
@@ -943,6 +948,34 @@ impl Session {
         self.send_channel(batch?).await?;
         self.late.take();
         Ok(true)
+    }
+
+    /// Ask for game mode. False: the other computer does not offer it.
+    pub async fn ask_game(&mut self) -> Result<bool> {
+        let ask = self.stage.get_dvc_mut::<Ask>();
+        let Some(question) = ask.and_then(|mut a| a.processor_mut().question()) else {
+            return Ok(false);
+        };
+        self.send_channel(question?).await?;
+        Ok(true)
+    }
+
+    /// The answer to that, once: whom to call, and with which ticket.
+    pub fn game_ticket(&mut self) -> Option<Result<(IpAddr, Ticket)>> {
+        let answer = (self.stage.get_dvc_mut::<Ask>())?
+            .processor_mut()
+            .ticket()?;
+        Some(answer.map(|ticket| (self.peer, ticket)))
+    }
+
+    /// While something else shows the desktop, the computer need not send it.
+    pub async fn pause(&mut self, pause: bool) -> Result<()> {
+        if self.suppress {
+            let all = (self.image.width(), self.image.height());
+            let packet = self.stage.encode_suppress_output((!pause).then_some(all))?;
+            self.socket.write_all(&packet).await?;
+        }
+        Ok(())
     }
 
     pub async fn close(&mut self) -> Result<()> {

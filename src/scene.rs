@@ -101,6 +101,17 @@ impl Scene {
         }
     }
 
+    /// A copy of a part of the window: its width and its pixels.
+    #[cfg(windows)]
+    pub fn cut(&self, [left, top, right, bottom]: Part) -> (usize, Vec<u32>) {
+        let rows = self.pixels.chunks_exact(self.canvas.0.max(1));
+        let rows = rows.skip(top).take(bottom - top);
+        (
+            right - left,
+            rows.flat_map(|row| &row[left..right]).copied().collect(),
+        )
+    }
+
     /// Draw what changed for a window of this size. Returns the parts of the
     /// window that are new.
     pub fn draw(

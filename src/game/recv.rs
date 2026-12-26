@@ -18,6 +18,8 @@ pub struct Whole {
     pub number: u32,
     pub key: bool,
     pub data: Vec<u8>,
+    /// When its first piece came, and when it was whole.
+    pub came: (Instant, Instant),
 }
 
 pub struct Receiver {
@@ -29,6 +31,8 @@ pub struct Receiver {
     missing: BTreeMap<u32, (Instant, Option<Instant>)>,
     total: u32,
     repair: Option<Instant>,
+    /// The decoder lost the thread: only a key picture helps.
+    refused: bool,
     ready: VecDeque<Whole>,
     say: VecDeque<ToHost>,
 }
@@ -42,6 +46,7 @@ impl Receiver {
             missing: BTreeMap::new(),
             total: 0,
             repair: None,
+            refused: false,
             ready: VecDeque::new(),
             say: VecDeque::new(),
         }
@@ -49,6 +54,12 @@ impl Receiver {
 
     pub fn picture(&mut self) -> Option<Whole> {
         self.ready.pop_front()
+    }
+
+    /// The decoder could not take a picture that was handed on.
+    pub fn refuse(&mut self) {
+        self.refused = true;
+        self.ready.clear();
     }
 
     pub fn message(&mut self) -> Option<ToHost> {
@@ -114,11 +125,16 @@ impl Receiver {
             }
             if let Some(data) = open.waiting.take() {
                 self.next = number + 1;
+                if self.refused && open.head.base.is_some() {
+                    continue;
+                }
+                self.refused = false;
                 self.repair = None;
                 self.ready.push_back(Whole {
                     number,
                     key: open.head.base.is_none(),
                     data,
+                    came: (open.first, open.last),
                 });
             }
         }
@@ -145,7 +161,7 @@ impl Receiver {
         }
         let give_up = (rtt.mul_f64(1.5) + Duration::from_millis(10)).max(Duration::from_millis(50));
         let again = rtt.mul_f64(1.2) + Duration::from_millis(8);
-        let mut lost = self.repair.is_some();
+        let mut lost = self.repair.is_some() || self.refused;
         for (&number, (since, asked)) in &mut self.missing {
             if now - *since >= give_up {
                 lost = true;
@@ -166,7 +182,7 @@ impl Receiver {
         if lost && self.repair.is_none_or(|at| now - at >= wait) {
             self.repair = Some(now);
             self.say.push_back(ToHost::Repair {
-                good: self.next.checked_sub(1),
+                good: self.next.checked_sub(1).filter(|_| !self.refused),
             });
         }
     }
@@ -174,7 +190,7 @@ impl Receiver {
     /// `tick` has nothing to do for longer than this only while nothing is open.
     pub fn wake(&self, now: Instant) -> Option<Instant> {
         let open = self.open.values().any(|o| !o.over);
-        let busy = open || !self.missing.is_empty() || self.repair.is_some();
+        let busy = open || self.refused || !self.missing.is_empty() || self.repair.is_some();
         busy.then(|| now + Duration::from_millis(2))
     }
 }

@@ -14,7 +14,6 @@ use tokio::{
 };
 
 /// From the window to the connection.
-#[derive(Debug)]
 pub enum Order {
     Input(Vec<Operation>),
     /// Let go of all keys and buttons.
@@ -25,6 +24,9 @@ pub enum Order {
     Resize(u32, u32),
     /// The window got or lost the focus.
     Focus(bool),
+    /// Game mode in this part of the window, or none.
+    #[cfg(windows)]
+    Game(Option<Arc<crate::game::Pane>>),
     /// No more of the files that are under way.
     #[cfg_attr(not(windows), allow(dead_code))]
     StopFiles,
@@ -73,6 +75,8 @@ async fn pass(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut size: Option<(u32, u32, Instant)> = None;
     let mut next = None;
+    #[cfg(windows)]
+    let mut game = crate::game::Visit::default();
     loop {
         let order = match next.take() {
             Some(order) => Some(order),
@@ -118,6 +122,11 @@ async fn pass(
                 }
             },
         };
+        #[cfg(windows)]
+        if let Some(notice) = game.step(session).await? {
+            shared.frame().notice = Some(notice);
+            shared.ring();
+        }
         match order {
             Some(Order::Input(mut list)) => {
                 while next.is_none() {
@@ -133,6 +142,8 @@ async fn pass(
             Some(Order::Release) => session.send(None).await?,
             #[cfg(windows)]
             Some(Order::Locks(scroll, num, caps)) => session.locks(scroll, num, caps).await?,
+            #[cfg(windows)]
+            Some(Order::Game(pane)) => game.order(session, pane).await?,
             Some(Order::Focus(focused)) => session.focus(focused),
             Some(Order::StopFiles) => session.stop_files(),
             Some(Order::Resize(width, height)) => size = Some((width, height, Instant::now())),

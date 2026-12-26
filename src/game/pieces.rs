@@ -38,7 +38,7 @@ pub struct Open {
     /// Pieces that were not sent again, and when the first and last came.
     got: u16,
     once: u16,
-    first: Instant,
+    pub first: Instant,
     pub last: Instant,
     pub whole: bool,
     /// Put together, but the decoder lacks what it builds on.

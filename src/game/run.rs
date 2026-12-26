@@ -9,11 +9,14 @@ use super::{
 use anyhow::Result;
 use quinn::Connection;
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Notify, mpsc::UnboundedSender},
+    sync::{
+        Notify,
+        mpsc::{Sender as Queue, error::TrySendError},
+    },
     time::sleep_until,
 };
 
@@ -32,6 +35,10 @@ impl Host {
             sender: Mutex::new(Sender::new(Instant::now(), full, most)),
             wake: Notify::new(),
         }
+    }
+
+    pub fn over(&self) -> bool {
+        self.connection.close_reason().is_some()
     }
 
     /// What to do with a new picture of the screen.
@@ -75,15 +82,21 @@ impl Host {
 }
 
 /// The viewer's side, until the connection ends or nobody takes the pictures.
-// shortcut: the queue to the decoder has no limit; with the real decoder (step 3)
-// a full one must ask for a repair instead of growing.
-pub async fn view(connection: Connection, pictures: UnboundedSender<Whole>) -> Result<()> {
+/// A decoder that falls behind gets a key picture instead of a growing queue, and
+/// so does one that rings `help`. The queue also takes None from others, who
+/// want the last picture drawn again.
+pub async fn view(
+    connection: Connection,
+    pictures: Queue<Option<Whole>>,
+    help: Arc<Notify>,
+) -> Result<()> {
     let _clock = Fine::new();
     let mut receiver = Receiver::new(Instant::now());
     loop {
         let wake = receiver.wake(Instant::now());
         tokio::select! {
             piece = connection.read_datagram() => receiver.piece(Instant::now(), piece?),
+            _ = help.notified() => receiver.refuse(),
             _ = until(wake) => {}
         }
         receiver.tick(Instant::now(), connection.rtt());
@@ -91,8 +104,10 @@ pub async fn view(connection: Connection, pictures: UnboundedSender<Whole>) -> R
             let _ = connection.send_datagram(message.write().into());
         }
         while let Some(picture) = receiver.picture() {
-            if pictures.send(picture).is_err() {
-                return Ok(());
+            match pictures.try_send(Some(picture)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => receiver.refuse(),
+                Err(TrySendError::Closed(_)) => return Ok(()),
             }
         }
     }

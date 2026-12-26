@@ -13,8 +13,8 @@ mod flow;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod fullscreen;
-// Nothing starts it yet: capture, encoder and window follow.
-#[cfg_attr(not(test), allow(dead_code))]
+// Capture, encoder and window exist only for Windows so far.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod game;
 #[cfg(test)]
 mod gfx_tests;
@@ -88,6 +88,10 @@ enum Command {
         /// Leave the sound of the other computer off
         #[arg(long)]
         no_sound: bool,
+        /// Start in game mode: video with as little delay as possible
+        #[cfg(windows)]
+        #[arg(long)]
+        game: bool,
         #[arg(long, hide = true)]
         password_stdin: bool,
         /// Default 3389, or 3390 together with --pin (a shared BreezeRDP desktop)
@@ -104,11 +108,28 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         profile: Profile,
     },
+    /// Game mode: video with as little delay as possible
+    #[cfg(windows)]
+    Game {
+        #[command(subcommand)]
+        what: Game,
+    },
     /// Check local display capture once without saving or transmitting pixels
     Check {
         /// Send one desktop over an authenticated loopback connection and verify decoding
         #[arg(long)]
         roundtrip: bool,
+    },
+}
+
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum Game {
+    /// Measure every step on this computer for half a minute, with a picture of its
+    /// own all over the main screen. Writes numbers to a text file, no pictures
+    Test {
+        #[arg(long, default_value = "breezerdp-game-test.txt")]
+        file: std::path::PathBuf,
     },
 }
 
@@ -150,6 +171,10 @@ fn main() -> Result<()> {
         Command::Gui => unreachable!(),
         #[cfg(windows)]
         Command::Mstsc(client) => client.launch(),
+        #[cfg(windows)]
+        Command::Game {
+            what: Game::Test { file },
+        } => rt.block_on(Box::pin(game::check(&file))),
         Command::Check { roundtrip: false } => {
             let h264 = client::tested_h264().map_or("not on this computer", |_| "yes");
             println!("H.264 for viewing: {h264}");
@@ -188,6 +213,8 @@ fn main() -> Result<()> {
             reconnect,
             no_clipboard,
             no_sound,
+            #[cfg(windows)]
+            game,
             password_stdin,
             port,
             user,
@@ -234,6 +261,8 @@ fn main() -> Result<()> {
                 clipboard: !no_clipboard,
                 sound: !no_sound,
             };
+            #[cfg(windows)]
+            native::GAME.set(game);
             rt.block_on(Box::pin(viewer::open(options, fixed_size, reconnect)))
         }
     }

@@ -1,9 +1,10 @@
 //! The format on the line, and who may come in.
 use crate::game::{
+    head::Head,
     key::{Tickets, VALID},
     wire::{Piece, Ticket, ToHost},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[test]
 fn wire_format() {
@@ -81,4 +82,24 @@ fn a_ticket_works_once_and_not_for_long() {
         new();
     }
     assert!(!tickets.expects(now, &first.knock), "only a few at a time");
+}
+
+#[test]
+fn what_the_host_says_about_a_picture() {
+    let head = Head {
+        size: (1920, 1080),
+        at: 3,
+        waited: Duration::from_micros(1500),
+        worked: Duration::from_micros(4200),
+        bitrate: 20_000_000,
+        loss: 120,
+    };
+    let bytes = head.before(&[7, 8, 9]);
+    assert_eq!(bytes[..8], [128, 7, 56, 4, 3, 0, 0, 0]);
+    assert_eq!(Head::split(&bytes), Some((head, &[7, 8, 9][..])));
+    assert!(Head::split(&bytes[..21]).is_none());
+    // Sizes that no decoder or texture should be made for.
+    for size in [(0, 1080), (1920, 1081), (1920, 9000)] {
+        assert!(Head::split(&Head { size, ..head }.before(&[])).is_none());
+    }
 }
