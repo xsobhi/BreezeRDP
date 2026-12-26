@@ -39,10 +39,10 @@
     </Feature>
     <!-- For a computer that people sign in to: msiexec /i BreezeRDP.msi SESSION=1
          Off again, and the program stays: msiexec /i BreezeRDP.msi REMOVE=Session -->
-    <Feature Id="Session" Title="Picture from the graphics card in remote sessions" Level="0">
+    <Feature Id="Session" Title="Picture from the graphics card in remote sessions" Level="1">
       <ComponentRef Id="BreezeSession" />
-      <!-- Installed: what the condition leaves out could not be removed either. -->
-      <Condition Level="1"><![CDATA[SESSION = 1 OR (HADSESSION AND NOT SESSION) OR Installed]]></Condition>
+      <!-- Only when BreezeRDP comes new: what a condition leaves out cannot be removed. -->
+      <Condition Level="0"><![CDATA[NOT Installed AND NOT (SESSION = 1 OR (HADSESSION AND NOT SESSION))]]></Condition>
     </Feature>
   </Product>
 </Wix>
