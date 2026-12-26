@@ -322,7 +322,9 @@ impl RecvWindow {
         let mut current_state = self.entries[0].state == RecvEntryState::Received;
         let mut current_count: u64 = 1;
 
-        for entry in self.entries.iter().skip(1) {
+        // BreezeRDP: no more than fits into one acknowledgment, which is 127 runs
+        // of 63. The window can be four times that, and this runs for every packet.
+        for entry in self.entries.iter().take(127 * 63).skip(1) {
             let received = entry.state == RecvEntryState::Received;
             if received == current_state {
                 current_count += 1;

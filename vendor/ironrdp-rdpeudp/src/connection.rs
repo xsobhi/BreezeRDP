@@ -1492,9 +1492,10 @@ impl RdpeudpConnection {
             .expect("params must be set before transitioning to established");
         // BreezeRDP: Windows goes on after a lost packet for more than the 64 the
         // handshake offers, and what does not fit is refused, the repeated packet
-        // too. Its own client says 2^15 here; 2^12 keeps the memory below 5 MB.
+        // too: then the data stops for good. 2^15 is what its own client says, and
+        // the most this field can hold.
         if let WireFormat::V2 = params.wire {
-            params.log_window_size = params.log_window_size.max(12);
+            params.log_window_size = params.log_window_size.max(LOG_WINDOW_SIZE_MAX);
         }
 
         // Data sequence numbers start at ISN + 1. BreezeRDP: in version 3 at 100,
@@ -3769,9 +3770,9 @@ mod v1_tests {
         }
         conn.send(vec![0x16, 3, 1]).unwrap();
         let first = conn.poll_transmit(at(21)).expect("data").contents;
-        // Header (DATA and AOA, log window 12), AckOfAcks 100, DataSeqNum 100,
+        // Header (DATA and AOA, log window 15), AckOfAcks 100, DataSeqNum 100,
         // ChannelSeqNum 1; the prefix 7 << 5 has changed places with its low byte.
-        assert_eq!(first, [1, 0x14, 0xc0, 100, 0, 100, 0, 0xe0, 0, 0x16, 3, 1][..]);
+        assert_eq!(first, [1, 0x14, 0xf0, 100, 0, 100, 0, 0xe0, 0, 0x16, 3, 1][..]);
     }
 
     fn from_windows(data_seq: u64, channel_seq: u64, lowest: u64) -> Vec<u8> {
@@ -3800,7 +3801,7 @@ mod v1_tests {
     #[test]
     fn a_fast_sender_with_losses_is_acknowledged_the_way_windows_takes_it() {
         use alloc::collections::{BTreeMap, BTreeSet};
-        for (seed, burst) in (1u64..=8).zip([40, 90, 700, 2000].into_iter().cycle()) {
+        for (seed, burst) in (1u64..=10).zip([40, 90, 700, 2000, 9000].into_iter().cycle()) {
             let mut random = seed;
             let mut chance = |of: u64| {
                 random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -3811,7 +3812,7 @@ mod v1_tests {
             conn.handle_datagram(&mut syn_ack(0x0101), at(20)).unwrap();
             assert_eq!(conn.poll_event(), Some(Event::Connected));
 
-            let total = 2_500;
+            let total = if burst > 2000 { 12_000 } else { 2_500 };
             let (mut clock, mut next_data, mut next_channel, mut got) = (20, 100u64, 1u64, 0u64);
             // Every lower number is acknowledged or given up. Windows says no more
             // than that, though the receiver may have told it more already.
@@ -3845,6 +3846,10 @@ mod v1_tests {
                         conn.handle_datagram(&mut from_windows(next_data, channel, lowest), at(clock)).unwrap();
                     }
                     next_data += 1;
+                    // Looking at every one of the long vectors takes minutes.
+                    if burst > 2000 && next_data % 64 != 0 {
+                        continue;
+                    }
                     while let Some(mut sent) = conn.poll_transmit(at(clock)) {
                         let (_, bytes) = decode_with_prefix(&mut sent.contents).unwrap();
                         let packet: V2Packet = decode(bytes).unwrap();
@@ -3881,6 +3886,53 @@ mod v1_tests {
                     lowest = number + 1;
                 }
                 conn.handle_timeout(at(clock));
+            }
+        }
+    }
+
+    /// The same for version 2, where a missing packet comes again under its old
+    /// number: a sender far beyond the window must get everything across too.
+    #[test]
+    fn a_version_2_sender_far_beyond_the_window_gets_everything_across() {
+        use alloc::collections::BTreeSet;
+        for (seed, burst) in (1u64..=6).zip([40, 90, 1000].into_iter().cycle()) {
+            let mut random = seed;
+            let mut chance = |of: u64| {
+                random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (random >> 33) % of
+            };
+            let mut conn = established(2);
+            let total = 2_000u32;
+            let (mut open, mut there) = ((1..=total).collect::<BTreeSet<_>>(), BTreeSet::new());
+            let (mut clock, mut got, mut rounds) = (20, 0u32, 0);
+            while got < total {
+                clock += 400;
+                rounds += 1;
+                assert!(rounds < 2000, "seed {seed}: stopped at {got} of {total}");
+                for number in open.iter().copied().take(burst).collect::<Vec<_>>() {
+                    if chance(20) > 0 {
+                        there.insert(number);
+                        receive_source(&mut conn, number, &number.to_le_bytes(), clock);
+                    }
+                    while let Some(event) = conn.poll_event() {
+                        got += 1;
+                        assert_eq!(event, Event::DataReceived(got.to_le_bytes().to_vec()));
+                    }
+                }
+                conn.handle_timeout(at(clock + 300));
+                while let Some(sent) = conn.poll_transmit(at(clock + 300)) {
+                    let ack: V1Datagram = decode(&sent.contents).unwrap();
+                    let mut number = ack.header.sn_source_ack - REMOTE_ISN;
+                    for element in ack.ack_vector.unwrap().elements {
+                        for _ in 0..=element.length {
+                            if element.state.is_received() && number > 0 {
+                                assert!(there.contains(&number), "seed {seed}: {number}");
+                                open.remove(&number);
+                            }
+                            number = number.saturating_sub(1);
+                        }
+                    }
+                }
             }
         }
     }
