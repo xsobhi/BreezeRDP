@@ -86,6 +86,7 @@ async fn pass(
                     Some(order)
                 }
                 _ = tick.tick() => {
+                    session.watch().await?;
                     clipboard(session, shared).await?;
                     shared.monitors.store(session.monitors(), Relaxed);
                     // The server may not be ready for a new size yet.

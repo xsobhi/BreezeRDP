@@ -28,6 +28,7 @@ mod native;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pictures;
 mod scene;
+mod silence;
 mod sound;
 #[cfg(windows)]
 mod surface;
