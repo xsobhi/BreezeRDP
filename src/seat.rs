@@ -25,6 +25,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// How long a client whose line broke finds its display again.
 const RETURN: Duration = Duration::from_secs(300);
+/// How long its display may take to answer until the client has to choose.
+const ANSWER: Duration = Duration::from_secs(60);
 /// Between two looks for displays while the page is open.
 const LOOK: Duration = Duration::from_secs(5);
 
@@ -33,7 +35,7 @@ const LOOK: Duration = Duration::from_secs(5);
 enum Goal {
     /// Sit down at once if there is no choice.
     Only,
-    Return(u32),
+    Return(u32, Instant),
     Choose,
 }
 
@@ -148,16 +150,13 @@ impl Seat {
     }
 
     fn enter(self: &Arc<Self>, state: &mut State) {
-        let back = self
-            .left
-            .lock()
-            .unwrap()
-            .take()
-            .filter(|(client, _, until)| {
-                // The name is only a hint. Who got here knows the password.
-                *client == state.client && Instant::now() < *until
-            });
-        state.goal = back.map_or(Goal::Only, |(_, number, _)| Goal::Return(number));
+        let back = self.left.lock().unwrap().take_if(|(client, _, until)| {
+            // The name is only a hint. Who got here knows the password.
+            *client == state.client && Instant::now() < *until
+        });
+        state.goal = back.map_or(Goal::Only, |(_, number, _)| {
+            Goal::Return(number, Instant::now() + ANSWER)
+        });
         self.show_page(state, None);
     }
 
@@ -171,7 +170,14 @@ impl Seat {
         let mut state = self.state.lock().unwrap();
         // A client that takes over from itself had lost its line as well.
         let broken = broken || state.newcomer;
-        if let Some(number) = state.at.take().filter(|_| broken) {
+        // The line may break again before the display was found.
+        let at = match state.goal {
+            Goal::Return(number, _) => Some(number),
+            _ => state.at,
+        };
+        state.at = None;
+        state.goal = Goal::Choose;
+        if let Some(number) = at.filter(|_| broken) {
             let left = (state.client.clone(), number, Instant::now() + RETURN);
             *self.left.lock().unwrap() = Some(left);
         }
@@ -223,10 +229,19 @@ impl Seat {
                 if state.turn != turn || !state.present {
                     return;
                 }
-                std::mem::replace(&mut state.goal, Goal::Choose)
+                match state.goal {
+                    // A busy display can miss a look.
+                    Goal::Return(number, until)
+                        if Instant::now() < until && found.iter().all(|f| f.number != number) =>
+                    {
+                        eprintln!("Display :{number}, where the client was, does not answer");
+                        state.goal
+                    }
+                    _ => std::mem::replace(&mut state.goal, Goal::Choose),
+                }
             };
             let at = match goal {
-                Goal::Return(number) => found.iter().find(|f| f.number == number),
+                Goal::Return(number, _) => found.iter().find(|f| f.number == number),
                 Goal::Only => only(&found),
                 Goal::Choose => None,
             }
@@ -236,7 +251,10 @@ impl Seat {
                 self.choose(number);
             }
             self.wake.set();
-            std::thread::sleep(LOOK);
+            std::thread::sleep(match goal {
+                Goal::Return(..) => LOOK / 5,
+                _ => LOOK,
+            });
         }
     }
 
@@ -262,6 +280,7 @@ impl Seat {
         self.clipboard.at(Some(&name));
         self.listen(true);
         state.at = Some(number);
+        state.goal = Goal::Choose;
         state.turn += 1;
         self.page.lock().unwrap().last = Some(number);
         let _ = session::write_private(&self.folder.join("last"), number.to_string().as_bytes());

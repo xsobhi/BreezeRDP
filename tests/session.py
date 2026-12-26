@@ -239,7 +239,7 @@ def displays():
         time.sleep(2)
         first = log("host").count("At display") == 0
         key(*(["Right", "Return"] if first else ["Return"]))
-        until(f"a display opens by key, {way}", lambda: shows(":170") if more == ["/gfx"] else "At display :170" in log("host"))
+        until(f"a display opens by key, {way}", lambda: shows(":170") if more == ["/gfx"] else log("host").count("At display :170") == 2)
         if first:
             until("a click arrives", lambda: click(":170"), seconds=5)
             tool("xdotool", "key", "--delay", "60", "a", "Left", "Delete", "Super_L")
@@ -306,8 +306,18 @@ else:
         assert re.sub("LED mask.*", "", now) == re.sub("LED mask.*", "", before[n]), f"{n} was changed"
     print("ok  a foreign display keeps its size and settings, keys go there alone")
 
+    left = log("host").count(" left after ")
     stop(a, signal.SIGKILL)
+    until("the host sees the break", lambda: log("host").count(" left after ") > left)
+    # A busy display that misses the first look, and a line that breaks again meanwhile.
+    os.kill(foreign[":171"].pid, signal.SIGSTOP)
     a = client(password, "/gfx")
+    until("the display is missed", lambda: "where the client was, does not answer" in log("host"))
+    stop(a, signal.SIGKILL)
+    until("the host sees the second break", lambda: log("host").count(" left after ") > left + 1)
+    a = client(password, "/gfx")
+    time.sleep(4)
+    os.kill(foreign[":171"].pid, signal.SIGCONT)
     until("back at the same display after a break", lambda: log("host").count("At display :171") == 2 and shows(":171"), seen=lambda: (log("host").count("At display :171"), shows(":171")))
     print("ok  a client that lost its line returns to its display")
 
