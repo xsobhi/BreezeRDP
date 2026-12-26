@@ -1,4 +1,4 @@
-# Run from the checkout root after a release build. WiX 3.14 is on the CI image.
+# Installer and zip. Run from the checkout root after packaging\build.ps1. WiX 3.14 is on the CI image.
 param(
     [string]$Tools = "$env:WIX\bin",
     [string]$Binary = "target\release\breezerdp.exe",
@@ -29,11 +29,15 @@ $Work = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString(
 New-Item -ItemType Directory -Path $Output -Force | Out-Null
 New-Item -ItemType Directory -Path $Work | Out-Null
 $Object = Join-Path $Work "breeze.wixobj"
+$ThirdParty = Join-Path $Work "THIRD-PARTY.txt"
+& "$PSScriptRoot\third-party.ps1" -Output $ThirdParty
 $Msi = Join-Path $Output "BreezeRDP-$Version-x64.msi"
-& "$Tools\candle.exe" -nologo -arch x64 "-dVersion=$Version" "-dBinary=$Binary" -out $Object packaging\windows.wxs
+& "$Tools\candle.exe" -nologo -arch x64 "-dVersion=$Version" "-dBinary=$Binary" "-dThirdParty=$ThirdParty" -out $Object packaging\windows.wxs
 if ($LASTEXITCODE -ne 0) { throw "WiX compile failed" }
-& "$Tools\light.exe" -nologo -spdb -out $Msi $Object
+& "$Tools\light.exe" -nologo -spdb -ext "$Tools\WixUIExtension.dll" -cultures:en-us -out $Msi $Object
 if ($LASTEXITCODE -ne 0) { throw "WiX link failed" }
 Sign $Msi
 if (-not $Certificate) { Write-Warning "No certificate: the program and the installer are unsigned." }
-Get-FileHash -LiteralPath $Msi
+$Zip = Join-Path $Output "BreezeRDP-$Version-windows-x64.zip"
+Compress-Archive -Force -Path $Binary, README.md, LICENSE, $ThirdParty -DestinationPath $Zip
+Get-FileHash -LiteralPath $Msi, $Zip

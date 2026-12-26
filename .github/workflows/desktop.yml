@@ -28,6 +28,10 @@ jobs:
       - run: cargo +stable fmt --check
       - run: cargo +stable test --release --locked -- --nocapture
       - run: cargo +stable build --release --locked
+        if: runner.os != 'Windows'
+      - run: ./packaging/build.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
       - name: Package portable build
         shell: bash
         run: |

@@ -30,6 +30,8 @@ mod paint;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pictures;
 mod scene;
+#[cfg(windows)]
+mod shell;
 mod silence;
 mod sound;
 #[cfg(windows)]
@@ -83,12 +85,8 @@ enum Command {
     Connect {
         /// DNS name or IP address
         host: String,
-        /// Keep the negotiated pixel size when resizing the viewer window
-        #[arg(long)]
-        fixed_size: bool,
-        /// Retry a dropped connection to the same computer up to three times
-        #[arg(long)]
-        reconnect: bool,
+        #[command(flatten)]
+        view: viewer::View,
         /// Keep the clipboards of the two computers apart
         #[arg(long)]
         no_clipboard: bool,
@@ -108,10 +106,6 @@ enum Command {
         #[cfg(windows)]
         #[arg(long)]
         keep_pictures: bool,
-        /// Use all monitors in full screen, each as a monitor of the other computer
-        #[cfg(windows)]
-        #[arg(long, conflicts_with = "fixed_size")]
-        all_monitors: bool,
         #[arg(long, hide = true)]
         password_stdin: bool,
         /// Default 3389, or 3390 together with --pin (a shared BreezeRDP desktop)
@@ -162,6 +156,8 @@ impl Profile {
 
 fn main() -> Result<()> {
     let command = Args::parse().command.unwrap_or(Command::Gui);
+    #[cfg(windows)]
+    shell::identify();
     if matches!(command, Command::Gui) {
         return desktop::run();
     }
@@ -208,16 +204,13 @@ fn main() -> Result<()> {
         }
         Command::Connect {
             host,
-            fixed_size,
-            reconnect,
+            view,
             no_clipboard,
             no_sound,
             udp,
             data_saver,
             #[cfg(windows)]
             keep_pictures,
-            #[cfg(windows)]
-            all_monitors,
             password_stdin,
             port,
             user,
@@ -270,9 +263,7 @@ fn main() -> Result<()> {
                 pictures: false,
                 saver: data_saver,
             };
-            #[cfg(not(windows))]
-            let all_monitors = false;
-            let open = viewer::open(options, fixed_size, all_monitors, reconnect);
+            let open = viewer::open(options, view);
             rt.spawn(meter::tell());
             let result = rt.block_on(Box::pin(open));
             eprintln!("{}", meter::words(meter::USED.load(Relaxed)));

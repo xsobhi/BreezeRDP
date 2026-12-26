@@ -1,28 +1,126 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?define Settings=Software\xsobhi\BreezeRDP?>
   <Product Id="*" Language="1033" Manufacturer="xsobhi" Name="BreezeRDP"
            Version="$(var.Version)" UpgradeCode="745e4bc7-7942-4899-8464-92d5bf2e01ee">
-    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             Description="BreezeRDP" Comments="Remote desktop viewer and host" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of BreezeRDP is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="breeze.ico" SourceFile="packaging\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="breeze.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/xsobhi/BreezeRDP" />
+    <Property Id="ARPCOMMENTS" Value="Uninstalling keeps your saved computers, passwords and pictures." />
+    <!-- The shortcut on the desktop: ticked in the installer, DESKTOP=1 on the
+         command line, or there already before an update. -->
+    <Property Id="DESKTOP" Secure="yes">
+      <RegistrySearch Id="DesktopBefore" Root="HKCU" Key="$(var.Settings)" Name="Desktop" Type="raw" />
+    </Property>
     <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="DesktopFolder" />
       <Directory Id="ProgramMenuFolder" />
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="BREEZEDIR" Name="BreezeRDP">
           <Component Id="BreezeCLI" Guid="be0ece3f-aa39-48d5-b311-449b54fd02b9" Win64="yes">
-            <File Id="BreezeExe" Source="$(var.Binary)" KeyPath="yes">
-              <Shortcut Id="BreezeMenu" Directory="ProgramMenuFolder" Name="BreezeRDP"
-                        WorkingDirectory="BREEZEDIR" Arguments="gui" Advertise="yes" />
-            </File>
+            <File Id="BreezeExe" Source="$(var.Binary)" KeyPath="yes" />
             <Environment Id="BreezePath" Action="set" Name="PATH" Part="last"
                          System="yes" Value="[BREEZEDIR]" Permanent="no" />
+          </Component>
+          <Component Id="Licences" Guid="8f6d7a52-4e0b-4f43-9a36-0d6f9c1b7e21" Win64="yes">
+            <File Id="License" Source="LICENSE" KeyPath="yes" />
+            <File Id="ThirdParty" Source="$(var.ThirdParty)" Name="THIRD-PARTY.txt" />
           </Component>
         </Directory>
       </Directory>
     </Directory>
-    <Feature Id="Breeze" Title="BreezeRDP host and viewer" Level="1">
+    <!-- Plain shortcuts with the identity of the windows (src/shell.rs), so that
+         a pinned one and the open windows are one button in the taskbar. -->
+    <DirectoryRef Id="ProgramMenuFolder">
+      <Component Id="Menu" Guid="5b1b6c0e-7f1c-4a0a-8a0f-6f5d0f0b9c34">
+        <Shortcut Id="BreezeMenu" Name="BreezeRDP" Target="[BREEZEDIR]breezerdp.exe" WorkingDirectory="BREEZEDIR"
+                  Icon="breeze.ico" Description="Connect to another computer">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="xsobhi.BreezeRDP" />
+        </Shortcut>
+        <RegistryValue Root="HKCU" Key="$(var.Settings)" Name="Menu" Type="string" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="Desktop" Guid="c2d4f0a9-31b8-4d57-b6d3-2a7be5a1f046">
+        <Condition>DESKTOP</Condition>
+        <Shortcut Id="BreezeDesktop" Name="BreezeRDP" Target="[BREEZEDIR]breezerdp.exe" WorkingDirectory="BREEZEDIR"
+                  Icon="breeze.ico" Description="Connect to another computer">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="xsobhi.BreezeRDP" />
+        </Shortcut>
+        <RegistryValue Root="HKCU" Key="$(var.Settings)" Name="Desktop" Type="string" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+    <Feature Id="Breeze" Title="BreezeRDP host and viewer" Level="1" Absent="disallow">
       <ComponentRef Id="BreezeCLI" />
+      <ComponentRef Id="Licences" />
+      <ComponentRef Id="Menu" />
+      <ComponentRef Id="Desktop" />
     </Feature>
+
+    <WixVariable Id="WixUIBannerBmp" Value="packaging\installer-top.jpg" />
+    <WixVariable Id="WixUIDialogBmp" Value="packaging\installer-side.jpg" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <UIRef Id="WixUI_Common" />
+    <UI>
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Segoe UI" Size="14" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Segoe UI" Size="10" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="ExitDialog" />
+      <Dialog Id="StartDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Picture" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="WixUI_Bmp_Dialog" />
+        <Control Id="Line" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="135" Y="20" Width="220" Height="30" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Bigger}BreezeRDP [ProductVersion]" />
+        <Control Id="About" Type="Text" X="135" Y="58" Width="220" Height="96" Transparent="yes" NoPrefix="yes"
+                 Text="Setup puts BreezeRDP into the Start menu. An older version is replaced, your saved computers and passwords stay. Uninstalling keeps them too.&#13;&#10;&#13;&#10;Free software under the MIT License. The licences are in the program's folder." />
+        <Control Id="Shortcut" Type="CheckBox" X="135" Y="166" Width="220" Height="18" Property="DESKTOP" CheckBoxValue="1"
+                 Text="&amp;Shortcut on the desktop" />
+        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" ElevationShield="yes" Text="&amp;Install">
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+      </Dialog>
+      <Dialog Id="RemoveDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Picture" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="WixUI_Bmp_Dialog" />
+        <Control Id="Line" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="135" Y="20" Width="220" Height="30" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Bigger}BreezeRDP is installed" />
+        <Control Id="About" Type="Text" X="135" Y="58" Width="220" Height="96" Transparent="yes" NoPrefix="yes"
+                 Text="Repair puts missing files back. Remove uninstalls the program.&#13;&#10;&#13;&#10;Your saved computers, passwords and kept pictures stay in your Windows account after that." />
+        <Control Id="Repair" Type="PushButton" X="112" Y="243" Width="56" Height="17" ElevationShield="yes" Text="&amp;Repair">
+          <Publish Event="ReinstallMode" Value="ecmus">1</Publish>
+          <Publish Event="Reinstall" Value="ALL">1</Publish>
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+        <Control Id="Remove" Type="PushButton" X="174" Y="243" Width="56" Height="17" ElevationShield="yes" Text="Re&amp;move">
+          <Publish Event="Remove" Value="ALL">1</Publish>
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+      </Dialog>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999">1</Publish>
+      <ProgressText Action="RemoveFiles">Removing the program. Your saved computers and passwords stay.</ProgressText>
+      <InstallUISequence>
+        <Show Dialog="StartDlg" Before="ProgressDlg">NOT Installed</Show>
+        <Show Dialog="RemoveDlg" After="StartDlg">Installed AND NOT RESUME AND NOT Preselected</Show>
+      </InstallUISequence>
+    </UI>
   </Product>
 </Wix>

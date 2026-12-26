@@ -1,0 +1,242 @@
+//! What the window shows instead of the computer: the password, the list of
+//! computers, a question, a running session, sharing, help.
+use super::*;
+use crate::trust::Doubt;
+use egui::{RichText as Text, Stroke};
+
+/// "user at computer"
+pub fn place(c: &Computer) -> String {
+    format!("{} at {}", c.user, typed(&c.host, c.port, COMPUTER_PORT))
+}
+
+fn head(ui: &mut Ui, text: &str) {
+    ui.label(Text::new(text).font(look::strong(18.)));
+}
+
+pub fn certificate(ui: &mut Ui, question: &Question) {
+    let color = if question.is_warning() {
+        ui.visuals().error_fg_color
+    } else {
+        ui.visuals().text_color()
+    };
+    let title = Text::new(question.title()).font(look::strong(18.));
+    ui.label(title.color(color));
+    look::title(ui, &question.address);
+    for line in question.explain() {
+        ui.label(line);
+    }
+    let seen = &question.seen.certificate;
+    look::note(ui, format!("Name: {}", seen.name));
+    look::note(ui, format!("Issued by: {}", seen.issuer));
+    look::note(ui, format!("Valid: {} to {}", seen.from, seen.until));
+    let print = |ui: &mut Ui, name: &str, pin| {
+        look::title(ui, name);
+        ui.label(Text::new(trust::readable(pin)).monospace().size(12.));
+    };
+    print(ui, "Fingerprint (SHA-256)", &seen.pin);
+    if let Doubt::Changed(old) = &question.doubt {
+        print(ui, "Fingerprint you trusted before", old);
+    }
+}
+
+pub fn help(ui: &mut Ui) {
+    head(ui, "Help");
+    for (keys, what) in [
+        ("Ctrl+Alt+Break", "Full screen on and off. F11 turns it on."),
+        ("Ctrl+Alt+End", "Ctrl+Alt+Del on the other computer"),
+        (
+            "Top edge, middle",
+            "The bar with Minimize and Close in full screen",
+        ),
+    ] {
+        look::title(ui, keys);
+        look::note(ui, what);
+    }
+    ui.add_space(4.);
+    ui.label(concat!("BreezeRDP ", env!("CARGO_PKG_VERSION")));
+    look::note(
+        ui,
+        "Free software under the MIT License. github.com/xsobhi/BreezeRDP",
+    );
+}
+
+impl Desktop {
+    /// Asked for after "Connect", as Windows does it.
+    pub(super) fn password(&mut self, ui: &mut Ui) {
+        head(ui, "Enter your password");
+        let host = self.target.host.trim();
+        look::note(ui, format!("It will be used to connect to {host}."));
+        let first = std::mem::take(&mut self.focus);
+        let user = &mut self.target.user;
+        let empty = user.is_empty();
+        let name = look::row(ui, "User name:", |ui| {
+            look::edit(ui, "user", user, r"user or DOMAIN\user", false)
+        });
+        let secret = &mut self.secret;
+        let password = look::row(ui, "Password:", |ui| {
+            look::edit(ui, "password", secret, "", true)
+        });
+        if first {
+            if empty { &name } else { &password }.request_focus();
+        }
+        self.left |= password.lost_focus() || name.lost_focus();
+        self.keeping(ui);
+    }
+
+    pub(super) fn list(&mut self, ui: &mut Ui) {
+        head(ui, "Saved computers");
+        if self.computers.is_empty() {
+            look::note(ui, "None yet. Show options, choose, then Save.");
+        }
+        let (mut open, mut gone) = (None, None);
+        let line = ui.visuals().widgets.noninteractive.bg_stroke.color;
+        for computer in &self.computers {
+            let card = egui::Frame::new()
+                .stroke(Stroke::new(1_f32, line))
+                .corner_radius(4)
+                .inner_margin(10);
+            card.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let size = vec2(ui.available_width() - 180., 40.);
+                    ui.allocate_ui(size, |ui| {
+                        ui.set_min_width(size.x);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.;
+                            let name = Text::new(&computer.name).font(look::strong(14.));
+                            ui.add(egui::Label::new(name).truncate());
+                            let color = ui.visuals().weak_text_color();
+                            let place = Text::new(place(computer)).size(look::SMALL).color(color);
+                            ui.add(egui::Label::new(place).truncate());
+                        });
+                    });
+                    if look::button(ui, "Open", 76.).clicked() {
+                        open = Some(computer.clone());
+                    }
+                    if look::button(ui, "Remove", 76.).clicked() {
+                        gone = Some(computer.clone());
+                    }
+                });
+            });
+        }
+        if let Some(computer) = open {
+            self.choose(computer);
+            self.page = Page::Main;
+        }
+        if let Some(computer) = gone {
+            self.error.clear();
+            if let Err(e) = self.remove_computer(&computer) {
+                self.error = format!("{e:#}");
+            }
+        }
+    }
+
+    /// While the viewer starts and runs.
+    pub(super) fn session(&mut self, ui: &mut Ui) {
+        head(ui, self.target.host.trim());
+        ui.label(&self.info);
+        if self.viewer.is_some() {
+            look::note(ui, &self.used);
+        }
+        if self.check.is_some() && self.check_since.elapsed() > Duration::from_secs(4) {
+            look::title(ui, "No answer yet.");
+            look::note(ui, SILENT);
+        }
+    }
+
+    pub(super) fn shared_now(&mut self, ui: &mut Ui) {
+        let Some(active) = &self.sharing else { return };
+        let ready = !active.invitation.is_empty();
+        head(
+            ui,
+            if active.stopping {
+                "Stopping sharing"
+            } else if !ready {
+                "Checking your display"
+            } else if active.peer.is_some() {
+                "Viewer connected"
+            } else {
+                "Waiting for a viewer"
+            },
+        );
+        ui.label(if self.control {
+            "Mouse and keyboard enabled"
+        } else {
+            "View only"
+        });
+        if ready {
+            look::title(ui, "Invitation");
+            ui.label(Text::new(&active.invitation).monospace().size(12.));
+            if look::button(ui, "Copy invitation", 0.).clicked() {
+                ui.ctx().copy_text(active.invitation.clone());
+                self.info = "Invitation copied without the password.".into();
+            }
+            look::note(
+                ui,
+                "Paste this as the computer on the other device. Send the password separately.",
+            );
+            if self.local_only() {
+                look::note(ui, "A remote viewer needs an SSH tunnel for this address.");
+            }
+        }
+        if let Some(peer) = active.peer {
+            ui.label(format!("Connected from {}", peer.ip()));
+            look::note(ui, &active.traffic);
+        }
+    }
+
+    fn local_only(&self) -> bool {
+        let address = self.address.trim().parse::<IpAddr>();
+        address.is_ok_and(|ip| ip.is_loopback())
+    }
+
+    pub(super) fn share_form(&mut self, ui: &mut Ui) {
+        head(ui, "Share this computer");
+        look::note(
+            ui,
+            if self.local_only() {
+                "This address is for local use or an SSH tunnel. To connect from another device directly, use this computer's private LAN or VPN address."
+            } else {
+                "Share your invitation only with a trusted viewer. Your primary display will be visible until you stop sharing."
+            },
+        );
+        let first = std::mem::take(&mut self.focus);
+        for (n, (label, value, hint, secret)) in [
+            (
+                "Address:",
+                &mut self.address,
+                "Private IPv4 or IPv6 address",
+                false,
+            ),
+            ("Port:", &mut self.bind_port, "3390", false),
+            (
+                "Password:",
+                &mut *self.secret,
+                "New, at least 12 characters",
+                true,
+            ),
+            ("Limit:", &mut self.budget, "Automatic, or kbit/s", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let edit = look::row(ui, label, |ui| look::edit(ui, label, value, hint, secret));
+            if first && n == 0 {
+                edit.request_focus();
+            }
+            self.left |= edit.lost_focus();
+        }
+        let names = Profile::ALL.map(|p| (p, p.label().to_string()));
+        look::row(ui, "Picture:", |ui| {
+            look::choose(ui, "quality", &mut self.profile, &names);
+        });
+        look::check(ui, &mut self.control, "Allow mouse and keyboard control");
+        look::note(
+            ui,
+            if self.control {
+                "The viewer can operate your signed-in desktop."
+            } else {
+                "View only. The viewer cannot send input."
+            },
+        );
+    }
+}

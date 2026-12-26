@@ -230,14 +230,70 @@ impl Screen {
     }
 }
 
-pub async fn open(
-    mut options: Options,
-    fixed_size: bool,
-    #[cfg_attr(not(windows), allow(unused_variables))] all_monitors: bool,
-    reconnect: bool,
-) -> Result<()> {
+/// When the system's own key combinations, such as Alt+Tab, go to the remote computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum KeysGo {
+    #[default]
+    FullScreen,
+    Always,
+    Never,
+}
+
+/// How the window starts.
+#[derive(Clone, Copy, Debug, Default, clap::Args)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct View {
+    /// Keep the negotiated pixel size when resizing the viewer window
+    #[arg(long)]
+    pub fixed_size: bool,
+    /// Retry a dropped connection to the same computer up to three times
+    #[arg(long)]
+    pub reconnect: bool,
+    /// Size of the window inside, such as 1280x800. Without it the window is as large as the
+    /// screen allows
+    #[cfg(windows)]
+    #[arg(long, value_parser = size, conflicts_with = "full_screen")]
+    pub size: Option<(usize, usize)>,
+    /// Start in full screen
+    #[cfg(windows)]
+    #[arg(long)]
+    pub full_screen: bool,
+    /// Start on this monitor. The main one is 1
+    #[cfg(windows)]
+    #[arg(long)]
+    pub monitor: Option<usize>,
+    /// Use all monitors in full screen, each as a monitor of the other computer
+    #[cfg(windows)]
+    #[arg(long, conflicts_with = "fixed_size")]
+    pub all_monitors: bool,
+    /// When Alt+Tab, the Windows key and the like go to the other computer
+    #[cfg(windows)]
+    #[arg(long, value_enum, default_value_t)]
+    pub windows_keys: KeysGo,
+}
+
+/// "1280x800"
+pub fn size(text: &str) -> Result<(usize, usize), String> {
+    text.split_once('x')
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        .filter(|(w, h)| (200..=8192).contains(w) && (200..=8192).contains(h))
+        .ok_or_else(|| "Expected a width and a height such as 1280x800".into())
+}
+
+pub async fn open(mut options: Options, view: View) -> Result<()> {
+    let View {
+        fixed_size,
+        reconnect,
+        ..
+    } = view;
     #[cfg(windows)]
     crate::fullscreen::prepare();
+    #[cfg(windows)]
+    let start = crate::fullscreen::start(&view);
+    #[cfg(windows)]
+    {
+        options.size = start.size;
+    }
     let profile = options.profile;
     let address = crate::trust::address(&options.host, options.port);
     options.udp &= !udp::avoided(&address);
@@ -246,12 +302,17 @@ pub async fn open(
     let mut template = options.clone();
     options.password = secret.to_string();
     #[cfg(windows)]
-    let mut screen = Screen::new(options.host.clone(), all_monitors.then(|| profile.width()));
+    let mut screen = Screen::new(
+        options.host.clone(),
+        view.all_monitors.then(|| profile.width()),
+        view.windows_keys,
+    );
+    let title = format!("{} - BreezeRDP", options.host);
     #[cfg(not(windows))]
     let mut screen = Screen;
     let mut session = client::connect(options).await?;
     let mut window = Window::new(
-        "BreezeRDP",
+        &title,
         session.image.width() as usize,
         session.image.height() as usize,
         WindowOptions {
@@ -266,9 +327,19 @@ pub async fn open(
     #[cfg(windows)]
     crate::fullscreen::place(
         &mut window,
-        (session.image.width().into(), session.image.height().into()),
+        // A window can be larger than the picture that the quality allows.
+        if view.fixed_size { None } else { view.size }
+            .unwrap_or((session.image.width().into(), session.image.height().into())),
+        start.corner,
     );
     let mut input = Input::new(&mut window);
+    #[cfg(windows)]
+    {
+        crate::shell::icon(crate::native::handle());
+        if view.full_screen {
+            screen.enter(&window);
+        }
+    }
     let (mut attempts, mut resumed) = (0u32, false);
     loop {
         let began = Instant::now();
@@ -277,9 +348,12 @@ pub async fn open(
             &mut input,
             &mut screen,
             session,
-            profile,
-            fixed_size,
-            resumed,
+            How {
+                title: &title,
+                profile,
+                fixed_size,
+                resumed,
+            },
         );
         let (Err(failure), over_udp) = Box::pin(shown).await else {
             return Ok(());
@@ -305,7 +379,7 @@ pub async fn open(
         loop {
             attempts += 1;
             let wait = if quick { 0 } else { 1 << attempts };
-            window.set_title(&format!("BreezeRDP    Reconnecting {attempts}/3"));
+            window.set_title(&format!("{title}    Reconnecting {attempts}/3"));
             eprintln!("Reconnecting {attempts}/3");
             let mut target = template.clone();
             target.password = secret.to_string();
@@ -339,7 +413,7 @@ pub async fn open(
             };
             match result {
                 Ok(new_session) => {
-                    window.set_title("BreezeRDP");
+                    window.set_title(&title);
                     session = new_session;
                     // Not where the whole line was gone.
                     if quick && let Err(e) = udp::avoid(&address, &failure) {
@@ -364,6 +438,14 @@ pub async fn open(
     }
 }
 
+#[derive(Clone, Copy)]
+struct How<'a> {
+    title: &'a str,
+    profile: Profile,
+    fixed_size: bool,
+    resumed: bool,
+}
+
 /// Until the window is closed or the connection ends. The second value: the
 /// desktop came over UDP.
 async fn show(
@@ -371,9 +453,7 @@ async fn show(
     input: &mut Input,
     #[cfg_attr(not(windows), allow(unused_variables))] screen: &mut Screen,
     session: Session,
-    profile: Profile,
-    fixed_size: bool,
-    resumed: bool,
+    how: How<'_>,
 ) -> (Result<()>, bool) {
     eprintln!("Desktop ready");
     let shared = Arc::new(Shared::default());
@@ -392,7 +472,7 @@ async fn show(
         scene,
         orders,
         &connection,
-        (profile, fixed_size, resumed),
+        how,
     );
     // Its end also closes the channel for orders, which ends the connection.
     let looked = looked.await;
@@ -426,10 +506,16 @@ async fn look(
     #[cfg(not(windows))] mut scene: Scene,
     orders: UnboundedSender<Order>,
     connection: &JoinHandle<(Result<()>, bool)>,
-    (profile, fixed_size, resumed): (Profile, bool, bool),
+    how: How<'_>,
 ) -> Result<()> {
     let desktop = shared.frame().size;
     let mut last_request = Want::Size(desktop.0 as u32, desktop.1 as u32);
+    let How {
+        title,
+        profile,
+        fixed_size,
+        resumed,
+    } = how;
     let mut last_wanted = wanted(window, screen, profile);
     let mut pending = resumed.then(Instant::now);
     let mut focused = false;
@@ -521,13 +607,13 @@ async fn look(
             }
         }
         if let Some(notice) = shared.frame().notice.take() {
-            window.set_title(&format!("BreezeRDP    {notice}"));
+            window.set_title(&format!("{title}    {notice}"));
             told = Some(Instant::now());
             #[cfg(windows)]
             screen.tell(notice);
         }
         if told.is_some_and(|at: Instant| at.elapsed() > Duration::from_secs(8)) {
-            window.set_title("BreezeRDP");
+            window.set_title(title);
             told = None;
         }
     }

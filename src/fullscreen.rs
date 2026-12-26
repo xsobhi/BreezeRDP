@@ -478,8 +478,8 @@ impl Shortcuts {
     }
 }
 
-/// Keys that Windows would act on itself, by virtual key code. In full screen
-/// they go to the remote computer. `known`: Windows already saw this key go
+/// Keys that Windows would act on itself, by virtual key code. In full screen,
+/// or as chosen, they go to the remote computer. `known`: Windows already saw this key go
 /// down, so it must also see it come up.
 #[derive(Default)]
 pub struct Grab(Vec<u32>);
@@ -512,7 +512,7 @@ impl Grab {
 }
 
 #[cfg(windows)]
-pub use window::{Screen, place, prepare};
+pub use window::{Screen, place, prepare, start};
 
 #[cfg(windows)]
 mod window {
@@ -521,7 +521,7 @@ mod window {
         damage::Part,
         monitors::{self, Place},
         native::{self, WINDOW},
-        viewer::Event,
+        viewer::{Event, KeysGo, View},
     };
     use minifb::{MouseMode, Window};
     use std::{
@@ -622,9 +622,14 @@ mod window {
 
     /// Give a new window exactly this much room inside, in the middle of the
     /// screen. The window library does not know the borders of high-DPI ones.
-    pub fn place(window: &mut Window, (width, height): (usize, usize)) {
+    pub fn place(window: &mut Window, (width, height): (usize, usize), corner: Option<(i32, i32)>) {
         window.update();
         let window = handle(window);
+        if let Some((x, y)) = corner {
+            // The sizes below are those of this monitor then.
+            // SAFETY: our own window. SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE.
+            unsafe { SetWindowPos(window, 0, x, y, 0, 0, 0x15) };
+        }
         let (mut outer, mut inner) = ([0; 4], [0; 4]);
         // SAFETY: our own window, and RECTs of four 32-bit values.
         // 0x14 is SWP_NOZORDER | SWP_NOACTIVATE.
@@ -642,7 +647,36 @@ mod window {
         }
     }
 
+    /// What the chosen start means on the monitors that are there.
+    #[derive(Default)]
+    pub struct Start {
+        /// For the first picture.
+        pub size: Option<(usize, usize)>,
+        /// Of the chosen monitor.
+        pub corner: Option<(i32, i32)>,
+    }
+
+    pub fn start(view: &View) -> Start {
+        let here = monitors::here();
+        let chosen = view.monitor.and_then(|n| here.get(n.checked_sub(1)?));
+        let whole = |place: &Place| {
+            let side = |a: i32, b: i32| usize::try_from(b - a).unwrap_or_default();
+            (side(place[0], place[2]), side(place[1], place[3]))
+        };
+        Start {
+            size: if view.full_screen {
+                chosen.or(here.first()).map(whole)
+            } else {
+                // Below the size of a chosen monitor, with room for title bar and taskbar.
+                view.size
+                    .or(chosen.map(whole).map(|(w, h)| (w * 24 / 25, h * 22 / 25)))
+            },
+            corner: chosen.map(|place| (place[0], place[1])),
+        }
+    }
+
     pub struct Screen {
+        when: KeysGo,
         bar: Bar,
         keys: Shortcuts,
         /// Style and place of the window while it covers the screen.
@@ -657,8 +691,9 @@ mod window {
     }
 
     impl Screen {
-        pub fn new(name: String, edge: Option<u32>) -> Self {
+        pub fn new(name: String, edge: Option<u32>, when: KeysGo) -> Self {
             Self {
+                when,
                 bar: Bar::new(name),
                 keys: Shortcuts::default(),
                 before: None,
@@ -736,7 +771,12 @@ mod window {
                     },
                 }
             }
-            if self.before.is_none() || !native::focused() {
+            let ours = match self.when {
+                KeysGo::FullScreen => self.before.is_none(),
+                KeysGo::Always => false,
+                KeysGo::Never => true,
+            };
+            if ours || !native::focused() {
                 self.hook = None;
             } else if self.hook.is_none() {
                 self.hook = Hook::start();
