@@ -43,6 +43,7 @@ ironrdp-session = "0.15"
 ironrdp-input = "0.10"
 minifb = "0.28"
 rcgen = "0.14"
+ring = "0.17"
 rpassword = "7"
 rustls-native-certs = "0.8"
 sha2 = "0.10"
@@ -76,7 +77,6 @@ ironrdp-server = { version = "0.15", default-features = false, features = ["egfx
 ironrdp-graphics = "0.12"
 ironrdp-svc = "0.11"
 futures-util = "0.3"
-ring = "0.17"
 
 [profile.dev]
 debug = 0
