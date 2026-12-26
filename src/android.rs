@@ -124,6 +124,7 @@ export!(Java_io_github_xsobhi_breezerdp_Native_open(env, host: JString<'a>, port
         clipboard: true,
         // Sound costs about 180 kbit/s: not on a slow line.
         sound: profile != 0,
+        pictures: false,
     };
     Box::into_raw(Box::new(Desktop::open(options, trusted))) as jlong
 });

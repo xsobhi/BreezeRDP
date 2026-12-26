@@ -2,10 +2,14 @@ mod auth;
 mod capture;
 mod client;
 mod clipboard;
+mod damage;
 mod delta;
 mod desktop;
 mod diagnostics;
+// The viewer on Windows needs only the names. The rest is for other systems.
+#[allow(dead_code)]
 mod files;
+mod flow;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod fullscreen;
@@ -21,22 +25,35 @@ mod late;
 mod layout;
 #[cfg(test)]
 mod mediacodec;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod monitors;
 #[cfg(any(windows, test))]
 mod native;
 #[allow(dead_code)]
 mod phone;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pictures;
 mod profile;
+mod scene;
 mod sound;
 #[cfg(test)]
 mod speaker;
+#[cfg(windows)]
+mod surface;
 // The library's session API, here for its tests.
 #[cfg(test)]
 #[allow(dead_code)]
 mod session;
 #[cfg(test)]
 mod tests;
+mod transfer;
+#[cfg(test)]
+mod transfer_tests;
 mod trust;
 mod udp;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod update;
+mod vault;
 mod viewer;
 
 use anyhow::{Result, ensure};
@@ -89,6 +106,14 @@ enum Command {
         /// Leave the sound of the other computer off
         #[arg(long)]
         no_sound: bool,
+        /// Keep pictures of the desktop on this computer, encrypted, for a faster next start
+        #[cfg(windows)]
+        #[arg(long)]
+        keep_pictures: bool,
+        /// Use all monitors in full screen, each as a monitor of the other computer
+        #[cfg(windows)]
+        #[arg(long, conflicts_with = "fixed_size")]
+        all_monitors: bool,
         #[arg(long, hide = true)]
         password_stdin: bool,
         /// Default 3389, or 3390 together with --pin (a shared BreezeRDP desktop)
@@ -165,6 +190,10 @@ fn main() -> Result<()> {
             reconnect,
             no_clipboard,
             no_sound,
+            #[cfg(windows)]
+            keep_pictures,
+            #[cfg(windows)]
+            all_monitors,
             password_stdin,
             port,
             user,
@@ -210,8 +239,15 @@ fn main() -> Result<()> {
                 udp: true,
                 clipboard: !no_clipboard,
                 sound: !no_sound,
+                #[cfg(windows)]
+                pictures: keep_pictures,
+                #[cfg(not(windows))]
+                pictures: false,
             };
-            rt.block_on(Box::pin(viewer::open(options, fixed_size, reconnect)))
+            #[cfg(not(windows))]
+            let all_monitors = false;
+            let open = viewer::open(options, fixed_size, all_monitors, reconnect);
+            rt.block_on(Box::pin(open))
         }
     }
 }

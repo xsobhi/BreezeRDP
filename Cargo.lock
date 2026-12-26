@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "breezerdp"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -554,6 +554,7 @@ dependencies = [
  "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-pdu",
+ "ironrdp-rdpdr",
  "ironrdp-rdpeudp",
  "ironrdp-rdpeudp-tokio",
  "ironrdp-rdpsnd",
@@ -567,6 +568,7 @@ dependencies = [
  "minifb",
  "rand 0.9.5",
  "rcgen",
+ "ring",
  "rpassword",
  "rustls-native-certs",
  "sha2 0.10.9",

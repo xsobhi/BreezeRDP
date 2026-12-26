@@ -1,6 +1,7 @@
 //! One clipboard for both computers. Copying only announces what kinds of data
 //! there are. The data itself leaves a computer when the other one pastes.
 //! Nothing here logs or stores what was copied.
+use crate::transfer::{Transfers, safe_list};
 use anyhow::{Context, Result};
 use ironrdp_cliprdr::{
     CliprdrClient,
@@ -10,6 +11,7 @@ use ironrdp_cliprdr::{
         FileContentsResponse, FileDescriptor, FormatDataRequest, FormatDataResponse, LockDataId,
     },
 };
+use ironrdp_core::IntoOwned;
 use ironrdp_session::ActiveStage;
 use std::{
     collections::VecDeque,
@@ -23,6 +25,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// Largest piece of data sent to the remote computer.
 pub const LIMIT: usize = 16 << 20;
+/// More than this does not pile up, however much the server asks for at once.
+const QUEUE: usize = 32 << 20;
 const TOO_BIG: &str = "Too large to paste: the shared clipboard takes up to 16 MB";
 const NO_EMOJI: &str = "Emoji were replaced: the xrdp on that computer is too old for them";
 const TOO_SLOW: &str = "The clipboard did not answer in time. Try again, or copy less at once";
@@ -42,9 +46,12 @@ struct Channel {
     /// The server has opened it. Nothing may be sent before that.
     open: AtomicBool,
     old_xrdp: AtomicBool,
+    /// There is a copy here that the server is not to know of yet.
+    held: AtomicBool,
     /// Data on its way here, and on its way to the server: is it text?
     coming: Mutex<VecDeque<bool>>,
     going: Mutex<VecDeque<bool>>,
+    files: Mutex<Transfers>,
 }
 
 /// Copies announced by both sides at once, which is usual when connecting.
@@ -54,11 +61,22 @@ struct Channel {
 struct Lists {
     /// The server wants to know what there is here.
     asked: Option<Instant>,
-    /// Copies here that the server has not confirmed. The time is missing if
-    /// there was nothing to offer.
-    offered: VecDeque<Option<Instant>>,
+    /// Copies here that the server has not confirmed.
+    offered: VecDeque<Offer>,
     /// The server's copy, until it is clear that it is the newer one.
     waiting: Option<Vec<ClipboardFormat>>,
+}
+
+/// The clipboard of this computer counts the answers to what it announced, to
+/// know which files the server may read. So it needs one for each, in order.
+#[derive(Debug)]
+enum Offer {
+    /// Announced to the server. The time is missing if there was nothing.
+    Made(Option<Instant>),
+    /// An empty list that this computer's clipboard knows nothing about.
+    Ours(Instant),
+    /// Never announced.
+    Dropped,
 }
 
 impl Lists {
@@ -67,18 +85,23 @@ impl Lists {
     }
 
     fn remote(&mut self, formats: &[ClipboardFormat]) {
-        if !self.offered.iter().flatten().any(Self::pending) {
+        let pending = |offer: &Offer| match offer {
+            Offer::Made(at) => at.as_ref().is_some_and(Self::pending),
+            Offer::Ours(at) => Self::pending(at),
+            Offer::Dropped => false,
+        };
+        if !self.offered.iter().any(pending) {
             self.waiting = Some(formats.to_vec());
         }
     }
 
-    fn local(&mut self, formats: &[ClipboardFormat]) {
+    /// A list went to the server.
+    fn local(&mut self, offer: Offer) {
         self.asked = None;
-        let at = (!formats.is_empty()).then(Instant::now);
-        self.offered.push_back(at);
-        if at.is_some() {
+        if !matches!(offer, Offer::Made(None)) {
             self.waiting = None;
         }
+        self.offered.push_back(offer);
     }
 
     fn next(&mut self) -> Option<Vec<ClipboardFormat>> {
@@ -87,6 +110,11 @@ impl Lists {
         }
         self.waiting.take()
     }
+}
+
+/// The clipboard here was emptied. That is no secret.
+fn is_empty(message: &ClipboardMessage) -> bool {
+    matches!(message, ClipboardMessage::SendInitiateCopy(formats) if formats.is_empty())
 }
 
 fn is_text(format: ClipboardFormatId) -> bool {
@@ -102,17 +130,25 @@ fn next(list: &Mutex<VecDeque<bool>>) -> bool {
 struct Between {
     channel: Arc<Channel>,
     system: Box<dyn CliprdrBackend>,
+    proxy: Proxy,
     lists: Lists,
 }
 ironrdp_core::impl_as_any!(Between);
 
 impl Between {
-    fn deliver(&mut self) {
-        match self.lists.next() {
+    /// True: the clipboard here now has what the server copied.
+    fn deliver(&mut self) -> bool {
+        let next = self.lists.next();
+        let new = next.is_some();
+        match next {
             Some(none) if none.is_empty() => self.system.on_remote_empty_copy(),
-            Some(formats) => self.system.on_remote_copy(&formats),
+            Some(formats) => {
+                self.channel.files.lock().unwrap().renewed();
+                self.system.on_remote_copy(&formats);
+            }
             None => {}
         }
+        new
     }
 }
 
@@ -126,6 +162,12 @@ impl CliprdrBackend for Between {
         let mut going = self.channel.going.lock().unwrap();
         going.push_back(is_text(request.format));
         drop(going);
+        if self.channel.held.load(Relaxed) {
+            // It asks for the last copy it was told about, which is gone.
+            let refused = FormatDataResponse::new_error();
+            let refused = ClipboardMessage::SendFormatData(refused);
+            return self.proxy.send_clipboard_message(refused);
+        }
         self.system.on_format_data_request(request);
     }
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
@@ -151,8 +193,13 @@ impl CliprdrBackend for Between {
         self.system.on_ready();
     }
     fn on_format_list_response(&mut self, ok: bool) {
-        self.lists.offered.pop_front();
-        self.system.on_format_list_response(ok);
+        while let Some(offer) = self.lists.offered.pop_front() {
+            match offer {
+                Offer::Dropped => self.system.on_format_list_response(false),
+                Offer::Made(_) => return self.system.on_format_list_response(ok),
+                Offer::Ours(_) => return,
+            }
+        }
     }
     fn on_process_negotiated_capabilities(&mut self, flags: ClipboardGeneralCapabilityFlags) {
         self.system.on_process_negotiated_capabilities(flags);
@@ -167,12 +214,26 @@ impl CliprdrBackend for Between {
         self.system.on_file_contents_request(request);
     }
     fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
-        self.system.on_file_contents_response(response);
+        let answers = self
+            .channel
+            .files
+            .lock()
+            .unwrap()
+            .answer(response.into_owned());
+        for answer in answers {
+            self.system.on_file_contents_response(answer);
+        }
     }
-    // The answer to a paste of files comes here and not as data.
-    fn on_remote_file_list(&mut self, files: &[FileDescriptor], lock: Option<u32>) {
+    fn on_remote_file_list(&mut self, files: &[FileDescriptor], id: Option<u32>) {
+        // The answer to a paste, like data.
         next(&self.channel.coming);
-        self.system.on_remote_file_list(files, lock);
+        self.system.on_remote_file_list(&safe_list(files), id);
+    }
+    fn on_outgoing_locks_cleared(&mut self, ids: &[LockDataId]) {
+        self.system.on_outgoing_locks_cleared(ids);
+    }
+    fn on_outgoing_locks_expired(&mut self, ids: &[LockDataId]) {
+        self.system.on_outgoing_locks_expired(ids);
     }
     fn on_lock(&mut self, id: LockDataId) {
         self.system.on_lock(id);
@@ -254,6 +315,11 @@ pub struct Clipboard {
     messages: UnboundedReceiver<ClipboardMessage>,
     channel: Arc<Channel>,
     queue: Queue,
+    /// The viewer's window has the focus. What is copied while somebody works with
+    /// other programs is offered when they come back, and only the last of it.
+    focused: bool,
+    held: Option<ClipboardMessage>,
+    checked: Instant,
     /// Connects to the clipboard of this computer until it is dropped.
     _system: Option<system::Guard>,
 }
@@ -261,11 +327,12 @@ pub struct Clipboard {
 impl Clipboard {
     pub fn start() -> Result<(Self, Box<dyn CliprdrBackend>)> {
         let (sender, messages) = unbounded_channel();
+        let proxy = Proxy(sender);
         let (guard, system) = match crate::phone::current() {
-            Some(phone) => (None, phone.backend(Proxy(sender))),
+            Some(phone) => (None, phone.backend(proxy.clone())),
             None => {
                 let (guard, system) =
-                    system::start(Proxy(sender)).context("The clipboard is not shared")?;
+                    system::start(proxy.clone()).context("The clipboard is not shared")?;
                 (Some(guard), system)
             }
         };
@@ -273,12 +340,16 @@ impl Clipboard {
         let backend = Between {
             channel: channel.clone(),
             system,
+            proxy,
             lists: Lists::default(),
         };
         let clipboard = Self {
             messages,
             channel,
             queue: Queue::default(),
+            focused: true,
+            held: None,
+            checked: Instant::now(),
             _system: guard,
         };
         Ok((clipboard, Box::new(backend)))
@@ -290,24 +361,98 @@ impl Clipboard {
         self.channel.old_xrdp.store(old_xrdp, Relaxed);
     }
 
+    pub fn focus(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
+    /// The person wants no more of the files that are under way.
+    pub fn stop_files(&mut self, stage: &mut ActiveStage) {
+        let errors = self.channel.files.lock().unwrap().stop();
+        let remote = stage.get_svc_processor_mut::<CliprdrClient>();
+        if let Some(between) = remote.and_then(|r| r.downcast_backend_mut::<Between>()) {
+            for error in errors {
+                between.system.on_file_contents_response(error);
+            }
+        }
+    }
+
+    fn next(&mut self) -> Option<ClipboardMessage> {
+        if self.focused && self.held.is_some() {
+            self.channel.held.store(false, Relaxed);
+            return self.held.take();
+        }
+        self.messages.try_recv().ok()
+    }
+
     /// Turn requests from this computer's clipboard into packets. Returns
     /// something to tell the person, if any.
-    pub fn collect(&mut self, stage: &mut ActiveStage) -> Result<Option<&'static str>> {
+    pub fn collect(&mut self, stage: &mut ActiveStage) -> Result<Option<String>> {
         let mut notice = None;
-        while let Ok(message) = self.messages.try_recv() {
+        while let Some(message) = self.next() {
             let Some(remote) = stage.get_svc_processor_mut::<CliprdrClient>() else {
                 break;
             };
             let packets = match message {
                 // The server asks for the list when the channel is open.
-                ClipboardMessage::SendInitiateCopy(_) if !self.channel.open.load(Relaxed) => {
+                ClipboardMessage::SendInitiateCopy(_)
+                | ClipboardMessage::SendInitiateFileCopy(_)
+                    if !self.channel.open.load(Relaxed) =>
+                {
+                    if let Some(between) = remote.downcast_backend_mut::<Between>() {
+                        between.lists.offered.push_back(Offer::Dropped);
+                    }
                     continue;
+                }
+                ClipboardMessage::SendInitiateCopy(_)
+                | ClipboardMessage::SendInitiateFileCopy(_)
+                    if !self.focused && !is_empty(&message) =>
+                {
+                    let before = self.held.replace(message);
+                    self.channel.held.store(true, Relaxed);
+                    let Some(between) = remote.downcast_backend_mut::<Between>() else {
+                        continue;
+                    };
+                    if before.is_some() {
+                        between.lists.offered.push_back(Offer::Dropped);
+                    }
+                    // A new channel waits for a list and goes on with an empty one.
+                    if between.lists.asked.is_none() {
+                        continue;
+                    }
+                    between.lists.local(Offer::Ours(Instant::now()));
+                    remote.initiate_copy(&[])
                 }
                 ClipboardMessage::SendInitiateCopy(formats) => {
                     let packets = remote.initiate_copy(&formats);
-                    let between = remote.downcast_backend_mut::<Between>();
-                    if let Some(between) = between.filter(|_| packets.is_ok()) {
-                        between.lists.local(&formats);
+                    if let Some(between) = remote.downcast_backend_mut::<Between>() {
+                        if self.held.take().is_some() {
+                            self.channel.held.store(false, Relaxed);
+                            between.lists.offered.push_back(Offer::Dropped);
+                        }
+                        let at = (!formats.is_empty()).then(Instant::now);
+                        match packets {
+                            Ok(_) => between.lists.local(Offer::Made(at)),
+                            Err(_) => between.lists.offered.push_back(Offer::Dropped),
+                        }
+                    }
+                    packets
+                }
+                ClipboardMessage::SendInitiateFileCopy(files) => {
+                    self.channel.files.lock().unwrap().offered(&files);
+                    let mut packets = remote.initiate_file_copy(files);
+                    let mut offer = Offer::Made(Some(Instant::now()));
+                    if packets.is_err() {
+                        // Not every server takes files. What it had is gone all the same.
+                        packets = remote.initiate_copy(&[]);
+                        offer = Offer::Ours(Instant::now());
+                    }
+                    if let Some(between) = remote.downcast_backend_mut::<Between>() {
+                        if matches!(offer, Offer::Ours(_)) {
+                            between.lists.offered.push_back(Offer::Dropped);
+                        }
+                        if packets.is_ok() {
+                            between.lists.local(offer);
+                        }
                     }
                     packets
                 }
@@ -322,29 +467,29 @@ impl Clipboard {
                 ClipboardMessage::SendFormatData(data) => {
                     let text = next(&self.channel.going);
                     let (data, said) = checked(data, text, self.channel.old_xrdp.load(Relaxed));
-                    notice = said.or(notice);
+                    notice = said.map(String::from).or(notice);
                     remote.submit_format_data(data)
                 }
-                ClipboardMessage::Error(_) => {
-                    notice = Some(TOO_SLOW);
+                ClipboardMessage::SendFileContentsRequest(request) => {
+                    let refused = self.channel.files.lock().unwrap().want(request);
+                    let between = remote.downcast_backend_mut::<Between>();
+                    if let (Some(error), Some(between)) = (refused, between) {
+                        between.system.on_file_contents_response(error);
+                    }
                     continue;
                 }
-                // Files (files.rs). A backend that offers none never asks.
-                ClipboardMessage::SendInitiateFileCopy(files) => {
-                    let packets = remote.initiate_file_copy(files);
-                    let between = remote.downcast_backend_mut::<Between>();
-                    if let Some(between) = between.filter(|_| packets.is_ok()) {
-                        between
-                            .lists
-                            .local(&[ClipboardFormat::new(ClipboardFormatId::CF_HDROP)]);
-                    }
-                    packets
-                }
-                ClipboardMessage::SendFileContentsRequest(request) => {
-                    remote.request_file_contents(request)
-                }
                 ClipboardMessage::SendFileContentsResponse(response) => {
+                    let id = response.stream_id();
+                    let response = if self.queue.waiting() > QUEUE {
+                        FileContentsResponse::new_error(id)
+                    } else {
+                        self.channel.files.lock().unwrap().sends(response)
+                    };
                     remote.submit_file_contents(response)
+                }
+                ClipboardMessage::Error(_) => {
+                    notice = Some(TOO_SLOW.into());
+                    continue;
                 }
             };
             // Refused only while the channel is still starting.
@@ -353,11 +498,30 @@ impl Clipboard {
                 self.queue.bytes.extend(packets);
             }
         }
-        let remote = stage.get_svc_processor_mut::<CliprdrClient>();
-        if let Some(between) = remote.and_then(|r| r.downcast_backend_mut::<Between>()) {
-            between.deliver();
+        if let Some(remote) = stage.get_svc_processor_mut::<CliprdrClient>() {
+            if let Some(between) = remote.downcast_backend_mut::<Between>()
+                && between.deliver()
+                && self.held.take().is_some()
+            {
+                // Older than that, and gone.
+                self.channel.held.store(false, Relaxed);
+                between.lists.offered.push_back(Offer::Dropped);
+            }
+            // Released before it is used: a refused request is answered at once.
+            let request = self.channel.files.lock().unwrap().next();
+            let mut packets = Vec::new();
+            packets.extend(request.and_then(|r| remote.request_file_contents(r).ok()));
+            if self.checked.elapsed() > Duration::from_secs(5) {
+                self.checked = Instant::now();
+                packets.extend(remote.drive_timeouts().ok());
+            }
+            for packets in packets {
+                let packets = stage.process_svc_processor_messages(packets)?;
+                self.queue.bytes.extend(packets);
+            }
         }
-        Ok(notice)
+        let progress = (self.channel.files.lock().unwrap()).progress(self.queue.waiting());
+        Ok(notice.or(progress))
     }
 
     pub fn queue(&mut self) -> &mut Queue {
@@ -419,6 +583,10 @@ impl Queue {
         ours
     }
 
+    fn waiting(&self) -> usize {
+        self.bytes.len() - self.sent
+    }
+
     /// The next whole packets to write, if it is time.
     pub fn part(&self) -> Option<&[u8]> {
         if self.not_before.is_some_and(|at| Instant::now() < at) {
@@ -439,9 +607,14 @@ impl Queue {
     pub fn wrote(&mut self, length: usize, took: Duration) {
         self.sent += length;
         // A write that had to wait means a full line. Leave room for the rest.
-        self.not_before = Some(Instant::now() + took * 3);
+        let waited = took > Duration::from_millis(2);
+        self.not_before = waited.then(|| Instant::now() + took * 3);
         if self.sent == self.bytes.len() {
             self.bytes = Vec::new();
+            self.sent = 0;
+        } else if self.sent > 1 << 20 {
+            // A large file never lets it run empty.
+            self.bytes.drain(..self.sent);
             self.sent = 0;
         }
     }
@@ -474,6 +647,11 @@ mod system {
         fn DispatchMessageW(message: *const [u64; 6]) -> isize;
         fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
     }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn OleInitialize(reserved: usize) -> i32;
+        fn OleUninitialize();
+    }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
@@ -492,7 +670,10 @@ mod system {
         std::thread::Builder::new()
             .name("clipboard".into())
             .spawn(move || {
-                let clipboard = match WinClipboard::new(proxy) {
+                // SAFETY: first use of COM on this new thread. Without it the
+                // library cannot hand files to Explorer.
+                let ole = unsafe { OleInitialize(0) } >= 0;
+                let clipboard = match WinClipboard::with_file_transfer(proxy, true) {
                     Ok(clipboard) => clipboard,
                     Err(error) => {
                         let _ = sender.send(Err(error));
@@ -511,6 +692,11 @@ mod system {
                     while GetMessageW(&mut message, 0, 0, 0) > 0 {
                         DispatchMessageW(&message);
                     }
+                }
+                drop(clipboard);
+                if ole {
+                    // SAFETY: balances the call above, on the same thread.
+                    unsafe { OleUninitialize() };
                 }
             })?;
         Ok(ready.recv()??)
@@ -533,7 +719,7 @@ mod system {
     pub struct Guard;
     pub fn start(proxy: Proxy) -> Result<(Guard, Box<dyn CliprdrBackend>)> {
         let backend = tests::Fake::new(proxy);
-        *tests::LAST.lock().unwrap() = Some(backend.clone());
+        tests::LAST.set(Some(backend.clone()));
         Ok((Guard, Box::new(backend)))
     }
 }
@@ -541,8 +727,9 @@ mod system {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Profile, auth, capture, client, layout::Layout};
+    use crate::{Profile, auth, capture, client, layout::Layout, monitors::Want};
     use ironrdp_cliprdr::backend::CliprdrBackendFactory;
+    use ironrdp_cliprdr::pdu::FileContentsFlags;
     use ironrdp_server::{
         CliprdrServerFactory, Credentials, DesktopSize, KeyboardEvent, MouseEvent, RdpServer,
         RdpServerInputHandler, ServerEvent, ServerEventSender,
@@ -557,8 +744,32 @@ mod tests {
         offers: Arc<Mutex<usize>>,
         asked: Arc<Mutex<usize>>,
         pasted: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
+        pub files: Arc<Mutex<Files>>,
     }
-    pub static LAST: Mutex<Option<Fake>> = Mutex::new(None);
+    /// Files on their way to this computer.
+    #[derive(Debug, Default)]
+    pub struct Files {
+        pub format: Option<ClipboardFormatId>,
+        pub list: Vec<FileDescriptor>,
+        /// Stream, place in the file, size.
+        pub asked: Vec<(u32, u64, u32)>,
+        pub arrived: u64,
+        pub refused: usize,
+        /// To the copies here, as the clipboard learned them.
+        pub answers: Vec<bool>,
+    }
+    /// What is in the test's files. Every place has something else in it.
+    fn content(from: u64, size: u32) -> Vec<u8> {
+        let words = from / 8..(from + u64::from(size)).div_ceil(8);
+        let bytes: Vec<u8> = words
+            .flat_map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes())
+            .collect();
+        bytes[(from % 8) as usize..][..size as usize].to_vec()
+    }
+    thread_local! {
+        /// Each test runs on a thread of its own.
+        pub static LAST: std::cell::Cell<Option<Fake>> = const { std::cell::Cell::new(None) };
+    }
     ironrdp_core::impl_as_any!(Fake);
 
     impl Fake {
@@ -569,9 +780,25 @@ mod tests {
                 offers: Arc::default(),
                 asked: Arc::default(),
                 pasted: Arc::default(),
+                files: Arc::default(),
             }
         }
-        fn send(&self, message: ClipboardMessage) {
+        pub fn read(&self, position: u64, requested_size: u32) {
+            let mut files = self.files.lock().unwrap();
+            let stream_id = 1 + (position >> 10) as u32;
+            files.asked.push((stream_id, position, requested_size));
+            self.send(ClipboardMessage::SendFileContentsRequest(
+                FileContentsRequest {
+                    stream_id,
+                    index: 0,
+                    flags: FileContentsFlags::RANGE,
+                    position,
+                    requested_size,
+                    data_id: None,
+                },
+            ));
+        }
+        pub fn send(&self, message: ClipboardMessage) {
             self.proxy.lock().unwrap().send_clipboard_message(message);
         }
         fn copy(&self, text: &[u8]) {
@@ -585,7 +812,7 @@ mod tests {
         fn paste(&self) {
             self.send(ClipboardMessage::SendInitiatePaste(TEXT));
         }
-        fn offers(&self) -> usize {
+        pub fn offers(&self) -> usize {
             *self.offers.lock().unwrap()
         }
         fn pasted(&self) -> Option<Option<Vec<u8>>> {
@@ -598,7 +825,9 @@ mod tests {
             ".cliprdr"
         }
         fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
-            ClipboardGeneralCapabilityFlags::empty()
+            ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+                | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
+                | ClipboardGeneralCapabilityFlags::HUGE_FILE_SUPPORT_ENABLED
         }
         fn on_ready(&mut self) {}
         fn on_request_format_list(&mut self) {
@@ -606,7 +835,8 @@ mod tests {
         }
         fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
         fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
-            assert_eq!(formats.len(), 1);
+            let files = formats.iter().find(|f| f.id != TEXT).map(|f| f.id);
+            self.files.lock().unwrap().format = files;
             *self.offers.lock().unwrap() += 1;
         }
         fn on_format_data_request(&mut self, request: FormatDataRequest) {
@@ -621,8 +851,30 @@ mod tests {
             let data = (!response.is_error()).then(|| response.data().to_vec());
             self.pasted.lock().unwrap().push(data);
         }
-        fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
-        fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+        fn on_file_contents_request(&mut self, r: FileContentsRequest) {
+            let data = content(r.position, r.requested_size);
+            self.send(ClipboardMessage::SendFileContentsResponse(
+                FileContentsResponse::new_data_response(r.stream_id, data),
+            ));
+        }
+        fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+            let mut files = self.files.lock().unwrap();
+            let id = response.stream_id();
+            let at = files.asked.iter().position(|a| a.0 == id).unwrap();
+            let (_, position, size) = files.asked.remove(at);
+            if response.is_error() {
+                files.refused += 1;
+            } else {
+                assert!(response.data() == content(position, size));
+                files.arrived += u64::from(size);
+            }
+        }
+        fn on_format_list_response(&mut self, ok: bool) {
+            self.files.lock().unwrap().answers.push(ok);
+        }
+        fn on_remote_file_list(&mut self, files: &[FileDescriptor], _: Option<u32>) {
+            self.files.lock().unwrap().list = files.to_vec();
+        }
         fn on_lock(&mut self, _: LockDataId) {}
         fn on_unlock(&mut self, _: LockDataId) {}
     }
@@ -633,6 +885,7 @@ mod tests {
         let mut between = Between {
             channel: Arc::default(),
             system: Box::new(local.clone()),
+            proxy: Proxy(unbounded_channel().0),
             lists: Lists::default(),
         };
         let text = [ClipboardFormat::new(TEXT)];
@@ -641,7 +894,7 @@ mod tests {
         between.on_remote_copy(&text);
         between.deliver();
         assert_eq!(local.offers(), 0);
-        between.lists.local(&text);
+        between.lists.local(Offer::Made(Some(Instant::now())));
         between.deliver();
         assert_eq!(local.offers(), 0);
         // And here it comes before the server has confirmed ours.
@@ -655,11 +908,11 @@ mod tests {
         // There is nothing on offer here, or the server never confirms.
         between.lists.asked = Some(Instant::now());
         between.on_remote_copy(&text);
-        between.lists.local(&[]);
+        between.lists.local(Offer::Made(None));
         between.deliver();
         assert_eq!(local.offers(), 2);
         let long_ago = Instant::now().checked_sub(Duration::from_secs(6));
-        between.lists.offered.push_back(long_ago);
+        between.lists.offered.push_back(Offer::Made(long_ago));
         between.on_remote_copy(&text);
         between.deliver();
         assert_eq!(local.offers(), 3);
@@ -695,10 +948,7 @@ mod tests {
         fn mouse(&mut self, _: MouseEvent) {}
     }
 
-    async fn until(
-        session: &mut client::Session,
-        mut done: impl FnMut() -> bool,
-    ) -> Vec<&'static str> {
+    async fn until(session: &mut client::Session, mut done: impl FnMut() -> bool) -> Vec<String> {
         let mut notices = Vec::new();
         let run = async {
             while !done() {
@@ -718,7 +968,6 @@ mod tests {
         notices
     }
 
-    // One after the other: `LAST` is shared.
     #[tokio::test]
     async fn both_ways_over_the_wire() {
         Box::pin(on_the_old_path()).await;
@@ -775,10 +1024,11 @@ mod tests {
                 password: "secret".into(),
                 clipboard: true,
                 sound: false,
+                pictures: false,
                 udp: false,
             };
             let mut session = Box::pin(client::connect(options)).await.unwrap();
-            let local = LAST.lock().unwrap().take().unwrap();
+            let local = LAST.take().unwrap();
             let utf16 = |s: &str| -> Vec<u8> {
                 let units = s.encode_utf16().chain([0]);
                 units.flat_map(u16::to_le_bytes).collect()
@@ -837,7 +1087,7 @@ mod tests {
             assert_eq!(remote.pasted(), Some(None));
 
             // A new desktop size keeps the channel.
-            while !session.resize(400, 240).await.unwrap() {
+            while !session.resize(&Want::Size(400, 240)).await.unwrap() {
                 let outputs = session.read().await.unwrap();
                 session.outputs(outputs).await.unwrap();
             }
@@ -874,7 +1124,7 @@ mod tests {
             let mut options = options(at.port(), &id, true);
             options.clipboard = true;
             let mut session = Box::pin(client::connect(options)).await.unwrap();
-            let local = LAST.lock().unwrap().take().unwrap();
+            let local = LAST.take().unwrap();
             // Three megabytes each way while the picture arrives.
             let mut large: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
             large.extend([0, 0]);
@@ -898,6 +1148,129 @@ mod tests {
         tokio::select! {
             _ = serve => panic!("The server ended the session"),
             done = tokio::time::timeout(Duration::from_secs(60), view) => done.unwrap(),
+        }
+    }
+
+    /// Files both ways, larger than what may wait here at once.
+    #[tokio::test]
+    async fn files_both_ways_over_the_wire() {
+        use crate::gfx_tests::{Desktop, options, server};
+        const MIB: u32 = 1 << 20;
+        const SIZE: u64 = 40 * MIB as u64;
+        let id = auth::identity().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let remote = Fake::new(ToServer(None));
+        let clipboard = Box::new(Factory(remote.clone()));
+        let mut server = server(at, at, &Desktop::default(), &id, Some(clipboard), None);
+        let serve = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = server.run_connection(tcp).await;
+        };
+        // Reads the whole file like Explorer does, four pieces at a time.
+        async fn whole(session: &mut client::Session, reader: &Fake) -> Vec<String> {
+            let mut next = 0;
+            until(session, || {
+                while next < SIZE && reader.files.lock().unwrap().asked.len() < 4 {
+                    reader.read(next, MIB);
+                    next += u64::from(MIB);
+                }
+                reader.files.lock().unwrap().arrived == SIZE
+            })
+            .await
+        }
+        let view = async {
+            let mut options = options(at.port(), &id, false);
+            options.clipboard = true;
+            let mut session = Box::pin(client::connect(options)).await.unwrap();
+            let local = LAST.take().unwrap();
+            until(&mut session, || remote.offers() > 0).await;
+            let list = |name: &str| {
+                let file = FileDescriptor::new(name).with_file_size(SIZE);
+                ClipboardMessage::SendInitiateFileCopy(vec![file])
+            };
+
+            // While somebody works with other programs nothing is offered, and
+            // then only the last copy.
+            session.focus(false);
+            let before = remote.offers();
+            local.send(list("private.txt"));
+            local.send(list("film.mkv"));
+            let start = Instant::now();
+            until(&mut session, || start.elapsed().as_millis() > 300).await;
+            assert_eq!(remote.offers(), before);
+            // Nor is it told when it asks.
+            let (asked, pasted) = (*local.asked.lock().unwrap(), &remote.pasted);
+            remote.paste();
+            until(&mut session, || !pasted.lock().unwrap().is_empty()).await;
+            assert_eq!(remote.pasted(), Some(None));
+            assert_eq!(*local.asked.lock().unwrap(), asked);
+            session.focus(true);
+            until(&mut session, || remote.offers() > before).await;
+            let format = remote.files.lock().unwrap().format.unwrap();
+            remote.send(ClipboardMessage::SendInitiatePaste(format));
+            until(&mut session, || {
+                !remote.files.lock().unwrap().list.is_empty()
+            })
+            .await;
+            assert_eq!(remote.offers(), before + 1);
+            assert_eq!(remote.files.lock().unwrap().list[0].name, "film.mkv");
+            let at = Instant::now();
+            whole(&mut session, &remote).await;
+            println!("40 MB to the server in {:?}", at.elapsed());
+            // It is said once a second at most.
+            let start = Instant::now();
+            let notices = until(&mut session, || start.elapsed().as_millis() > 1200).await;
+            assert_eq!(notices, ["Files sent"]);
+            assert_eq!(remote.files.lock().unwrap().refused, 0);
+            // The text before, the file that was never offered, and this one.
+            assert_eq!(local.files.lock().unwrap().answers, [true, false, true]);
+            // Everything at once does not pile up here.
+            for i in 0..40 {
+                remote.read(i * u64::from(MIB), MIB);
+            }
+            until(&mut session, || {
+                remote.files.lock().unwrap().asked.is_empty()
+            })
+            .await;
+            let refused = remote.files.lock().unwrap().refused;
+            println!("{refused} of 40 pieces refused");
+
+            // The other way, with a name that Windows cannot have.
+            let before = local.offers();
+            remote.send(list("CON.txt"));
+            until(&mut session, || local.offers() > before).await;
+            let format = local.files.lock().unwrap().format.unwrap();
+            local.send(ClipboardMessage::SendInitiatePaste(format));
+            until(&mut session, || {
+                !local.files.lock().unwrap().list.is_empty()
+            })
+            .await;
+            assert_eq!(local.files.lock().unwrap().list[0].name, "_CON.txt");
+            let at = Instant::now();
+            whole(&mut session, &local).await;
+            println!("40 MB from the server in {:?}", at.elapsed());
+            // Stopped: whoever reads gets an error at once, now and later.
+            local.read(0, MIB);
+            local.read(u64::from(MIB), MIB);
+            session.clipboard().await.unwrap();
+            session.stop_files();
+            local.read(2 * u64::from(MIB), MIB);
+            until(&mut session, || local.files.lock().unwrap().refused == 3).await;
+            // Text goes on, and so do files after the next copy.
+            local.copy(&[65, 0, 0, 0]);
+            remote.paste();
+            until(&mut session, || !remote.pasted.lock().unwrap().is_empty()).await;
+            let before = local.offers();
+            remote.send(list("again.txt"));
+            until(&mut session, || local.offers() > before).await;
+            local.files.lock().unwrap().arrived = SIZE - u64::from(MIB);
+            local.read(0, MIB);
+            until(&mut session, || local.files.lock().unwrap().arrived == SIZE).await;
+        };
+        tokio::select! {
+            _ = serve => panic!("The server ended the session"),
+            done = tokio::time::timeout(Duration::from_secs(100), view) => done.unwrap(),
         }
     }
 

@@ -30,6 +30,7 @@ fn main() -> anyhow::Result<()> {
         udp: true,
         clipboard: true,
         sound: true,
+        pictures: false,
     };
     let desktop = std::sync::Arc::new(Desktop::open(options, trusted));
     let watched = desktop.clone();

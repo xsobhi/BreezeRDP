@@ -18,6 +18,14 @@ pub struct WindowsClient {
     pub(crate) multimon: bool,
 }
 
+/// With its whole path: a file of that name beside ours is not what we want.
+#[cfg(windows)]
+pub fn system_program(name: &str) -> Result<std::path::PathBuf> {
+    use anyhow::Context;
+    let root = std::env::var_os("SystemRoot").context("Missing Windows system root")?;
+    Ok(std::path::PathBuf::from(root).join("System32").join(name))
+}
+
 impl WindowsClient {
     fn arguments(&self) -> Result<Vec<String>> {
         let mut args = Vec::new();
@@ -57,10 +65,7 @@ impl WindowsClient {
     #[cfg(windows)]
     pub fn launch(&self) -> Result<()> {
         use anyhow::Context;
-        let root = std::env::var_os("SystemRoot").context("Missing Windows system root")?;
-        let path = std::path::PathBuf::from(root)
-            .join("System32")
-            .join("mstsc.exe");
+        let path = system_program("mstsc.exe")?;
         ensure!(
             path.is_absolute() && path.is_file(),
             "Microsoft Remote Desktop Connection is unavailable"
@@ -114,7 +119,8 @@ fn merge<T>(events: Vec<(i32, T)>, grabs: Vec<(i32, T)>) -> Vec<T> {
 
 #[cfg(windows)]
 pub use window::{
-    DISPLAY_CHANGED, FULL, GRABBED, WANTED, WINDOW, dpi, events, focused, hook, locks, work_area,
+    DISPLAY_CHANGED, FULL, GRABBED, STOP_FILES, WANTED, WINDOW, dpi, events, focused, handle, hook,
+    locks, work_area,
 };
 
 // The window library drops Alt, AltGr and other keys, keeps only the last
@@ -129,6 +135,9 @@ mod window {
         sync::atomic::{AtomicIsize, Ordering::Relaxed},
     };
 
+    /// Our own entry in the window's menu.
+    const STOP: usize = 0x0b10;
+
     type Proc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -140,6 +149,8 @@ mod window {
             wparam: usize,
             lparam: isize,
         ) -> isize;
+        fn GetSystemMenu(window: isize, revert: i32) -> isize;
+        fn AppendMenuA(menu: isize, flags: u32, id: usize, text: *const u8) -> i32;
         fn SetCapture(window: isize) -> isize;
         fn ReleaseCapture() -> i32;
         fn GetFocus() -> isize;
@@ -171,6 +182,8 @@ mod window {
         pub static FULL: Cell<bool> = const { Cell::new(false) };
         /// Someone asked for a maximized window.
         pub static WANTED: Cell<bool> = const { Cell::new(false) };
+        /// Chosen in the window's menu.
+        pub static STOP_FILES: Cell<bool> = const { Cell::new(false) };
         pub static DISPLAY_CHANGED: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -183,8 +196,14 @@ mod window {
         unsafe {
             PREVIOUS.set(SetWindowLongPtrW(handle, GWLP_WNDPROC, ours));
             FOCUSED.set(GetFocus() == handle);
+            let text = b"Stop copying files\0";
+            AppendMenuA(GetSystemMenu(handle, 0), 0, STOP, text.as_ptr());
         }
         WINDOW.store(handle, Relaxed);
+    }
+
+    pub fn handle() -> isize {
+        WINDOW.load(Relaxed)
     }
 
     pub fn focused() -> bool {
@@ -222,6 +241,9 @@ mod window {
         wparam: usize,
         lparam: isize,
     ) -> isize {
+        if let Some(done) = crate::surface::message(window, message, wparam) {
+            return done;
+        }
         let mut wparam = wparam;
         match message {
             // Maximize, from the button, a double click on the title bar or
@@ -232,6 +254,10 @@ mod window {
                     return 0;
                 }
                 wparam = 0xf120;
+            }
+            0x112 if wparam & 0xfff0 == STOP => {
+                STOP_FILES.set(true);
+                return 0;
             }
             // Dragged to the top edge.
             0x005 if wparam == 2 => WANTED.set(true),

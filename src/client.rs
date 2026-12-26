@@ -2,9 +2,11 @@ use crate::{
     Profile, auth,
     clipboard::Clipboard,
     late::Late,
+    monitors::{self, Want},
+    pictures::{self, Pictures},
     sound,
     trust::{self, Seen, Store},
-    udp,
+    udp, vault,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ironrdp_connector::{
@@ -55,6 +57,19 @@ pub struct Options {
     pub clipboard: bool,
     /// Play the computer's sound here.
     pub sound: bool,
+    /// Keep the server's picture cache on this computer for the next session.
+    pub pictures: bool,
+}
+
+impl Options {
+    /// Name of what is saved for this account on this computer.
+    fn entry(&self) -> String {
+        let user = match &self.domain {
+            Some(domain) => format!("{domain}\\{}", self.user),
+            None => self.user.clone(),
+        };
+        vault::entry(&trust::address(&self.host, self.port), &user)
+    }
 }
 
 fn first_size(profile: Profile) -> conn::DesktopSize {
@@ -145,10 +160,17 @@ impl GraphicsPipelineHandler for Graphics {
     }
 }
 
-fn channels(decoder: Option<Box<dyn H264Decoder>>) -> ironrdp_dvc::DrdynvcClient {
+fn channels(
+    decoder: Option<Box<dyn H264Decoder>>,
+    pictures: Option<Pictures>,
+) -> ironrdp_dvc::DrdynvcClient {
     let avc = decoder.is_some();
     let graphics = GraphicsPipelineClient::new(Box::new(Graphics { avc }), decoder)
         .with_h264_decoder_factory(Box::new(h264));
+    let graphics = match pictures {
+        Some(pictures) => graphics.with_persistent_cache(Box::new(pictures)),
+        None => graphics,
+    };
     let display = ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new()));
     ironrdp_dvc::DrdynvcClient::new()
         .with_dynamic_channel(display)
@@ -277,8 +299,8 @@ pub fn interrupted(error: &anyhow::Error) -> bool {
 
 /// UDP died under the desktop. Either end can notice first, and a server that
 /// does closes TCP as well.
-pub fn lost_udp(session: &Session, error: &anyhow::Error) -> bool {
-    error.is::<crate::udp::Lost>() || session.over_udp() && interrupted(error)
+pub fn lost_udp(over_udp: bool, error: &anyhow::Error) -> bool {
+    error.is::<crate::udp::Lost>() || over_udp && interrupted(error)
 }
 
 pub struct Session {
@@ -412,6 +434,7 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
             udp: false,
             clipboard: false,
             sound: false,
+            pictures: false,
         };
         let none = async { Ok(ironrdp_dvc::DrdynvcClient::new()) };
         let (tcp, _, _, nla) = negotiate(options, none, None).await?;
@@ -596,8 +619,10 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
     // Starting the decoder takes a moment, about as long as reaching the server.
     let decoder = tokio::task::spawn_blocking(tested_h264);
     let sound = options.sound;
+    let entry = options.pictures.then(|| options.entry());
+    let pictures = entry.and_then(|entry| pictures::open(&entry).ok());
     let channels = async {
-        let channels = channels(decoder.await?);
+        let channels = channels(decoder.await?, pictures);
         Ok(if sound {
             sound::dynamic(channels)
         } else {
@@ -937,14 +962,31 @@ impl Session {
         self.stage.reliable_udp_dvc_tunnel_in_use()
     }
 
+    /// Whether the viewer's window has the focus.
+    pub fn focus(&mut self, focused: bool) {
+        if let Some(clipboard) = &mut self.clipboard {
+            clipboard.focus(focused);
+        }
+    }
+
+    pub fn stop_files(&mut self) {
+        if let Some(clipboard) = &mut self.clipboard {
+            clipboard.stop_files(&mut self.stage);
+        }
+    }
+
     /// Pass on what the clipboards want from each other. Returns something to
     /// tell the person, if any.
-    pub async fn clipboard(&mut self) -> Result<Option<&'static str>> {
+    pub async fn clipboard(&mut self) -> Result<Option<String>> {
         let Some(clipboard) = &mut self.clipboard else {
             return Ok(None);
         };
         let notice = clipboard.collect(&mut self.stage)?;
-        if let Some(part) = clipboard.queue().part() {
+        // As long as the line takes it at once, 170 Mbit/s at most.
+        for _ in 0..16 {
+            let Some(part) = clipboard.queue().part() else {
+                break;
+            };
             let (length, start) = (part.len(), std::time::Instant::now());
             self.socket.write_all(part).await?;
             clipboard.queue().wrote(length, start.elapsed());
@@ -959,23 +1001,57 @@ impl Session {
             .is_some_and(|c| c.queue().part().is_some())
     }
 
-    pub async fn resize(&mut self, width: u32, height: u32) -> Result<bool> {
-        self.resize_scaled(width, height, None).await
-    }
-
-    /// `scale` in percent, for servers that enlarge their desktop themselves.
-    pub async fn resize_scaled(
-        &mut self,
-        width: u32,
-        height: u32,
-        scale: Option<u32>,
-    ) -> Result<bool> {
-        let Some(batch) = self.stage.prepare_resize(width, height, scale, None) else {
+    /// The phone's way: a size enlarged by `scale` percent, for servers that
+    /// enlarge their desktop themselves. False: too early, try again.
+    pub async fn resize_scaled(&mut self, width: u32, height: u32, scale: u32) -> Result<bool> {
+        let Some(batch) = self.stage.prepare_resize(width, height, Some(scale), None) else {
             return Ok(false);
         };
         self.send_channel(batch?).await?;
         self.late.take();
         Ok(true)
+    }
+
+    /// How many monitors its desktop may have, 0 if the server has not said.
+    pub fn monitors(&self) -> u32 {
+        let told = self.stage.display_control_capabilities();
+        told.map_or(0, |told| told.max_num_monitors())
+    }
+
+    /// False: too early, try again.
+    pub async fn resize(&mut self, want: &Want) -> Result<bool> {
+        let batch = match want {
+            Want::Size(width, height) => self.stage.prepare_resize(*width, *height, None, None),
+            Want::Monitors(places) => {
+                let layout = monitors::layout(places)?;
+                match self.stage.prepare_monitor_layout(&layout) {
+                    // More pixels than this server takes. Its desktop stays.
+                    Some(Err(_)) => return Ok(true),
+                    batch => batch,
+                }
+            }
+        };
+        let Some(batch) = batch else {
+            return Ok(false);
+        };
+        self.send_channel(batch?).await?;
+        self.late.take();
+        Ok(true)
+    }
+
+    /// Write the picture cache to the disk, if it is to be kept. Nothing can
+    /// be drawn after that.
+    pub fn keep_pictures(&mut self) {
+        let channels = self
+            .stage
+            .get_svc_processor_mut::<ironrdp_dvc::DrdynvcClient>();
+        if let Some(channels) = channels
+            && let Some(id) = channels
+                .get_dvc::<GraphicsPipelineClient>()
+                .map(|graphics| graphics.channel_id())
+        {
+            channels.close_channel(id);
+        }
     }
 
     pub async fn close(&mut self) -> Result<()> {
@@ -1045,6 +1121,7 @@ mod tests {
             udp: true,
             clipboard: false,
             sound: false,
+            pictures: false,
         };
         let list = Store::load(store.path().into());
         let (result, (_, sent)) = tokio::join!(

@@ -152,6 +152,11 @@ impl Phone {
         true
     }
 
+    /// A file is on its way here.
+    pub fn saving(&self) -> bool {
+        self.0.lock().unwrap().download.is_some()
+    }
+
     /// What happened to files since the last call.
     pub fn news(&self) -> Vec<News> {
         let mut state = self.0.lock().unwrap();

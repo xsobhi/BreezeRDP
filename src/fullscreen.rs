@@ -37,9 +37,11 @@ const SLIDE: f32 = 0.15;
 /// The connection bar. Positions are window pixels.
 pub struct Bar {
     name: String,
-    notice: Option<(&'static str, Instant)>,
+    notice: Option<(String, Instant)>,
     scale: f32,
-    /// Middle of the bar as a part of the window's width.
+    /// Left, top and width of the monitor with the bar, in the window. None: all of it.
+    room: Option<[usize; 3]>,
+    /// Middle of the bar as a part of that width.
     middle: f32,
     pinned: bool,
     /// From 0, out of sight, to 1.
@@ -72,6 +74,7 @@ struct Look {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Area {
     left: usize,
+    top: usize,
     width: usize,
     height: usize,
     /// Rows in sight.
@@ -84,6 +87,7 @@ impl Bar {
             name,
             notice: None,
             scale: 1.,
+            room: None,
             middle: 0.5,
             pinned: false,
             out: 0.,
@@ -121,17 +125,26 @@ impl Bar {
         self.theirs.clear();
     }
 
-    pub fn tell(&mut self, notice: &'static str, now: Instant) {
+    pub fn tell(&mut self, notice: String, now: Instant) {
         self.notice = Some((notice, now + NOTICE));
         self.stay = Some(now + NOTICE);
     }
 
+    /// The window may have become smaller than what `room` was made for.
+    fn room(&self, window: usize) -> [usize; 3] {
+        self.room
+            .filter(|[left, _, width]| left + width <= window)
+            .unwrap_or([0, 0, window])
+    }
+
     fn area(&self, window: usize) -> Area {
-        let width = ((WIDTH * self.scale) as usize).min(window);
+        let [from, top, room] = self.room(window);
+        let width = ((WIDTH * self.scale) as usize).min(room);
         let height = (HEIGHT * self.scale) as usize;
-        let left = (self.middle * window as f32) as usize;
+        let left = (self.middle * room as f32) as usize;
         Area {
-            left: left.saturating_sub(width / 2).min(window - width),
+            left: from + left.saturating_sub(width / 2).min(room - width),
+            top,
             width,
             height,
             rows: (height as f32 * self.out).round() as usize,
@@ -140,7 +153,7 @@ impl Bar {
 
     fn part(&self, (x, y): (f32, f32), window: usize) -> Option<Part> {
         let area = self.area(window);
-        let x = x - area.left as f32;
+        let (x, y) = (x - area.left as f32, y - area.top as f32);
         if y < 0. || y >= area.rows as f32 || x < 0. || x >= area.width as f32 {
             return None;
         }
@@ -163,18 +176,20 @@ impl Bar {
         now: Instant,
         commands: &mut Vec<Command>,
     ) -> bool {
+        let [left, top, room] = self.room(window).map(|at| at as f32);
         match *event {
             Event::Key(..) => true,
             Event::Move(x, y) => {
-                self.x = x;
+                self.x = x - left;
                 if let Some((Part::Name, grip)) = self.pressed {
-                    let side = (WIDTH * self.scale / 2. / window.max(1) as f32).min(0.5);
-                    self.middle = ((x - grip) / window.max(1) as f32).clamp(side, 1. - side);
+                    let side = (WIDTH * self.scale / 2. / room.max(1.)).min(0.5);
+                    self.middle = ((self.x - grip) / room.max(1.)).clamp(side, 1. - side);
                 }
                 if !self.theirs.is_empty() {
                     return true;
                 }
-                self.edge = (y < 1.).then(|| self.edge.unwrap_or(now));
+                let edge = y < top + 1. && (0. ..room).contains(&self.x);
+                self.edge = edge.then(|| self.edge.unwrap_or(now));
                 self.hover = self.part((x, y), window);
                 if self.hover.is_some() {
                     self.stay = self.stay.max(Some(now + LINGER));
@@ -193,7 +208,7 @@ impl Bar {
                 };
                 self.ours.push(button);
                 if button == MouseButton::Left {
-                    self.pressed = Some((part, self.x - self.middle * window as f32));
+                    self.pressed = Some((part, self.x - self.middle * room));
                 }
                 false
             }
@@ -227,7 +242,7 @@ impl Bar {
             self.edge = None;
             self.hover = None;
         }
-        if self.notice.is_some_and(|(_, until)| now >= until) {
+        if self.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.notice = None;
         }
         if self.edge.is_some_and(|since| now - since >= REST) {
@@ -251,7 +266,8 @@ impl Bar {
             return false;
         };
         self.painted = None;
-        for row in pixels.chunks_exact_mut(window.0).take(old.rows) {
+        let rows = pixels.chunks_exact_mut(window.0);
+        for row in rows.skip(old.top).take(old.rows) {
             // The window may have become smaller.
             let end = (old.left + old.width).min(row.len());
             row[old.left.min(end)..end].fill(0);
@@ -270,6 +286,7 @@ impl Bar {
             size: (area.width, area.height),
             text: self
                 .notice
+                .as_ref()
                 .map_or(&*self.name, |(notice, _)| notice)
                 .to_string(),
             hover: self.hover,
@@ -286,6 +303,7 @@ impl Bar {
         let rows = image.chunks_exact(area.width);
         for (to, from) in pixels
             .chunks_exact_mut(window.0)
+            .skip(area.top)
             .zip(rows.skip(area.height - area.rows))
         {
             to[area.left..area.left + area.width].copy_from_slice(from);
@@ -498,8 +516,10 @@ pub use window::{Screen, place, prepare};
 
 #[cfg(windows)]
 mod window {
-    use super::{Bar, Command, Grab, Shortcuts};
+    use super::{Area, Bar, Command, Grab, Shortcuts};
     use crate::{
+        damage::Part,
+        monitors::{self, Place},
         native::{self, WINDOW},
         viewer::Event,
     };
@@ -628,19 +648,40 @@ mod window {
         /// Style and place of the window while it covers the screen.
         before: Option<(isize, [i32; 11])>,
         hook: Option<Hook>,
+        /// Use all monitors, each with this many pixels on its longer side at most.
+        edge: Option<u32>,
+        /// How many monitors the server takes.
+        allowed: u32,
+        /// As the server should have them, while the window covers all.
+        monitors: Option<Vec<Place>>,
     }
 
     impl Screen {
-        pub fn new(name: String) -> Self {
+        pub fn new(name: String, edge: Option<u32>) -> Self {
             Self {
                 bar: Bar::new(name),
                 keys: Shortcuts::default(),
                 before: None,
                 hook: None,
+                edge,
+                allowed: 0,
+                monitors: None,
             }
         }
 
-        pub fn tell(&mut self, notice: &'static str) {
+        pub fn monitors(&self) -> Option<&[Place]> {
+            self.monitors.as_deref()
+        }
+
+        pub fn allow(&mut self, monitors: u32) {
+            if self.edge.is_some() && self.allowed != monitors {
+                self.allowed = monitors;
+                // Full screen may be on already.
+                native::DISPLAY_CHANGED.set(true);
+            }
+        }
+
+        pub fn tell(&mut self, notice: String) {
             self.bar.tell(notice, Instant::now());
         }
 
@@ -708,11 +749,22 @@ mod window {
             self.before.is_some() && self.bar.lift(pixels, window)
         }
 
-        pub fn paint(&mut self, pixels: &mut [u32], window: (usize, usize)) {
+        /// Returns where the bar is now, if it is in sight.
+        pub fn paint(&mut self, pixels: &mut [u32], window: (usize, usize)) -> Option<Part> {
             // A minimized window has no room for it.
-            if self.before.is_some() && window.0 >= 200 {
-                self.bar.paint(pixels, window);
+            if self.before.is_none() || window.0 < 200 {
+                return None;
             }
+            self.bar.paint(pixels, window);
+            let Area {
+                left,
+                top,
+                width,
+                rows,
+                ..
+            } = self.bar.area(window.0);
+            let bottom = (top + rows).min(window.1);
+            (rows > 0).then_some([left, top, left + width, bottom])
         }
 
         pub fn enter(&mut self, window: &Window) {
@@ -744,7 +796,20 @@ mod window {
 
         fn cover(&mut self, window: &Window) {
             let handle = handle(window);
-            if let Some(([left, top, right, bottom], _)) = monitor(handle) {
+            self.monitors = None;
+            self.bar.room = None;
+            let mut place = monitor(handle).map(|(whole, _)| whole);
+            let here = monitors::here();
+            if let Some(edge) = self.edge
+                && (2..=self.allowed as usize).contains(&here.len())
+                && let Some(there) = monitors::shrunk(&here, edge)
+            {
+                let all = monitors::around(&here);
+                self.monitors = Some(there);
+                self.bar.room = Some([-all[0], -all[1], here[0][2]].map(|at| at as usize));
+                place = Some(all);
+            }
+            if let Some([left, top, right, bottom]) = place {
                 // SAFETY: our own window. SWP_FRAMECHANGED | SWP_NOOWNERZORDER.
                 unsafe { SetWindowPos(handle, 0, left, top, right - left, bottom - top, 0x220) };
             }
@@ -758,6 +823,7 @@ mod window {
                 return false;
             };
             native::FULL.set(false);
+            self.monitors = None;
             let handle = handle(window);
             // SAFETY: our own window, with the values it had. SWP_NOSIZE |
             // SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOOWNERZORDER.
@@ -905,6 +971,37 @@ mod tests {
     }
 
     #[test]
+    fn bar_stays_on_the_main_monitor() {
+        // The main one is the right half, 100 rows down.
+        let mut hand = Hand::new();
+        hand.bar.room = Some([960, 100, 960]);
+        hand.wait(100);
+        let area = hand.bar.area(WINDOW);
+        assert_eq!((area.top, area.left + area.width / 2), (100, 1440));
+        // Its close button is there, and nothing at the same place on the other one.
+        let (x, y) = ((area.left + area.width - 10) as f32, 110.);
+        assert_eq!(hand.click(x - 960., y), [true; 3]);
+        assert!(hand.commands.is_empty());
+        assert_eq!(hand.click(x, y), [false; 3]);
+        assert_eq!(hand.commands.len(), 1);
+        // The edge counts below the top of the main monitor only.
+        hand.does(Event::Move(100., 0.));
+        assert!(hand.bar.edge.is_none());
+        hand.does(Event::Move(1000., 100.));
+        assert!(hand.bar.edge.is_some());
+        // Only the bar's own rows are painted, and cleared again.
+        let mut pixels = vec![7; WINDOW * 200];
+        hand.bar.paint(&mut pixels, (WINDOW, 200));
+        assert!(pixels[..WINDOW * 100].iter().all(|p| *p == 7));
+        assert_ne!(pixels[WINDOW * 105 + 1440], 7);
+        hand.bar.out = 0.;
+        assert!(hand.bar.lift(&mut pixels, (WINDOW, 200)));
+        assert_eq!(pixels[WINDOW * 105 + 1440], 0);
+        // A window that became smaller has the bar in the middle.
+        assert_eq!(hand.bar.area(800).left + area.width / 2, 400);
+    }
+
+    #[test]
     fn bar_hit_areas_and_commands() {
         let mut hand = Hand::new();
         let (left, right) = (730., 1190.);
@@ -1009,7 +1106,7 @@ mod tests {
         // Something to say brings it back too.
         hand.does(Event::Move(960., 300.));
         hand.wait(1000);
-        hand.bar.tell("Too large", hand.now);
+        hand.bar.tell("Too large".into(), hand.now);
         hand.wait(300);
         assert_eq!(hand.rows(), 30);
         hand.wait(9000);

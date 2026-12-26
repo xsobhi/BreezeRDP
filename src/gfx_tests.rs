@@ -1,5 +1,5 @@
 //! The graphics channel and UDP against IronRDP's own server, on loopback.
-use crate::{Profile, auth, client, udp, viewer};
+use crate::{Profile, auth, client, udp};
 use anyhow::{Context, Result, ensure};
 use ironrdp_egfx::{
     pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet, Color, Point},
@@ -278,6 +278,7 @@ pub fn options(port: u16, own: &auth::Identity, udp: bool) -> client::Options {
         udp,
         clipboard: false,
         sound: false,
+        pictures: false,
     }
 }
 
@@ -352,7 +353,7 @@ async fn scenario(line: Line) -> Result<()> {
                     Err(e) => break e,
                 }
             };
-            ensure!(client::lost_udp(&session, &lost), "{lost:#}");
+            ensure!(client::lost_udp(session.over_udp(), &lost), "{lost:#}");
             return Ok(());
         }
         session.close().await

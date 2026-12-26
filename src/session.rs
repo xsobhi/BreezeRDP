@@ -299,7 +299,7 @@ impl Worker {
                     template.udp = udp;
                 }
                 Err(e) => {
-                    let lost_udp = template.udp && lost_udp(&session, &e);
+                    let lost_udp = template.udp && lost_udp(session.over_udp(), &e);
                     if !(lost_udp || interrupted(&e)) || attempts >= 3 {
                         return Err(e);
                     }
@@ -388,15 +388,15 @@ impl Worker {
                     for news in self.phone.news() {
                         self.send(Event::Files(news));
                     }
-                    // A file goes out in small parts: no pause while some wait.
-                    if session.clipboard_waits() {
+                    // Files cross in small parts: no long pause while some are under way.
+                    if session.clipboard_waits() || self.phone.saving() {
                         clipboard.reset_after(Duration::from_millis(2));
                     }
                 }
                 _ = sleep_until(due), if retry.is_some() => {
                     let (w, h, s) = self.size.ok_or_else(|| anyhow!("No size"))?;
                     let (_, tries) = retry.take().unwrap_or((due, 0));
-                    let done = session.resize_scaled(w, h, Some(s.clamp(100, 200))).await?;
+                    let done = session.resize_scaled(w, h, s.clamp(100, 200)).await?;
                     if !done && tries < 20 {
                         retry = Some((Instant::now() + Duration::from_millis(500), tries + 1));
                     }

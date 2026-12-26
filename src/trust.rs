@@ -44,6 +44,16 @@ pub struct Question {
     pub damaged: bool,
 }
 
+/// For what need not follow a person to other computers.
+pub fn local_folder() -> Result<PathBuf> {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(base) if cfg!(windows) && !base.is_empty() => {
+            Ok(PathBuf::from(base).join("BreezeRDP"))
+        }
+        _ => config_file(""),
+    }
+}
+
 pub fn config_file(name: &str) -> Result<PathBuf> {
     let var = |v: &str| std::env::var_os(v).filter(|s| !s.is_empty());
     let home = || var("HOME").map(PathBuf::from);
@@ -72,11 +82,11 @@ pub fn read(path: &Path) -> Result<String> {
 }
 
 /// Replace the file in one step, so a crash leaves the old or the new list.
-pub fn write(path: &Path, text: &str) -> Result<()> {
+pub fn write(path: &Path, text: impl AsRef<[u8]>) -> Result<()> {
     let save = || {
         fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
         let draft = path.with_extension(format!("{}.new", std::process::id()));
-        fs::write(&draft, text)?;
+        fs::write(&draft, &text)?;
         fs::rename(&draft, path)
     };
     save().with_context(|| format!("Cannot save {}", path.display()))

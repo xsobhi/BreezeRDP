@@ -16,14 +16,20 @@ mod files;
 mod late;
 #[cfg(any(target_os = "android", test))]
 mod mediacodec;
+mod monitors;
 mod phone;
+mod pictures;
 mod profile;
 mod session;
 mod sound;
 #[cfg(any(target_os = "android", test))]
 mod speaker;
+mod transfer;
 mod trust;
 mod udp;
+// The viewer's part of it is not used here.
+#[allow(unused_imports)]
+mod vault;
 
 pub use auth::Certificate;
 pub use client::Options;
