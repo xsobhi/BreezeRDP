@@ -43,6 +43,7 @@ use zeroize::{Zeroize, Zeroizing};
 const COMPUTER_PORT: u16 = 3389;
 const SILENT: &str = "Some computers only answer over their own VPN or from networks they know. If another VPN is switched on, it can be the reason: try without it.";
 const SHARED_PORT: u16 = 3390;
+const OUTSIDE_PORT: u16 = 53390;
 
 #[derive(Default)]
 struct Target {
@@ -234,6 +235,9 @@ struct Sharing {
     invitation: String,
     /// The certificate, where a client asks about it.
     pin: String,
+    thumb: String,
+    /// Where the router leads here from, or why it does not.
+    outside: Option<Result<SocketAddr, String>>,
     peer: Option<SocketAddr>,
     traffic: String,
     stopping: bool,
@@ -322,6 +326,11 @@ struct Desktop {
     bind_port: String,
     budget: String,
     control: bool,
+    /// The router leads here, from this port of its own.
+    outside: bool,
+    outside_port: String,
+    /// Percent, on a screen of our own.
+    scale: Option<u16>,
     /// Whoever signs in here uses the name and password of this Mac's user.
     account: bool,
     /// The quality of the desktop shared here.
@@ -374,6 +383,9 @@ impl Default for Desktop {
             bind_port: SHARED_PORT.to_string(),
             budget: String::new(),
             control: cfg!(target_os = "macos"),
+            outside: false,
+            outside_port: OUTSIDE_PORT.to_string(),
+            scale: None,
             account: cfg!(target_os = "macos"),
             profile: Profile::Balanced,
             page: Page::Main,
@@ -716,6 +728,13 @@ impl Desktop {
         );
         let profile = self.profile;
         let allow = self.control;
+        #[cfg(target_os = "macos")]
+        let (outside, scale) = (self.outside()?, self.scale);
+        #[cfg(target_os = "macos")]
+        trust::write(
+            &trust::config_file("scale.txt")?,
+            scale.map(|s| s.to_string()).unwrap_or_default(),
+        )?;
         let secret = std::mem::take(&mut self.secret);
         #[cfg(target_os = "macos")]
         let sign_in = if self.account {
@@ -737,9 +756,16 @@ impl Desktop {
                         .worker_threads(2)
                         .enable_all()
                         .build()?;
-                    rt.block_on(Box::pin(host::serve(
-                        bind, profile, sign_in, allow, limit, lifecycle,
-                    )))
+                    let offer = host::Offer {
+                        profile,
+                        control: allow,
+                        max_kbps: limit,
+                        #[cfg(target_os = "macos")]
+                        outside,
+                        #[cfg(target_os = "macos")]
+                        scale,
+                    };
+                    rt.block_on(Box::pin(host::serve(bind, sign_in, offer, lifecycle)))
                 };
                 let status = match run() {
                     Ok(()) => Status::Stopped,
@@ -753,11 +779,30 @@ impl Desktop {
             worker: Some(worker),
             invitation: String::new(),
             pin: String::new(),
+            thumb: String::new(),
+            outside: None,
             peer: None,
             traffic: String::new(),
             stopping: false,
         });
         Ok(())
+    }
+
+    /// The port for outside, kept for the next start of this window.
+    #[cfg(target_os = "macos")]
+    fn outside(&self) -> Result<Option<u16>> {
+        if !self.account {
+            return Ok(None);
+        }
+        let path = trust::config_file("outside.txt")?;
+        if !self.outside {
+            trust::write(&path, "")?;
+            return Ok(None);
+        }
+        let port = port(&self.outside_port)?;
+        ensure!(port >= 1024, "Choose a port for outside from 1024 up.");
+        trust::write(&path, &port.to_string())?;
+        Ok(Some(port))
     }
 
     fn poll(&mut self) {
@@ -792,11 +837,13 @@ impl Desktop {
             let mut closed = false;
             loop {
                 match active.events.try_recv() {
-                    Ok(Status::Listening(a, pin)) if self.account => {
+                    Ok(Status::Listening(a, pin, thumb)) if self.account => {
                         active.invitation = a.to_string();
-                        active.pin = pin;
+                        (active.pin, active.thumb) = (pin, thumb);
                     }
-                    Ok(Status::Listening(a, pin)) => {
+                    #[cfg(target_os = "macos")]
+                    Ok(Status::Outside(how)) => active.outside = Some(how),
+                    Ok(Status::Listening(a, pin, _)) => {
                         active.invitation = format!(
                             "breezerdp connect {} --port {} --pin {pin}",
                             a.ip(),
@@ -833,7 +880,7 @@ impl Desktop {
             }
             if closed {
                 self.sharing = None;
-                // Never ticked again behind the owner's back.
+                // For the next guest it is asked again. The owner has chosen.
                 self.control &= self.account;
             }
         }
@@ -941,6 +988,17 @@ pub fn run(link: Option<String>) -> Result<()> {
     egui_software_backend::run_app_with_software_backend(settings, |ctx| {
         look::style(&ctx);
         let mut app = Desktop::default();
+        #[cfg(target_os = "macos")]
+        if let Ok(last) = trust::config_file("outside.txt").and_then(|path| trust::read(&path))
+            && let Ok(port) = port(&last)
+        {
+            (app.outside, app.outside_port) = (true, port.to_string());
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(last) = trust::config_file("scale.txt").and_then(|path| trust::read(&path)) {
+            let last = last.trim().parse().ok();
+            app.scale = last.filter(|s| (100..=300).contains(s));
+        }
         match trust::config_file("computers.txt").and_then(|path| load(&path)) {
             Ok((list, aside)) => {
                 if let Some(last) = list.first() {

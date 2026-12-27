@@ -31,6 +31,8 @@ pub struct Identity {
     pub tls: TlsAcceptor,
     pub key: Vec<u8>,
     pub pin: [u8; 32],
+    /// The SHA-1, by which Windows calls certificates.
+    pub thumb: String,
     #[cfg(test)]
     pub leaf: Vec<u8>,
 }
@@ -62,6 +64,8 @@ pub fn kept_identity(cert: Vec<u8>, private: Vec<u8>) -> Result<Identity> {
     let cert = CertificateDer::from(cert);
     let key = public_key(&cert)?;
     let pin = Sha256::digest(&cert).into();
+    let thumb = <sha1::Sha1 as sha1::Digest>::digest(&cert);
+    let thumb = thumb.iter().map(|b| format!("{b:02x}")).collect();
     #[cfg(test)]
     let leaf = cert.to_vec();
     let private = PrivatePkcs8KeyDer::from(private);
@@ -73,6 +77,7 @@ pub fn kept_identity(cert: Vec<u8>, private: Vec<u8>) -> Result<Identity> {
         tls: TlsAcceptor::from(Arc::new(config)),
         key,
         pin,
+        thumb,
         #[cfg(test)]
         leaf,
     })

@@ -2,6 +2,9 @@
 //! rules for programs that must not wait.
 pub mod allow;
 pub mod decode;
+pub mod open;
+pub mod pointer;
+pub mod screen;
 #[cfg(test)]
 mod tests;
 pub mod toolbox;

@@ -6,8 +6,8 @@ const TRIES: u32 = 5;
 const SHUT: Duration = Duration::from_secs(60);
 const SHUT_LONGEST: Duration = Duration::from_secs(900);
 
-/// Counts wrong passwords. All clients count together: through a tunnel they
-/// have one address, and there is only one account to guess.
+/// Counts wrong passwords. Whose tries count together is up to whoever keeps
+/// it: all of them for a password of its own, or those of one visitor.
 #[derive(Default)]
 pub struct Tries {
     wrong: u32,

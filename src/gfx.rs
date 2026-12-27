@@ -260,7 +260,7 @@ impl Drop for Painter {
 /// Where the pixels come from.
 enum Feed {
     #[cfg(target_os = "linux")]
-    View(crate::seat::View, crate::x11::Pointers),
+    View(crate::seat::View, crate::pointers::Pointers),
     Frames(watch::Receiver<Snapshot>),
 }
 
@@ -634,7 +634,8 @@ impl Work {
         #[cfg(target_os = "linux")]
         if let Some(view) = self.display.view(&self.link.wake)? {
             let ctx = &self.ctx;
-            let pointers = crate::x11::Pointers::new(ctx.pointer_cache_size, ctx.max_pointer_size);
+            let pointers =
+                crate::pointers::Pointers::new(ctx.pointer_cache_size, ctx.max_pointer_size);
             return Ok(Feed::View(view, pointers));
         }
         let pace = 1000 / u64::from(self.display.profile.fps());

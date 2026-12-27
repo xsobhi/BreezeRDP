@@ -28,11 +28,13 @@ case "$(uname -s)" in
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>To reach computers on your network, and to ask the router for a port if you choose that.</string>
 </dict>
 </plist>
 EOF
     plutil -lint "$app/Info.plist"
-    codesign --force --sign - "$work/root/Applications/BreezeRDP.app"
+    # With a certificate of its own, macOS keeps the permissions after an update.
+    codesign --force --sign "${BREEZERDP_SIGN:--}" "$work/root/Applications/BreezeRDP.app"
     codesign --verify "$work/root/Applications/BreezeRDP.app"
     pkg="$dest/BreezeRDP-$version-$(uname -m).pkg"
     pkgbuild --root "$work/root" --identifier com.github.xsobhi.breezerdp \

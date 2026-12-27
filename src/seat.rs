@@ -530,7 +530,7 @@ impl View {
     }
 
     /// The pointer shape, if it changed.
-    pub fn pointer(&mut self, known: &mut x11::Pointers) -> Option<DisplayUpdate> {
+    pub fn pointer(&mut self, known: &mut crate::pointers::Pointers) -> Option<DisplayUpdate> {
         match &mut self.shown {
             Shown::Page(_, told) => {
                 (!std::mem::replace(told, true)).then_some(DisplayUpdate::DefaultPointer)

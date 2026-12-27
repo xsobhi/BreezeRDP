@@ -4,12 +4,16 @@ use crate::{
     input::Controller,
 };
 use anyhow::{Result, ensure};
-use std::sync::{atomic::AtomicBool, mpsc};
-use tokio::sync::Notify;
+use std::sync::mpsc;
+use tokio::sync::{Notify, watch as news};
 use zeroize::Zeroizing;
 
 pub enum Status {
-    Listening(SocketAddr, String),
+    /// With the SHA-256 and the SHA-1 of the certificate.
+    Listening(SocketAddr, String, String),
+    /// Where the router leads here from outside, or why it does not.
+    #[cfg(target_os = "macos")]
+    Outside(Result<SocketAddr, String>),
     Connected(SocketAddr),
     Traffic(String),
     Waiting,
@@ -20,8 +24,7 @@ pub enum Status {
 #[derive(Clone, Default)]
 pub struct Control {
     events: Option<mpsc::Sender<Status>>,
-    stopped: Arc<AtomicBool>,
-    wake: Arc<Notify>,
+    stopped: Arc<news::Sender<bool>>,
 }
 
 impl Control {
@@ -33,14 +36,12 @@ impl Control {
     }
 
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.wake.notify_one();
+        self.stopped.send_replace(true);
     }
 
     async fn cancelled(&self) {
-        if !self.stopped.load(Ordering::Acquire) {
-            self.wake.notified().await;
-        }
+        // It ends only together with its sender, which is here.
+        let _ = self.stopped.subscribe().wait_for(|stopped| *stopped).await;
     }
 
     fn send(&self, status: Status) {
@@ -170,6 +171,10 @@ pub async fn connection(
 ) -> Result<()> {
     let peer = stream.peer_addr()?;
     let addr = stream.local_addr()?;
+    // Told when this connection has to make room for another one.
+    let cut = Arc::new(Notify::new());
+    #[cfg(target_os = "macos")]
+    let mut _here = None;
     stream.set_nodelay(true)?;
     #[cfg(unix)]
     watch(&stream)?;
@@ -203,7 +208,8 @@ pub async fn connection(
         })),
         #[cfg(target_os = "macos")]
         SignIn::Account(guard) => {
-            let entry = crate::mac::user::Entry::new(guard, peer.ip());
+            let (entry, here) = crate::mac::user::Entry::new(guard, peer.ip(), &cut);
+            _here = Some(here);
             server.set_credential_validator(Some(Arc::new(entry)));
         }
     }
@@ -214,6 +220,7 @@ pub async fn connection(
     tokio::select! {
         biased;
         _=control.cancelled()=>return Ok(()),
+        _=cut.notified()=>anyhow::bail!("Its place was needed"),
         result=&mut session=>{
             // Closing with something unread would throw away the refusal before
             // the client sees it.
@@ -228,18 +235,15 @@ pub async fn connection(
             #[cfg(target_os = "macos")]
             let _awake = crate::mac::Awake::new();
             control.send(Status::Connected(peer));
+            let _shown = Shown(control);
             let mut last=std::time::Instant::now();
             let mut count=bytes.load(Ordering::Relaxed);
             loop {
-                tokio::select! {
+                use ironrdp_pdu::rdp::server_error_info::{ErrorInfo,ProtocolIndependentCode as Why};
+                let why=tokio::select! {
                     biased;
-                    _=control.cancelled()=>{
-                        use ironrdp_pdu::rdp::server_error_info::{ErrorInfo,ProtocolIndependentCode};
-                        let reason=ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedDisconnectByuser);
-                        let _=probes.send(ironrdp_server::ServerEvent::Disconnect(reason));
-                        let _=tokio::time::timeout(Duration::from_secs(1),&mut session).await;
-                        break;
-                    }
+                    _=control.cancelled()=>Why::RpcInitiatedDisconnectByuser,
+                    _=cut.notified()=>Why::DisconnectedByOtherconnection,
                     result=&mut session=>{result?;break;},
                     _=sleep(Duration::from_secs(1))=>{
                         let _=probes.send(ironrdp_server::ServerEvent::AutoDetectRttRequest);
@@ -254,13 +258,26 @@ pub async fn connection(
                             last=std::time::Instant::now();
                             count=total;
                         }
+                        continue;
                     }
-                }
+                };
+                let _=probes.send(ironrdp_server::ServerEvent::Disconnect(ErrorInfo::ProtocolIndependentCode(why)));
+                let _=tokio::time::timeout(Duration::from_secs(1),&mut session).await;
+                break;
             }
         },
         _=sleep(Duration::from_secs(35))=>anyhow::bail!("Connection timed out before display activation"),
     }
     Ok(())
+}
+
+/// Tells when nobody watches any more.
+struct Shown<'a>(&'a Control);
+
+impl Drop for Shown<'_> {
+    fn drop(&mut self) {
+        self.0.send(Status::Waiting);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -272,14 +289,132 @@ async fn last_words(line: std::net::TcpStream) -> io::Result<()> {
     Ok(())
 }
 
+/// What somebody who signs in gets.
+#[derive(Clone, Copy)]
+pub struct Offer {
+    pub profile: Profile,
+    /// Mouse and keyboard as well.
+    pub control: bool,
+    pub max_kbps: Option<u32>,
+    /// The router leads here from this port of its own.
+    #[cfg(target_os = "macos")]
+    pub outside: Option<u16>,
+    /// A screen of our own, larger by this many percent.
+    #[cfg(target_os = "macos")]
+    pub scale: Option<u16>,
+}
+
+impl Offer {
+    // Each connection owns a fresh input device, capture receiver and framebuffer.
+    // Dropping the server also releases held keys on an abrupt disconnect.
+    async fn show(
+        self,
+        stream: TcpStream,
+        identity: &auth::Identity,
+        sign_in: SignIn,
+        source: Source,
+        lifecycle: &Control,
+    ) -> Result<()> {
+        let size = match &source {
+            #[cfg(test)]
+            Source::Test(_, (width, height)) => ironrdp_server::DesktopSize {
+                width: *width,
+                height: *height,
+            },
+            _ => capture::dimensions(self.profile)?,
+        };
+        let layout = crate::layout::Layout::new(size);
+        let input = Controller::new(self.control, layout.clone())?;
+        let display = Display {
+            layout,
+            max_kbps: self.max_kbps,
+            profile: self.profile,
+            source,
+            bytes: Arc::default(),
+            metrics: Arc::default(),
+            started: Arc::default(),
+            refresh: Arc::default(),
+            graphics: Default::default(),
+        };
+        Box::pin(connection(
+            stream, identity, sign_in, input, display, lifecycle,
+        ))
+        .await
+    }
+}
+
+/// None when sharing stops.
+async fn accept(listener: &TcpListener, lifecycle: &Control) -> Option<(TcpStream, SocketAddr)> {
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            _ = lifecycle.cancelled() => return None,
+            incoming = listener.accept() => incoming,
+        };
+        match incoming {
+            Ok((stream, peer)) => {
+                #[cfg(target_os = "macos")]
+                if !crate::mac::allow::admitted(peer.ip()) {
+                    eprintln!("Hung up on {peer}, which is not in allowed.txt");
+                    continue;
+                }
+                return Some((stream, peer));
+            }
+            // It was gone before its turn, or there are too many files open.
+            Err(e) => {
+                eprintln!("A connection failed: {e}");
+                sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+/// Everybody signs in on their own, so nobody waits for somebody who does not.
+/// Whoever is through takes the place of the one before.
+#[cfg(target_os = "macos")]
+pub async fn everybody(
+    listener: &TcpListener,
+    identity: Arc<auth::Identity>,
+    guard: Arc<crate::mac::user::Guard>,
+    offer: Offer,
+    source: Source,
+    lifecycle: &Control,
+) {
+    let door = async {
+        let mut visitors = tokio::task::JoinSet::new();
+        while let Some((stream, peer)) = accept(listener, lifecycle).await {
+            while visitors.try_join_next().is_some() {}
+            if guard.closed(peer.ip()) {
+                eprintln!("Hung up on {peer}, too many wrong passwords");
+                continue;
+            }
+            let (identity, guard) = (identity.clone(), guard.clone());
+            let (source, lifecycle) = (source.clone(), lifecycle.clone());
+            visitors.spawn_local(async move {
+                let sign_in = SignIn::Account(guard);
+                let end = offer
+                    .show(stream, &identity, sign_in, source, &lifecycle)
+                    .await;
+                let why = end.err().map(|e| format!(": {e:#}")).unwrap_or_default();
+                eprintln!("{peer} left{why}");
+            });
+        }
+        // They stop by themselves, and whoever is connected is told so.
+        let goodbye = async { while visitors.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(Duration::from_secs(3), goodbye).await;
+    };
+    tokio::task::LocalSet::new().run_until(door).await;
+}
+
 pub async fn serve(
     bind: SocketAddr,
-    profile: Profile,
     sign_in: SignIn,
-    control: bool,
-    max_kbps: Option<u32>,
+    offer: Offer,
     lifecycle: Control,
 ) -> Result<()> {
+    let Offer {
+        profile, control, ..
+    } = offer;
     ensure!(
         local_address(bind.ip()),
         "Choose a private LAN, VPN or loopback address."
@@ -292,13 +427,22 @@ pub async fn serve(
         #[cfg(target_os = "macos")]
         SignIn::Account(_) => {}
     }
+    #[cfg(target_os = "macos")]
+    ensure!(
+        offer.outside.is_none() || matches!(sign_in, SignIn::Account(_)),
+        "The router opens a port only for signing in with the password of this Mac."
+    );
+    // Before anything asks about screens: without a window, this process would
+    // not hear of a new one.
+    #[cfg(target_os = "macos")]
+    let _screen = offer.scale.map(crate::mac::screen::Own::open).transpose()?;
     let size = capture::dimensions(profile)?;
     // macOS asks for this permission now, not when somebody is waiting.
     #[cfg(target_os = "macos")]
     if control {
         use anyhow::Context as _;
         Controller::new(true, crate::layout::Layout::new(size)).context(
-            "Allow BreezeRDP under System Settings, Privacy & Security, Accessibility, and start sharing again",
+            "Allow BreezeRDP under System Settings, Privacy & Security, Accessibility (macOS 27: Device Control and Data Access), and start sharing again",
         )?;
     }
     let identity = match &sign_in {
@@ -308,7 +452,8 @@ pub async fn serve(
     };
     let listener = TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
-    lifecycle.send(Status::Listening(addr, auth::format_pin(&identity.pin)));
+    let (pin, thumb) = (auth::format_pin(&identity.pin), identity.thumb.clone());
+    lifecycle.send(Status::Listening(addr, pin, thumb));
     let mode = if control {
         "VIEW AND CONTROL"
     } else {
@@ -329,64 +474,60 @@ pub async fn serve(
         SignIn::Account(guard) => {
             println!("BreezeRDP   {mode}   {addr}   user {}", guard.user);
             println!(
-                "Sign in with that user's password on this Mac. Certificate {}",
-                auth::format_pin(&identity.pin)
+                "Sign in with that user's password on this Mac. Certificate {} (Windows shows its SHA-1, {})",
+                auth::format_pin(&identity.pin),
+                identity.thumb
             );
             println!("Press Ctrl+C here to stop.");
         }
     }
     let run = async {
-        loop {
-            let (stream, peer) = tokio::select! {
-                biased;
-                _=lifecycle.cancelled()=>return Ok(()),
-                incoming=listener.accept()=>match incoming {
-                    Ok(visitor)=>visitor,
-                    // Someone who hung up while waiting must not end the sharing.
-                    Err(e)=>{
-                        eprintln!("A visitor was lost: {e}");
-                        sleep(Duration::from_millis(200)).await;
-                        continue;
-                    }
-                },
-            };
+        match sign_in {
             #[cfg(target_os = "macos")]
-            if !crate::mac::allow::admitted(peer.ip()) {
-                eprintln!("Hung up on {peer}, which is not in allowed.txt");
-                continue;
+            SignIn::Account(guard) => {
+                let router = async {
+                    if let Some(port) = offer.outside {
+                        crate::mac::open::keep(port, addr, |how| {
+                            match &how {
+                                Ok(at) => println!("From outside at {at}"),
+                                Err(e) => eprintln!("Not open from outside: {e}"),
+                            }
+                            lifecycle.send(Status::Outside(how));
+                        })
+                        .await;
+                    }
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    () = everybody(&listener, Arc::new(identity), guard, offer, Source::Desktop, &lifecycle) => {}
+                    () = router => {}
+                }
+                drop(listener);
+                if let Some(port) = offer.outside
+                    && let Err(e) = crate::mac::open::close(port, addr).await
+                {
+                    eprintln!("The router forgets port {port} within the hour: {e:#}");
+                }
             }
-            eprintln!("Connection request from {peer}");
-            let layout = crate::layout::Layout::new(size);
-            let input = Controller::new(control, layout.clone())?;
-            let display = Display {
-                layout,
-                max_kbps,
-                profile,
-                source: Source::Desktop,
-                bytes: Arc::default(),
-                metrics: Arc::default(),
-                started: Arc::default(),
-                refresh: Arc::default(),
-                graphics: Default::default(),
-            };
-            // Each connection owns a fresh input device, capture receiver and framebuffer.
-            // Dropping the server also releases held keys on an abrupt disconnect.
-            if let Err(e) = Box::pin(connection(
-                stream,
-                &identity,
-                sign_in.clone(),
-                input,
-                display,
-                &lifecycle,
-            ))
-            .await
-            {
-                eprintln!("Connection ended: {e}");
+            sign_in => {
+                while let Some((stream, peer)) = accept(&listener, &lifecycle).await {
+                    eprintln!("Connection request from {peer}");
+                    let end = offer.show(
+                        stream,
+                        &identity,
+                        sign_in.clone(),
+                        Source::Desktop,
+                        &lifecycle,
+                    );
+                    if let Err(e) = end.await {
+                        eprintln!("Connection ended: {e}");
+                    }
+                    eprintln!("Disconnected. Waiting for the next viewer.");
+                    tokio::select! { _=lifecycle.cancelled()=>break, _=sleep(Duration::from_secs(1))=>{} }
+                }
             }
-            eprintln!("Disconnected. Waiting for the next viewer.");
-            lifecycle.send(Status::Waiting);
-            tokio::select! { _=lifecycle.cancelled()=>return Ok(()), _=sleep(Duration::from_secs(1))=>{} }
         }
+        Ok(())
     };
     let mut run = Box::pin(run);
     if lifecycle.events.is_some() {

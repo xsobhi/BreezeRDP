@@ -57,6 +57,8 @@ mod paint;
 mod pasted;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pictures;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod pointers;
 mod scene;
 #[cfg(target_os = "linux")]
 mod seat;
@@ -125,6 +127,24 @@ enum Command {
         #[cfg(target_os = "macos")]
         #[arg(long)]
         system_password: bool,
+        /// Ask the router over UPnP to lead here from this port of its own, such as
+        /// 53390. Who may come in that way is in allowed.txt
+        #[cfg(target_os = "macos")]
+        #[arg(long, value_name = "PORT", requires = "system_password",
+              value_parser = clap::value_parser!(u16).range(1024..))]
+        open_port: Option<u16>,
+        /// Share a sharp screen of its own where everything is larger by this many
+        /// percent. For a Mac without a monitor
+        #[cfg(target_os = "macos")]
+        #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u16).range(100..=300))]
+        scale: Option<u16>,
+    },
+    /// Holds the screen of its own. BreezeRDP starts this itself
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    Screen {
+        #[arg(long, value_parser = clap::value_parser!(u16).range(100..=300))]
+        scale: Option<u16>,
     },
     /// A desktop of its own on this computer that stays when you disconnect
     #[cfg(target_os = "linux")]
@@ -218,11 +238,18 @@ fn main() -> Result<()> {
         return session::run(action);
     }
 
+    #[cfg(target_os = "macos")]
+    if let Command::Screen { scale } = command {
+        return scale.map_or_else(mac::screen::pick, mac::screen::hold);
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     match command {
+        #[cfg(target_os = "macos")]
+        Command::Screen { .. } => unreachable!(),
         Command::Gui { .. } => unreachable!(),
         #[cfg(target_os = "linux")]
         Command::Session(_) => unreachable!(),
@@ -242,6 +269,10 @@ fn main() -> Result<()> {
             profile,
             #[cfg(target_os = "macos")]
             system_password,
+            #[cfg(target_os = "macos")]
+            open_port,
+            #[cfg(target_os = "macos")]
+            scale,
         } => {
             ensure!(
                 host::local_address(bind.ip()),
@@ -265,14 +296,17 @@ fn main() -> Result<()> {
             };
             #[cfg(not(target_os = "macos"))]
             let sign_in = ask()?;
-            rt.block_on(Box::pin(host::serve(
-                bind,
+            let offer = host::Offer {
                 profile,
-                sign_in,
                 control,
                 max_kbps,
-                host::Control::default(),
-            )))
+                #[cfg(target_os = "macos")]
+                outside: open_port,
+                #[cfg(target_os = "macos")]
+                scale,
+            };
+            let lifecycle = host::Control::default();
+            rt.block_on(Box::pin(host::serve(bind, sign_in, offer, lifecycle)))
         }
         Command::Connect {
             host,

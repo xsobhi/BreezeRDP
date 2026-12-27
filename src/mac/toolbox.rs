@@ -75,6 +75,7 @@ unsafe extern "C" {
     pub fn CVPixelBufferGetHeight(it: Ref) -> usize;
     pub fn CVPixelBufferGetBaseAddressOfPlane(it: Ref, plane: usize) -> *mut u8;
     pub fn CVPixelBufferGetBytesPerRowOfPlane(it: Ref, plane: usize) -> usize;
+    pub fn CVPixelBufferGetHeightOfPlane(it: Ref, plane: usize) -> usize;
 }
 
 #[link(name = "CoreMedia", kind = "framework")]

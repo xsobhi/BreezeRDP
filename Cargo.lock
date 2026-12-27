@@ -624,6 +624,7 @@ dependencies = [
  "minifb",
  "n0-error",
  "noq-proto",
+ "objc2 0.6.5",
  "qrcode",
  "rand 0.9.5",
  "rcgen",

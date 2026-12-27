@@ -54,15 +54,21 @@ The default bind address is `127.0.0.1:3390`. The app accepts specific loopback,
 
 ## Sharing a Mac
 
-On a Mac, sign-in uses the name and password of the Mac user who runs BreezeRDP. Choose **Share this computer**: the address on your network, port 3390 and mouse and keyboard control are filled in. **Start sharing** asks macOS for Screen Recording and Accessibility the first time. Allow BreezeRDP under **System Settings**, **Privacy & Security**, and start sharing again. On the other computer enter the shown address, your Mac user name and your Mac password. Remote Desktop Connection of Windows can connect as well.
+On a Mac, sign-in uses the name and password of the Mac user who runs BreezeRDP. Choose **Share this computer**: the address on your network, port 3390 and mouse and keyboard control are filled in. **Start sharing** asks macOS for Screen Recording and Accessibility the first time. Allow BreezeRDP under **System Settings**, **Privacy & Security**, and start sharing again. macOS 27 calls Accessibility **Device Control and Data Access** there. After an update without an Apple certificate, remove BreezeRDP from both lists with **−** first, because the old entry stays switched on without effect. On the other computer enter the shown address, your Mac user name and your Mac password. Remote Desktop Connection of Windows can connect as well.
 
 ```sh
 /Applications/BreezeRDP.app/Contents/MacOS/breezerdp host --bind 192.168.1.25:3390 --control --system-password
 ```
 
-- The password goes to the Mac inside TLS, macOS checks it, and nothing of it is stored. NLA cannot do that, so clients that insist on NLA cannot sign in. The certificate stays the same: compare its fingerprint when a client first asks, because whoever you accept there gets this password.
-- After five wrong passwords in a row, sign-in closes for that address for a minute, then for longer each time.
+- The password goes to the Mac inside TLS, macOS checks it, and nothing of it is stored. NLA cannot do that, so clients that insist on NLA cannot sign in. The certificate stays the same: compare its fingerprint when a client first asks (Windows shows the SHA-1 thumbprint under **View certificate**, **Details**), because whoever you accept there gets this password.
+- After five wrong passwords in a row, sign-in closes for that address for a minute, then for longer each time. Addresses from which nobody has signed in yet share one check at a time, so many of them guess no faster than one.
+- Everybody signs in separately, so nobody has to wait for a connection that says nothing. Whoever signs in takes the place of the one before.
 - Only your own network gets that far. To come in from outside through a port of the router, list your addresses in `~/Library/Application Support/BreezeRDP/allowed.txt`, one address or range such as `203.0.113.0/24` on each line. `!` in front refuses one. Everybody else is hung up on before sign-in begins. If the router puts its own address in place of the visitor's, refuse the router (`!192.168.1.1`), or everybody would count as your network. Never forward the port without such a list.
+- **Open a port at the router, for outside** asks the router over UPnP to lead a port of its own, 53390 unless you change it, to this Mac. The window then shows the address for outside. The port is asked for again while you share, closes when you stop, and is forgotten by the router within the hour after a crash. Without UPnP add the port in the router yourself. On the command line it is `--open-port 53390`.
+- From outside the password needs 8 characters or more, unless you put a file named `short-password-outside.txt` next to `allowed.txt`, which is not a good idea for long. It is the only thing in the way of whoever comes from an address in `allowed.txt`, so take a long one. A second step with a code exists only for [Linux](#a-linux-desktop-that-stays).
+- If a relay or router makes everybody look like one address, their wrong passwords count together and can close sign-in for you as well. Do not put such a relay in front of it.
+- **Scale** gives a Mac without a monitor a screen of its own while you share, where everything is larger by 25 to 100 percent and stays sharp. On the command line it is `--scale 150`. It uses a part of macOS that Apple does not document, so another version may not have it. With a monitor choose the size in **System Settings**, **Displays**.
+- The other device draws the pointer in its present shape. Apps on phones show it only when they work as a mouse, not when they pass on touches.
 - Untick **Sign in as … with this Mac's password**, or leave out `--system-password`, for a temporary password and an invitation as on other systems.
 - The Mac has to be signed in and unlocked. The display stays on while somebody is connected. Sharing ends with the window and does not start by itself.
 - Video is made and shown by the media engine of the Mac (VideoToolbox, H.264).

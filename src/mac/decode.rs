@@ -52,7 +52,21 @@ pub struct Decoder {
     /// its pictures.
     stream: Vec<u8>,
     pictures: Vec<Vec<u8>>,
+    /// They are not those of the session.
+    fresh: bool,
     session: Option<Session>,
+}
+
+/// The number that settings for pictures have, by which new ones replace old.
+fn number_of(unit: &[u8]) -> Option<u32> {
+    let mut bits = [0; 8];
+    let start = unit.get(1..)?;
+    let len = start.len().min(8);
+    bits[..len].copy_from_slice(&start[..len]);
+    let bits = u64::from_be_bytes(bits);
+    let zeros = bits.leading_zeros();
+    // At most 255.
+    (zeros <= 8).then(|| (bits << zeros >> (63 - zeros)) as u32 - 1)
 }
 
 fn wrong(what: &str, status: i32) -> DecoderError {
@@ -102,7 +116,9 @@ impl Decoder {
     }
 
     /// A session for the settings there are now.
+    /// If they do not work, no old session may take what follows.
     fn prepare(&mut self) -> DecoderResult<&Session> {
+        let old = self.session.take();
         if self.stream.is_empty() || self.pictures.is_empty() {
             return Err(DecoderError::msg("a picture before the settings"));
         }
@@ -127,11 +143,11 @@ impl Decoder {
             // SAFETY: both are alive.
             unsafe { CMFormatDescriptionEqual(s.format.get(), format.get()) != 0 }
         };
-        if !self.session.as_ref().is_some_and(same) {
-            self.session = None;
-            self.session = Some(Session::new(format)?);
-        }
-        Ok(self.session.as_ref().expect("just made"))
+        let session = match old.filter(same) {
+            Some(session) => session,
+            None => Session::new(format)?,
+        };
+        Ok(self.session.insert(session))
     }
 }
 
@@ -240,12 +256,19 @@ impl Session {
             check("a locked picture", CVPixelBufferLockBaseAddress(it, READ))?;
             let (w, h) = (CVPixelBufferGetWidth(it), CVPixelBufferGetHeight(it));
             let (half, rows) = (w.div_ceil(2), h.div_ceil(2));
-            let plane = |n, rows| {
+            let plane = |n, wide, rows| {
                 let step = CVPixelBufferGetBytesPerRowOfPlane(it, n);
                 let at = CVPixelBufferGetBaseAddressOfPlane(it, n);
-                (std::slice::from_raw_parts(at, step * rows), step)
+                let there = CVPixelBufferGetHeightOfPlane(it, n);
+                let fits = !at.is_null() && step >= wide && wide > 0 && there >= rows;
+                fits.then(|| (std::slice::from_raw_parts(at, step * rows), step))
             };
-            let ((luma, wide), (chroma, step)) = (plane(0, h), plane(1, rows));
+            let (Some((luma, wide)), Some((chroma, step))) =
+                (plane(0, w, h), plane(1, half * 2, rows))
+            else {
+                CVPixelBufferUnlockBaseAddress(it, READ);
+                return Err(DecoderError::msg("a picture without its planes"));
+            };
             let y = luma.chunks(wide).flat_map(|r| &r[..w]).copied().collect();
             let (mut u, mut v) = (vec![0; half * rows], vec![0; half * rows]);
             let lines = u.chunks_mut(half).zip(v.chunks_mut(half));
@@ -268,20 +291,17 @@ impl H264Decoder for Decoder {
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
         let mut parts = Vec::with_capacity(data.len() + 16);
-        let mut fresh = self.session.is_none();
         for unit in units(data) {
             match unit[0] & 31 {
                 7 if self.stream != unit => {
-                    (self.stream, fresh) = (unit.to_vec(), true);
+                    (self.stream, self.fresh) = (unit.to_vec(), true);
                     self.pictures.clear();
                 }
                 8 if !self.pictures.iter().any(|p| p == unit) => {
-                    // More than a stream can have means that they changed.
-                    if self.pictures.len() >= 16 {
-                        self.pictures.clear();
-                    }
+                    let number = number_of(unit);
+                    self.pictures.retain(|p| number_of(p) != number);
                     self.pictures.push(unit.to_vec());
-                    fresh = true;
+                    self.fresh = true;
                 }
                 1..=5 => {
                     parts.extend((unit.len() as u32).to_be_bytes());
@@ -293,8 +313,9 @@ impl H264Decoder for Decoder {
         if parts.is_empty() {
             return Err(DecoderError::msg("no picture in the data"));
         }
-        if fresh {
+        if self.fresh || self.session.is_none() {
             self.prepare()?;
+            self.fresh = false;
         }
         let session = self.session.as_ref().expect("prepared");
         match session.show(&parts) {
@@ -316,6 +337,18 @@ impl H264Decoder for Decoder {
     fn reset(&mut self) {
         *self = Self::default();
     }
+}
+
+#[test]
+fn new_settings_replace_those_with_their_number() {
+    // 1 is 0, 010 is 1, 011 is 2, 00100 is 3.
+    let numbers = [0b1000_0000, 0b0100_0000, 0b0110_0000, 0b0010_0000];
+    assert_eq!(
+        numbers.map(|b| number_of(&[8, b])),
+        [Some(0), Some(1), Some(2), Some(3)]
+    );
+    assert_eq!(number_of(&[8, 0, 0b1000_0000, 0]), Some(255));
+    assert_eq!((number_of(&[8]), number_of(&[8, 0, 0])), (None, None));
 }
 
 #[test]

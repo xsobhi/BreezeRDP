@@ -1,8 +1,13 @@
 //! Signing in with the name and password of the Mac user who runs this program.
 //!
 //! NLA needs the password itself on this side. Here the client sends it inside
-//! TLS, macOS checks it, and nothing of it is kept.
-use crate::guests::{Guests, Visitor, home};
+//! TLS, macOS checks it, and nothing of it is kept. Every connection has a
+//! server of its own and leaves the others alone until its password was right.
+use crate::{
+    guests::{Guests, Place, Visitor, home},
+    host::local_address,
+    trust,
+};
 use anyhow::{Context, Result, bail, ensure};
 use ironrdp_server::{
     CredentialDecision, CredentialOrigin, CredentialValidationError, CredentialValidator,
@@ -16,10 +21,17 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::sync::{Mutex as Queue, Notify, oneshot};
 use zeroize::Zeroizing;
 
-/// After a wrong password, before the answer.
-const BRAKE: Duration = Duration::from_millis(500);
+/// After a wrong password from an address nobody signed in from, before the
+/// next check for any such address: from outside, and from the own network.
+/// Many addresses guess no faster than one.
+const BRAKES: [Duration; 2] = [Duration::from_secs(1), Duration::from_millis(250)];
+/// A shorter password opens only from the own network, unless this file is in
+/// the settings folder. It is looked for at each sign-in, so it counts at once.
+const SHORTEST: usize = 8;
+const SHORT_TOO: &str = "short-password-outside.txt";
 /// For macOS to answer.
 const CHECK: Duration = Duration::from_secs(15);
 
@@ -116,27 +128,51 @@ fn check(user: &str, password: &str) -> Result<bool> {
 pub struct Guard {
     pub user: String,
     check: fn(&str, &str) -> Result<bool>,
-    guests: Mutex<Guests>,
+    /// A short password is enough from outside as well.
+    short_too: fn() -> bool,
+    guests: Arc<Mutex<Guests>>,
+    /// One check at a time for strangers from outside, for those from the own
+    /// network, and for addresses that somebody signed in from. A crowd makes
+    /// only its own kind wait.
+    turns: [Queue<()>; 3],
+    /// The connection that has signed in.
+    present: Queue<Option<Session>>,
     salt: [u8; 32],
+}
+
+struct Session {
+    cut: Arc<Notify>,
+    /// Ends when nothing of the session is left.
+    gone: oneshot::Receiver<()>,
 }
 
 impl Guard {
     pub fn new() -> Result<Self> {
-        Ok(Self::with(name()?, check))
+        let short_too = || trust::config_file(SHORT_TOO).is_ok_and(|path| path.exists());
+        Ok(Self::with(name()?, check, short_too))
     }
 
-    fn with(user: String, check: fn(&str, &str) -> Result<bool>) -> Self {
+    fn with(user: String, check: fn(&str, &str) -> Result<bool>, short_too: fn() -> bool) -> Self {
         Self {
             user,
             check,
-            guests: Mutex::default(),
+            short_too,
+            guests: Arc::default(),
+            turns: Default::default(),
+            present: Queue::default(),
             salt: rand::random(),
         }
     }
 
+    /// Too many wrong passwords came from there.
+    pub fn closed(&self, from: IpAddr) -> bool {
+        let from = Visitor::Address(home(from));
+        self.guests.lock().unwrap().closed(from, Instant::now())
+    }
+
     async fn admits(
-        &self,
-        from: Visitor,
+        self: &Arc<Self>,
+        from: IpAddr,
         credentials: &Credentials,
         origin: CredentialOrigin,
     ) -> bool {
@@ -145,6 +181,28 @@ impl Guard {
             eprintln!("Sign-in without a password refused");
             return false;
         }
+        let (guard, credentials) = (self.clone(), credentials.clone());
+        let (tell, answer) = oneshot::channel();
+        // On its own, so that a client that hangs up is counted all the same.
+        tokio::spawn(async move {
+            let near = usize::from(local_address(from.to_canonical()));
+            let visitor = Visitor::Address(home(from));
+            let friend = guard.guests.lock().unwrap().friend(visitor);
+            let _turn = guard.turns[if friend { 2 } else { near }].lock().await;
+            if tell.is_closed() {
+                return;
+            }
+            let tried = guard.tries(visitor, near == 1, &credentials).await;
+            let _ = tell.send(tried == Some(true));
+            if tried == Some(false) && !friend {
+                tokio::time::sleep(BRAKES[near]).await;
+            }
+        });
+        answer.await.unwrap_or(false)
+    }
+
+    /// None if the password was not looked at.
+    async fn tries(&self, from: Visitor, near: bool, credentials: &Credentials) -> Option<bool> {
         let mut hash = Sha256::new_with_prefix(self.salt);
         hash.update(&credentials.username);
         hash.update([0]);
@@ -154,49 +212,84 @@ impl Guard {
             let guests = self.guests.lock().unwrap();
             if guests.closed(from, Instant::now()) {
                 eprintln!("Sign-in from {from} refused, too many wrong passwords");
-                return false;
+                return None;
             }
             if guests.repeats(from, &hash, Instant::now()) {
                 eprintln!("Sign-in from {from} refused, the same wrong password again");
-                return false;
+                return None;
             }
         }
-        let right = credentials.username == self.user && {
-            let password = Zeroizing::new(credentials.password.clone());
-            let (check, user) = (self.check, self.user.clone());
-            let checked = tokio::task::spawn_blocking(move || check(&user, &password));
-            let checked = async { tokio::time::timeout(CHECK, checked).await?? };
-            match checked.await.context("The password could not be checked") {
-                Ok(right) => right,
-                // No answer is not a wrong password.
-                Err(e) => {
-                    eprintln!("{e:#}");
-                    return false;
-                }
+        let password = Zeroizing::new(credentials.password.clone());
+        let (check, user) = (self.check, self.user.clone());
+        let checked = tokio::task::spawn_blocking(move || check(&user, &password));
+        let checked = async { tokio::time::timeout(CHECK, checked).await?? };
+        // A wrong name takes as long as a wrong password.
+        let right = match checked.await.context("The password could not be checked") {
+            Ok(right) => right && credentials.username == self.user,
+            // No answer is not a wrong password.
+            Err(e) => {
+                eprintln!("{e:#}");
+                return None;
             }
         };
-        self.guests
-            .lock()
-            .unwrap()
-            .result(from, hash, right, Instant::now());
-        if !right {
+        // Told apart only here, not to whoever guesses.
+        let short = right
+            && !near
+            && credentials.password.chars().count() < SHORTEST
+            && !(self.short_too)();
+        let right = right && !short;
+        let mut guests = self.guests.lock().unwrap();
+        guests.result(from, hash, right, Instant::now());
+        if short {
+            eprintln!(
+                "Sign-in from {from} refused: from outside the password needs {SHORTEST} characters"
+            );
+        } else if !right {
             eprintln!("Sign-in from {from} failed: wrong name or password");
-            tokio::time::sleep(BRAKE).await;
         }
-        right
+        Some(right)
     }
 }
 
 /// One connection at the door.
 pub struct Entry {
     guard: Arc<Guard>,
-    from: Visitor,
+    from: IpAddr,
+    new: Mutex<Option<Session>>,
+    /// A place among those at the door, given back by whoever signs in.
+    place: Mutex<Option<Place>>,
 }
 
 impl Entry {
-    pub fn new(guard: Arc<Guard>, from: IpAddr) -> Self {
-        let from = Visitor::Address(home(from));
-        Self { guard, from }
+    /// `cut` is told when this connection has to end. What comes back has to be
+    /// dropped last of all, for the next one waits for that.
+    pub fn new(guard: Arc<Guard>, from: IpAddr, cut: &Arc<Notify>) -> (Self, oneshot::Sender<()>) {
+        let (here, gone) = oneshot::channel();
+        let place = Place::take(&guard.guests, Visitor::Address(home(from)), cut.clone());
+        let cut = cut.clone();
+        let new = Mutex::new(Some(Session { cut, gone }));
+        let place = Mutex::new(Some(place));
+        let entry = Self {
+            guard,
+            from,
+            new,
+            place,
+        };
+        (entry, here)
+    }
+
+    /// Take the place of the present session. Only once.
+    async fn enter(&self) -> bool {
+        let mut present = self.guard.present.lock().await;
+        let Some(new) = self.new.lock().unwrap().take() else {
+            return false;
+        };
+        self.place.lock().unwrap().take();
+        if let Some(old) = present.replace(new) {
+            old.cut.notify_one();
+            let _ = old.gone.await;
+        }
+        true
     }
 }
 
@@ -214,7 +307,8 @@ impl CredentialValidator for Entry {
         credentials: &Credentials,
         origin: CredentialOrigin,
     ) -> Result<CredentialDecision, CredentialValidationError> {
-        Ok(if self.guard.admits(self.from, credentials, origin).await {
+        let right = self.guard.admits(self.from, credentials, origin).await;
+        Ok(if right && self.enter().await {
             CredentialDecision::Accept
         } else {
             CredentialDecision::Reject
@@ -226,12 +320,33 @@ impl CredentialValidator for Entry {
 pub mod tests {
     use super::*;
 
-    /// Lets "me" in with "right one".
+    /// Lets "me" in with "right one", and with "short".
     pub fn guard() -> Arc<Guard> {
-        Arc::new(Guard::with("me".into(), |user, password| {
+        guard_with(|| false)
+    }
+
+    fn guard_with(short_too: fn() -> bool) -> Arc<Guard> {
+        let check = |user: &str, password: &str| {
             ensure!(password != "broken", "no answer");
-            Ok(user == "me" && password == "right one")
-        }))
+            Ok(user == "me" && ["right one", "short"].contains(&password))
+        };
+        Arc::new(Guard::with("me".into(), check, short_too))
+    }
+
+    #[tokio::test]
+    async fn the_owner_may_let_short_ones_in() {
+        let credentials = |password: &str| Credentials {
+            username: "me".into(),
+            password: password.into(),
+            domain: None,
+        };
+        let sent = CredentialOrigin::ClientInfo;
+        for (guard, opens) in [(guard(), false), (guard_with(|| true), true)] {
+            let from = [203, 0, 113, 3].into();
+            assert_eq!(guard.admits(from, &credentials("short"), sent).await, opens);
+            let from = [203, 0, 113, 4].into();
+            assert!(!guard.admits(from, &credentials("wrong"), sent).await);
+        }
     }
 
     #[test]
@@ -246,7 +361,7 @@ pub mod tests {
     #[tokio::test]
     async fn only_the_right_password_opens() {
         let guard = guard();
-        let at = |n| Visitor::Address(std::net::Ipv4Addr::new(10, 0, 0, n).into());
+        let at = |n| std::net::Ipv4Addr::new(10, 0, 0, n).into();
         let ask = async |n: u8, user: &str, password: &str, origin| {
             let credentials = Credentials {
                 username: user.into(),
@@ -269,5 +384,36 @@ pub mod tests {
         }
         assert!(!ask(3, "me", "right one", sent).await, "not closed");
         assert!(ask(1, "me", "right one", sent).await, "closed for others");
+    }
+
+    #[tokio::test]
+    async fn a_crowd_outside_guesses_no_faster_than_one() {
+        let guard = guard();
+        let ask = async |address: [u8; 4], password: &str| {
+            let credentials = Credentials {
+                username: "me".into(),
+                password: password.into(),
+                domain: None,
+            };
+            let origin = CredentialOrigin::ClientInfo;
+            guard.admits(address.into(), &credentials, origin).await
+        };
+        let start = Instant::now();
+        assert!(!ask([203, 0, 113, 1], "wrong").await);
+        // The own network does not wait for them.
+        assert!(ask([10, 0, 0, 1], "short").await);
+        assert!(start.elapsed() < BRAKES[0]);
+        assert!(ask([203, 0, 113, 2], "right one").await);
+        assert!(start.elapsed() >= BRAKES[0]);
+        // Too short for outside, and counted there like a wrong one.
+        assert!(!ask([203, 0, 113, 3], "short").await);
+        let start = Instant::now();
+        assert!(ask([203, 0, 113, 2], "right one").await, "a friend");
+        assert!(start.elapsed() < BRAKES[0]);
+        for n in 0..5 {
+            ask([10, 0, 0, 9], &format!("wrong {n}")).await;
+        }
+        assert!(guard.closed([10, 0, 0, 9].into()));
+        assert!(!guard.closed([10, 0, 0, 1].into()));
     }
 }

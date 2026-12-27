@@ -144,3 +144,83 @@ async fn a_wrong_password_shows_nothing() {
     let end = Box::pin(visit("wrong one")).await.unwrap_err();
     assert!(format!("{end:#}").contains("Check the user name and password"));
 }
+
+/// Two people and a connection that says nothing, all at one door.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_silent_block_nobody_and_the_last_to_sign_in_stays() {
+    use tokio::{io::AsyncReadExt, net::TcpStream};
+    let identity = Arc::new(auth::identity().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let (tell, news) = std::sync::mpsc::channel();
+    let control = host::Control::reporting(tell);
+    let offer = host::Offer {
+        profile: Profile::Native,
+        control: false,
+        max_kbps: None,
+        outside: None,
+        scale: None,
+    };
+    let pin = identity.pin;
+    let guard = super::user::tests::guard();
+    let (_frames, rx) = watch::channel(page(3));
+    let source = Source::Test(rx, (W as u16, H as u16));
+    let door = host::everybody(&listener, identity, guard.clone(), offer, source, &control);
+    let visit = async {
+        let mut silent = Vec::new();
+        for _ in 0..12 {
+            silent.push(TcpStream::connect(at).await.unwrap());
+        }
+        let start = Instant::now();
+        let enter = || Box::pin(client::connect(options(at.port(), pin, "right one")));
+        let mut first = enter().await.unwrap();
+        first.read().await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(20), "had to wait");
+        // A wrong password changes nothing for whoever is in.
+        let wrong = Box::pin(client::connect(options(at.port(), pin, "wrong one")));
+        assert!(wrong.await.is_err());
+        // The next one with the right password gets the desktop.
+        let watching = async {
+            loop {
+                match first.read().await {
+                    Ok(outputs) => {
+                        if first.outputs(outputs).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        };
+        let (mut second, ()) = tokio::join!(async { enter().await.unwrap() }, watching);
+        second.read().await.unwrap();
+        // Five wrong ones, and the door does not even open.
+        for n in 0..4 {
+            let wrong = format!("wrong {n}");
+            let end = Box::pin(client::connect(options(at.port(), pin, &wrong))).await;
+            assert!(end.is_err());
+        }
+        // The right one before cleared the count, so one more is needed.
+        let wrong = Box::pin(client::connect(options(at.port(), pin, "wrong 4")));
+        assert!(wrong.await.is_err());
+        assert!(guard.closed(at.ip()));
+        let mut late = TcpStream::connect(at).await.unwrap();
+        let end = timeout(Duration::from_secs(3), late.read(&mut [0; 9])).await;
+        assert!(matches!(end, Ok(Ok(0) | Err(_))), "still asked in");
+        second.read().await.unwrap();
+        control.stop();
+        while let Ok(outputs) = second.read().await {
+            if second.outputs(outputs).await.is_err() {
+                break;
+            }
+        }
+    };
+    let both = async { tokio::join!(door, visit) };
+    timeout(Duration::from_secs(50), both)
+        .await
+        .expect("too slow");
+    let seen: Vec<_> = news.try_iter().collect();
+    let count = |wanted: fn(&host::Status) -> bool| seen.iter().filter(|s| wanted(s)).count();
+    assert_eq!(count(|s| matches!(s, host::Status::Connected(_))), 2);
+    assert_eq!(count(|s| matches!(s, host::Status::Waiting)), 2);
+}

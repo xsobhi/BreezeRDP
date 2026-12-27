@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use crate::pointers::Pointers;
 use crate::{
     Profile,
     delta::Damage,
@@ -70,7 +72,7 @@ impl Stream {
                 .fps(_fps)
                 .channel_capacity(1)
                 .captures_cursor(false)
-                .output_size(xcap::OutputSize::Logical),
+                .output_size(if sharp() { xcap::OutputSize::Native } else { xcap::OutputSize::Logical }),
         ).context("Unable to open the desktop. Unlock the session, keep any outer Remote Desktop session connected and allow screen recording.")?;
         #[cfg(target_os = "linux")]
         let (recorder, frames) = display.video_recorder()?;
@@ -153,9 +155,18 @@ pub fn check() -> Result<()> {
     )
 }
 
+/// Our own screen has four pixels where others have one, and all of them count.
+fn sharp() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::mac::screen::shown();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 pub fn dimensions(profile: Profile) -> Result<DesktopSize> {
     let m = primary()?;
-    let (w, h) = (m.width()?, m.height()?);
+    let more = if sharp() { 2 } else { 1 };
+    let (w, h) = (m.width()? * more, m.height()? * more);
     ensure!(w >= 200 && h >= 200, "Display too small");
     let scale = (profile.width() as f64 / w.max(h) as f64).min(1.0);
     let width = ((w as f64 * scale) as u16) & !3;
@@ -260,7 +271,7 @@ impl Display {
                 let (tx, rx) = watch::channel(Arc::default());
                 let layout = self.layout.clone();
                 let pointers =
-                    crate::x11::Pointers::new(_ctx.pointer_cache_size, _ctx.max_pointer_size);
+                    crate::pointers::Pointers::new(_ctx.pointer_cache_size, _ctx.max_pointer_size);
                 std::thread::Builder::new()
                     .name("capture".into())
                     .spawn(move || {
@@ -271,6 +282,12 @@ impl Display {
                     })?;
                 return Ok(rx);
             }
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(self.source, Source::Desktop) {
+            let out = move || (!_out.is_closed()).then(|| _out.clone());
+            let known = Pointers::new(_ctx.pointer_cache_size, _ctx.max_pointer_size);
+            crate::mac::pointer::follow(out, known, self.layout.clone());
         }
         self.frames(delay)
     }
@@ -305,7 +322,7 @@ fn watch_x11(
     layout: &crate::layout::Layout,
     tx: watch::Sender<Snapshot>,
     delay: &AtomicU64,
-    mut pointers: crate::x11::Pointers,
+    mut pointers: crate::pointers::Pointers,
     out: UnboundedSender<DisplayUpdate>,
 ) -> Result<()> {
     let size = layout.current();
@@ -464,6 +481,13 @@ impl RdpServerDisplay for Display {
             return Ok(Box::new(Updates::new(self.clone(), ctx).map_err(failed)?));
         };
         let (tx, out) = unbounded_channel();
+        #[cfg(target_os = "macos")]
+        if matches!(self.source, Source::Desktop) {
+            // The painter decides when this ends, so it holds the only sender.
+            let out = tx.downgrade();
+            let known = Pointers::new(ctx.pointer_cache_size, ctx.max_pointer_size);
+            crate::mac::pointer::follow(move || out.upgrade(), known, self.layout.clone());
+        }
         let painter = Painter::start(self.clone(), handle, ctx.clone(), tx).map_err(failed)?;
         Ok(Box::new(Pipeline {
             painter: Some(painter),

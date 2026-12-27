@@ -177,6 +177,18 @@ impl Desktop {
         if ready && self.account {
             look::title(ui, "Computer");
             ui.label(Text::new(&active.invitation).monospace());
+            match &active.outside {
+                Some(Ok(at)) => {
+                    look::title(ui, "Computer, from outside");
+                    ui.label(Text::new(at.to_string()).monospace());
+                }
+                Some(Err(e)) => {
+                    let color = ui.visuals().error_fg_color;
+                    ui.label(Text::new(format!("Not open from outside. {e}")).color(color));
+                }
+                None if self.outside => look::note(ui, "Asking the router to open the port…"),
+                None => {}
+            }
             look::title(ui, "User name");
             ui.label(Text::new(own_name()).monospace());
             look::title(ui, "Password");
@@ -185,6 +197,8 @@ impl Desktop {
             if let Ok(pin) = crate::auth::parse_pin(&active.pin) {
                 ui.label(Text::new(trust::readable(&pin)).monospace().size(12.));
             }
+            look::title(ui, "The same for Windows (thumbprint, SHA-1)");
+            ui.label(Text::new(&active.thumb).monospace().size(12.));
             look::note(ui, "The other device asks about it the first time.");
         } else if ready {
             look::title(ui, "Invitation");
@@ -227,10 +241,10 @@ impl Desktop {
         let first = std::mem::take(&mut self.focus);
         if cfg!(target_os = "macos") {
             let text = format!("Sign in as {} with this Mac's password", own_name());
-            let was_account = self.account;
-            look::check(ui, &mut self.account, &text);
-            // A guest with a temporary password only watches, unless told otherwise.
-            self.control &= self.account || !was_account;
+            if look::check(ui, &mut self.account, &text).changed() && !self.account {
+                // A guest gets that only on purpose.
+                self.control = false;
+            }
         }
         let account = self.account;
         for (n, (label, value, hint, secret)) in [
@@ -259,10 +273,47 @@ impl Desktop {
             }
             self.left |= edit.lost_focus();
         }
+        if cfg!(target_os = "macos") && account {
+            look::check(
+                ui,
+                &mut self.outside,
+                "Open a port at the router, for outside",
+            );
+            if self.outside {
+                let port = &mut self.outside_port;
+                let edit = look::row(ui, "Outside:", |ui| {
+                    look::edit(ui, "outside", port, "53390", false)
+                });
+                self.left |= edit.lost_focus();
+                look::note(
+                    ui,
+                    "The router needs UPnP. The port closes when sharing stops. From outside your password needs 8 characters or more.",
+                );
+            }
+        }
         let names = Profile::ALL.map(|p| (p, p.label().to_string()));
         look::row(ui, "Picture:", |ui| {
             look::choose(ui, "quality", &mut self.profile, &names);
         });
+        if cfg!(target_os = "macos") {
+            let mut sizes = vec![(None, "As it is".to_string())];
+            sizes.extend([100, 125, 150, 175, 200].map(|s| (Some(s), format!("{s} %"))));
+            if self
+                .scale
+                .is_some_and(|s| !sizes.iter().any(|(n, _)| *n == Some(s)))
+            {
+                sizes.extend(self.scale.map(|s| (Some(s), format!("{s} %"))));
+            }
+            look::row(ui, "Scale:", |ui| {
+                look::choose(ui, "scale", &mut self.scale, &sizes);
+            });
+            if self.scale.is_some() {
+                look::note(
+                    ui,
+                    "A sharp screen of its own while you share. For a Mac without a monitor.",
+                );
+            }
+        }
         look::check(ui, &mut self.control, "Allow mouse and keyboard control");
         look::note(
             ui,
