@@ -1,11 +1,15 @@
 //! Signing in with the name and password of the Mac user who runs this program.
 //!
-//! NLA needs the password itself on this side. Here the client sends it inside
-//! TLS, macOS checks it, the lock screen gets it, and nothing of it is kept. Every connection has a
-//! server of its own and leaves the others alone until its password was right.
+//! The client sends the password inside TLS, macOS checks it, and the lock
+//! screen gets it. Nothing of it is kept, unless NLA is wanted: see `first`.
+//! Every connection has a server of its own and leaves the others alone until
+//! its password was right.
 use crate::{
     guests::{Guests, Place, Visitor, home},
-    mac::allow,
+    mac::{
+        allow,
+        first::{First, Keep},
+    },
     trust,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -132,6 +136,8 @@ pub struct Guard {
     short_too: fn() -> bool,
     /// What to do with the right password before the desktop is shown.
     unlock: fn(&str),
+    /// For clients that ask for the password before they connect.
+    first: First,
     guests: Arc<Mutex<Guests>>,
     /// One check at a time for strangers from outside, for those from the own
     /// network, and for addresses that somebody signed in from. A crowd makes
@@ -154,14 +160,20 @@ pub fn short_too() -> bool {
 }
 
 impl Guard {
-    pub fn new() -> Result<Self> {
+    pub fn new(nla: bool) -> Result<Self> {
         let mut guard = Self::with(name()?, check, short_too);
+        if nla {
+            guard.first = First::new(&guard.user, Keep::Keychain);
+        } else {
+            First::clean(&guard.user);
+        }
         guard.unlock = super::unlock::unlock;
         Ok(guard)
     }
 
     fn with(user: String, check: fn(&str, &str) -> Result<bool>, short_too: fn() -> bool) -> Self {
         Self {
+            first: First::new(&user, Keep::No),
             user,
             check,
             short_too,
@@ -179,6 +191,24 @@ impl Guard {
         self.guests.lock().unwrap().closed(from, Instant::now())
     }
 
+    /// What NLA needs for a visitor, or None to do without.
+    pub fn offer(&self, from: IpAddr, at: IpAddr) -> Option<Vec<Credentials>> {
+        let from = Visitor::Address(home(from));
+        let friend = self.guests.lock().unwrap().friend(from);
+        let mut names = vec![at.to_canonical().to_string(), "WORKGROUP".into()];
+        names.extend(super::hostname());
+        self.first.offer(from, friend, &names)
+    }
+
+    /// NLA took neither the name nor the password.
+    pub fn refused(&self, from: IpAddr) {
+        let from = Visitor::Address(home(from));
+        eprintln!("Sign-in from {from} failed before the desktop: wrong name or password");
+        self.first.refused(from);
+        let mut guests = self.guests.lock().unwrap();
+        guests.result(from, rand::random(), false, Instant::now());
+    }
+
     async fn admits(
         self: &Arc<Self>,
         from: IpAddr,
@@ -186,7 +216,7 @@ impl Guard {
         origin: CredentialOrigin,
     ) -> bool {
         // Some clients look first and ask for the password then.
-        if origin != CredentialOrigin::ClientInfo || credentials.password.is_empty() {
+        if credentials.password.is_empty() {
             eprintln!("Sign-in without a password refused");
             return false;
         }
@@ -202,6 +232,9 @@ impl Guard {
                 return;
             }
             let tried = guard.tries(visitor, near == 1, &credentials).await;
+            if tried == Some(false) && origin == CredentialOrigin::CredSspDelegated {
+                guard.first.forget();
+            }
             let _ = tell.send(tried == Some(true));
             if tried == Some(false) && !friend {
                 tokio::time::sleep(BRAKES[near]).await;
@@ -234,7 +267,7 @@ impl Guard {
         let checked = async { tokio::time::timeout(CHECK, checked).await?? };
         // A wrong name takes as long as a wrong password.
         let right = match checked.await.context("The password could not be checked") {
-            Ok(right) => right && credentials.username == self.user,
+            Ok(right) => right && credentials.username.eq_ignore_ascii_case(&self.user),
             // No answer is not a wrong password.
             Err(e) => {
                 eprintln!("{e:#}");
@@ -246,6 +279,9 @@ impl Guard {
             && !near
             && credentials.password.chars().count() < SHORTEST
             && !(self.short_too)();
+        if right {
+            self.first.learn(&credentials.password);
+        }
         let right = right && !short;
         let mut guests = self.guests.lock().unwrap();
         guests.result(from, hash, right, Instant::now());
@@ -335,6 +371,13 @@ pub mod tests {
     /// Lets "me" in with "right one", and with "short".
     pub fn guard() -> Arc<Guard> {
         guard_with(|| false)
+    }
+
+    /// Keeps what NLA needs, but not in the keychain.
+    pub fn guard_with_nla() -> Arc<Guard> {
+        let mut guard = Arc::into_inner(guard()).unwrap();
+        guard.first = First::new("me", Keep::Here);
+        Arc::new(guard)
     }
 
     fn guard_with(short_too: fn() -> bool) -> Arc<Guard> {

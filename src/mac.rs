@@ -2,6 +2,7 @@
 //! rules for programs that must not wait.
 pub mod allow;
 pub mod decode;
+pub mod first;
 pub mod open;
 pub mod pointer;
 pub mod screen;
@@ -69,6 +70,19 @@ pub fn scale(pixels: &[u8], from: (usize, usize), to: (usize, usize)) -> Option<
     // SAFETY: both buffers have the size they say, and the first is only read.
     let done = unsafe { vImageScale_ARGB8888(&old, &new, std::ptr::null_mut(), 0) };
     (done == 0).then_some(out)
+}
+
+/// The name of this Mac, as Windows would have it.
+pub fn hostname() -> Option<String> {
+    let mut name = [0_u8; 256];
+    // SAFETY: as long as it says, and one zero stays at the end.
+    let status = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+    let name = std::ffi::CStr::from_bytes_until_nul(&name)
+        .ok()?
+        .to_str()
+        .ok()?;
+    let first = name.split('.').next()?.to_uppercase();
+    (status == 0 && !first.is_empty()).then_some(first)
 }
 
 /// This thread makes what somebody is looking at: fast cores, no naps.

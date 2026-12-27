@@ -58,6 +58,10 @@ fn options(port: u16, pin: [u8; 32], password: &str) -> client::Options {
 }
 
 async fn visit(password: &str) -> Result<()> {
+    visit_at(super::user::tests::guard(), password).await
+}
+
+async fn visit_at(guard: Arc<super::user::Guard>, password: &str) -> Result<()> {
     let identity = auth::identity()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let options = options(listener.local_addr()?.port(), identity.pin, password);
@@ -80,7 +84,7 @@ async fn visit(password: &str) -> Result<()> {
     let control = host::Control::default();
     let serve = async {
         let (tcp, _) = listener.accept().await?;
-        let door = SignIn::Account(super::user::tests::guard());
+        let door = SignIn::Account(guard);
         let input = Controller::new(false, layout)?;
         Box::pin(host::connection(
             tcp, &identity, door, input, display, &control,
@@ -143,6 +147,60 @@ async fn a_mac_user_signs_in_and_sees_a_film() {
 async fn a_wrong_password_shows_nothing() {
     let end = Box::pin(visit("wrong one")).await.unwrap_err();
     assert!(format!("{end:#}").contains("Check the user name and password"));
+}
+
+/// Remote Desktop asks for the password by itself if NLA is offered.
+#[tokio::test(flavor = "multi_thread")]
+async fn nla_from_the_second_sign_in_on() {
+    let guard = super::user::tests::guard_with_nla();
+    let identity = Arc::new(auth::identity().unwrap());
+    let here = std::net::Ipv4Addr::LOCALHOST.into();
+    // One short visit. Says whether NLA was offered, and how it ended.
+    let visit = async |user: &str, domain: Option<&str>, password: &str| {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut options = options(port, identity.pin, password);
+        (options.user, options.domain) = (user.into(), domain.map(Into::into));
+        let offered = guard.offer(here, here).is_some();
+        let (_frames, rx) = watch::channel(page(3));
+        let offer = host::Offer {
+            profile: Profile::Native,
+            control: false,
+            max_kbps: None,
+            outside: None,
+            scale: None,
+        };
+        let control = host::Control::default();
+        let source = Source::Test(rx, (W as u16, H as u16));
+        let door = host::everybody(
+            &listener,
+            identity.clone(),
+            guard.clone(),
+            offer,
+            source,
+            &control,
+        );
+        let view = async {
+            let end = match Box::pin(client::connect(options)).await {
+                Ok(mut session) => session.read().await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            control.stop();
+            end
+        };
+        let both = async { tokio::join!(door, view).1 };
+        let end = timeout(Duration::from_secs(20), both).await.unwrap();
+        (offered, end.is_ok())
+    };
+    assert_eq!(visit("me", None, "right one").await, (false, true));
+    assert_eq!(visit("me", None, "right one").await, (true, true));
+    assert_eq!(
+        visit("ME", Some("127.0.0.1"), "right one").await,
+        (true, true)
+    );
+    // Refused, and the next one goes the way that needs no hash.
+    assert_eq!(visit("me", None, "wrong one").await, (true, false));
+    assert_eq!(visit("me", None, "right one").await, (false, true));
 }
 
 /// Two people and a connection that says nothing, all at one door.

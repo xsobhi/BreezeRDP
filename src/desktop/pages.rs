@@ -276,6 +276,17 @@ impl Desktop {
         if cfg!(target_os = "macos") && account {
             look::check(
                 ui,
+                &mut self.nla,
+                "Let Remote Desktop ask for the password first",
+            );
+            if self.nla {
+                look::note(
+                    ui,
+                    "From the second sign-in on. Until you switch it off, a hash of your password stays in the keychain of this Mac.",
+                );
+            }
+            look::check(
+                ui,
                 &mut self.outside,
                 "Open a port at the router, for outside",
             );

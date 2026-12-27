@@ -127,6 +127,11 @@ enum Command {
         #[cfg(target_os = "macos")]
         #[arg(long)]
         system_password: bool,
+        /// Let Remote Desktop ask for the password before it connects (NLA). Keeps a
+        /// hash of the password in the keychain from the first sign-in on
+        #[cfg(target_os = "macos")]
+        #[arg(long, requires = "system_password")]
+        nla: bool,
         /// Ask the router over UPnP to lead here from this port of its own, such as
         /// 53390. Who may come in that way is in allowed.txt
         #[cfg(target_os = "macos")]
@@ -270,6 +275,8 @@ fn main() -> Result<()> {
             #[cfg(target_os = "macos")]
             system_password,
             #[cfg(target_os = "macos")]
+            nla,
+            #[cfg(target_os = "macos")]
             open_port,
             #[cfg(target_os = "macos")]
             scale,
@@ -290,7 +297,7 @@ fn main() -> Result<()> {
             };
             #[cfg(target_os = "macos")]
             let sign_in = if system_password {
-                host::SignIn::account()?
+                host::SignIn::account(nla)?
             } else {
                 ask()?
             };

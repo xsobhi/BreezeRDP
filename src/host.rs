@@ -97,8 +97,9 @@ impl From<String> for SignIn {
 
 #[cfg(target_os = "macos")]
 impl SignIn {
-    pub fn account() -> Result<Self> {
-        Ok(Self::Account(Arc::new(crate::mac::user::Guard::new()?)))
+    /// With NLA, Remote Desktop asks for the password before it connects.
+    pub fn account(nla: bool) -> Result<Self> {
+        Ok(Self::Account(Arc::new(crate::mac::user::Guard::new(nla)?)))
     }
 }
 
@@ -190,7 +191,18 @@ pub async fn connection(
     let graphics = Box::new(display.graphics.clone());
     let socket = Meter(stream, display.bytes.clone());
     let server = RdpServer::builder().with_addr(addr);
+    #[cfg(target_os = "macos")]
+    let first = match &sign_in {
+        SignIn::Account(guard) => guard
+            .offer(peer.ip(), addr.ip())
+            .map(|known| (guard.clone(), known)),
+        SignIn::Password(_) => None,
+    };
     let server = match sign_in {
+        #[cfg(target_os = "macos")]
+        SignIn::Account(_) if first.is_some() => {
+            server.with_hybrid(identity.tls.clone(), identity.key.clone())
+        }
         SignIn::Password(_) => server.with_hybrid(identity.tls.clone(), identity.key.clone()),
         #[cfg(target_os = "macos")]
         SignIn::Account(_) => server.with_tls(identity.tls.clone()),
@@ -213,6 +225,11 @@ pub async fn connection(
             server.set_credential_validator(Some(Arc::new(entry)));
         }
     }
+    #[cfg(target_os = "macos")]
+    let first = first.map(|(guard, known)| {
+        server.set_credential_list(known);
+        guard
+    });
     server.set_connection_local_addr(Some(addr));
     server.enable_autodetect();
     let probes = server.event_sender().clone();
@@ -222,6 +239,10 @@ pub async fn connection(
         _=control.cancelled()=>return Ok(()),
         _=cut.notified()=>anyhow::bail!("Its place was needed"),
         result=&mut session=>{
+            #[cfg(target_os = "macos")]
+            if let (Err(e), Some(guard)) = (&result, first) && refused(e) {
+                guard.refused(peer.ip());
+            }
             // Closing with something unread would throw away the refusal before
             // the client sees it.
             #[cfg(target_os = "macos")]
@@ -285,6 +306,25 @@ async fn last_words(line: std::net::TcpStream) -> io::Result<()> {
     line.shutdown().await?;
     while line.read(&mut [0; 4096]).await? > 0 {}
     Ok(())
+}
+
+/// NLA said no to a name or a password. Somebody who only looked and left, as
+/// Remote Desktop does before it asks, is something else.
+#[cfg(target_os = "macos")]
+fn refused(error: &(dyn std::error::Error + 'static)) -> bool {
+    use ironrdp_connector::{
+        ConnectorError, ConnectorErrorKind,
+        sspi::{Error, ErrorKind},
+    };
+    let no = |e: &Error| {
+        use ErrorKind::{LogonDenied, MessageAltered, NoCredentials};
+        matches!(e.error_type, LogonDenied | MessageAltered | NoCredentials)
+    };
+    std::iter::successors(Some(error), |e| e.source()).any(|e| {
+        let connector = e.downcast_ref::<ConnectorError>().map(|e| e.kind());
+        matches!(connector, Some(ConnectorErrorKind::Credssp(e)) if no(e))
+            || e.downcast_ref::<Error>().is_some_and(no)
+    })
 }
 
 /// What somebody who signs in gets.

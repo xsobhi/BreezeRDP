@@ -1,0 +1,228 @@
+//! Remote Desktop asks for the name and the password before it connects, if the
+//! computer checks them with NLA. That needs a hash of the password here. macOS
+//! gives none away, so it is made when somebody signs in, and kept in the
+//! keychain. macOS still has the last word on every password.
+use super::toolbox::{Owned, Ref, dictionary, text, yes_no};
+use crate::guests::Visitor;
+use ironrdp_server::Credentials;
+use md4::{Digest, Md4};
+use std::{
+    collections::HashMap,
+    ptr::null,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+/// After a refusal the next try from there goes without NLA. The password may
+/// be new, or the name came in a form that NLA does not take.
+const PAUSE: Duration = Duration::from_secs(300);
+/// So many refusals in that time, and strangers do without it too: there they
+/// wait for each other, and guess no faster than one.
+const MOST: usize = 20;
+const SERVICE: &str = "BreezeRDP sharing";
+
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    static kSecClass: Ref;
+    static kSecClassGenericPassword: Ref;
+    static kSecAttrService: Ref;
+    static kSecAttrAccount: Ref;
+    static kSecValueData: Ref;
+    static kSecReturnData: Ref;
+    fn SecItemAdd(item: Ref, out: *mut Ref) -> i32;
+    fn SecItemCopyMatching(query: Ref, out: *mut Ref) -> i32;
+    fn SecItemDelete(query: Ref) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDataCreate(space: Ref, at: *const u8, len: isize) -> Ref;
+    fn CFDataGetBytePtr(data: Ref) -> *const u8;
+    fn CFDataGetLength(data: Ref) -> isize;
+}
+
+type Hash = Zeroizing<String>;
+
+fn hash(password: &str) -> Hash {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(password.len() * 2));
+    bytes.extend(password.encode_utf16().flat_map(u16::to_le_bytes));
+    let hash = Md4::digest(&*bytes);
+    Zeroizing::new(hash.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Do something with the entry of this user, and what else belongs to it.
+fn entry<T>(user: &str, more: &[(Ref, Ref)], act: impl FnOnce(Ref) -> T) -> T {
+    let (service, account) = (text(SERVICE), text(user));
+    // SAFETY: constants of the system.
+    let mut all = unsafe {
+        vec![
+            (kSecClass, kSecClassGenericPassword),
+            (kSecAttrService, service.get()),
+            (kSecAttrAccount, account.get()),
+        ]
+    };
+    all.extend(more);
+    act(dictionary(&all).get())
+}
+
+fn load(user: &str) -> Option<Hash> {
+    let mut found = null();
+    // SAFETY: on success `found` is data that belongs to us.
+    unsafe {
+        let status = entry(user, &[(kSecReturnData, yes_no(true))], |query| {
+            SecItemCopyMatching(query, &mut found)
+        });
+        let found = Owned::new(found).filter(|_| status == 0)?;
+        let len = usize::try_from(CFDataGetLength(found.get())).ok()?;
+        if len != 32 {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(CFDataGetBytePtr(found.get()), len);
+        let hash = std::str::from_utf8(bytes).ok()?;
+        let hex = hash.bytes().all(|b| b.is_ascii_hexdigit());
+        hex.then(|| Zeroizing::new(hash.to_owned()))
+    }
+}
+
+fn delete(user: &str) {
+    // SAFETY: the query lives through the call. Fine if there is none.
+    entry(user, &[], |query| unsafe { SecItemDelete(query) });
+}
+
+fn save(user: &str, hash: &str) {
+    delete(user);
+    // SAFETY: the bytes are copied, and everything lives through the calls.
+    let status = unsafe {
+        let data = CFDataCreate(null(), hash.as_ptr(), hash.len() as isize);
+        let Some(data) = Owned::new(data) else { return };
+        entry(user, &[(kSecValueData, data.get())], |item| {
+            SecItemAdd(item, std::ptr::null_mut())
+        })
+    };
+    if status != 0 {
+        eprintln!("The keychain did not take the hash of the password: {status}");
+    }
+}
+
+/// Off, for this run only, or in the keychain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    No,
+    #[cfg(test)]
+    Here,
+    Keychain,
+}
+
+pub struct First {
+    user: String,
+    keep: Keep,
+    hash: Mutex<Option<Hash>>,
+    refused: Mutex<HashMap<Visitor, Instant>>,
+}
+
+impl First {
+    pub fn new(user: &str, keep: Keep) -> Self {
+        let hash = (keep == Keep::Keychain).then(|| load(user)).flatten();
+        Self {
+            user: user.into(),
+            keep,
+            hash: Mutex::new(hash),
+            refused: Mutex::default(),
+        }
+    }
+
+    /// Not wanted any more, so nothing stays behind.
+    pub fn clean(user: &str) {
+        delete(user);
+    }
+
+    /// What NLA needs for this visitor, or None to do without.
+    pub fn offer(&self, from: Visitor, friend: bool, names: &[String]) -> Option<Vec<Credentials>> {
+        let hash = self.hash.lock().unwrap().clone()?;
+        let mut refused = self.refused.lock().unwrap();
+        refused.retain(|_, at| at.elapsed() < PAUSE);
+        if refused.contains_key(&from) || !friend && refused.len() >= MOST {
+            return None;
+        }
+        // The name has to come exactly as it is here, with what is in front of
+        // it. Clients put there nothing, the computer they go to, or a dot.
+        let mut domains = vec![None, Some(".".to_string())];
+        domains.extend(names.iter().cloned().map(Some));
+        let password = format!("{}{}", ironrdp_connector::sspi::NTLM_HASH_PREFIX, *hash);
+        let with = |domain| Credentials {
+            username: self.user.clone(),
+            password: password.clone().into(),
+            domain,
+        };
+        Some(domains.into_iter().map(with).collect())
+    }
+
+    pub fn refused(&self, from: Visitor) {
+        self.refused.lock().unwrap().insert(from, Instant::now());
+    }
+
+    /// This password is right.
+    pub fn learn(&self, password: &str) {
+        if self.keep == Keep::No {
+            return;
+        }
+        let new = hash(password);
+        let mut hash = self.hash.lock().unwrap();
+        if hash.as_ref() != Some(&new) {
+            if self.keep == Keep::Keychain {
+                save(&self.user, &new);
+            }
+            *hash = Some(new);
+        }
+    }
+
+    /// NLA took a password that macOS does not take any more.
+    pub fn forget(&self) {
+        if self.hash.lock().unwrap().take().is_some() && self.keep == Keep::Keychain {
+            delete(&self.user);
+        }
+    }
+}
+
+#[test]
+fn hashes_as_windows_does() {
+    // From MS-NLMP 4.2.2.1.2.
+    assert_eq!(*hash("Password"), "a4f49c406510bdcab6824ee7c30fd852");
+}
+
+#[test]
+fn after_a_refusal_it_goes_without() {
+    let at = |n: u8| Visitor::Address([203, 0, 113, n].into());
+    let first = First::new("me", Keep::Here);
+    assert!(first.offer(at(1), true, &[]).is_none(), "nothing known yet");
+    first.learn("right one");
+    let names = ["MAC".to_string()];
+    assert_eq!(first.offer(at(1), false, &names).unwrap().len(), 3);
+    first.refused(at(1));
+    assert!(first.offer(at(1), true, &[]).is_none());
+    assert!(first.offer(at(2), false, &[]).is_some());
+    for n in 10..30 {
+        first.refused(at(n));
+    }
+    assert!(first.offer(at(2), false, &[]).is_none(), "a crowd");
+    assert!(first.offer(at(2), true, &[]).is_some(), "a friend");
+    first.forget();
+    assert!(first.offer(at(2), true, &[]).is_none());
+    let off = First::new("me", Keep::No);
+    off.learn("right one");
+    assert!(off.offer(at(1), true, &[]).is_none());
+}
+
+/// Writes to the real keychain, so only when asked for.
+#[test]
+#[ignore]
+fn the_keychain_keeps_it() {
+    let user = "breezerdp-test";
+    First::new(user, Keep::Keychain).learn("right one");
+    let again = First::new(user, Keep::Keychain);
+    let kept = again.hash.lock().unwrap().clone();
+    again.forget();
+    assert_eq!(kept, Some(hash("right one")));
+    assert!(load(user).is_none());
+}

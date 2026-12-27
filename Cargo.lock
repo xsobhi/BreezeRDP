@@ -621,6 +621,7 @@ dependencies = [
  "ironrdp-tls",
  "ironrdp-tokio",
  "libc",
+ "md4",
  "minifb",
  "n0-error",
  "noq-proto",

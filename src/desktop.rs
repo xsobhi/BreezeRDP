@@ -331,6 +331,8 @@ struct Desktop {
     outside_port: String,
     /// Percent, on a screen of our own.
     scale: Option<u16>,
+    /// Remote Desktop asks for the password before it connects.
+    nla: bool,
     /// Whoever signs in here uses the name and password of this Mac's user.
     account: bool,
     /// The quality of the desktop shared here.
@@ -386,6 +388,7 @@ impl Default for Desktop {
             outside: false,
             outside_port: OUTSIDE_PORT.to_string(),
             scale: None,
+            nla: false,
             account: cfg!(target_os = "macos"),
             profile: Profile::Balanced,
             page: Page::Main,
@@ -735,10 +738,15 @@ impl Desktop {
             &trust::config_file("scale.txt")?,
             scale.map(|s| s.to_string()).unwrap_or_default(),
         )?;
+        #[cfg(target_os = "macos")]
+        trust::write(
+            &trust::config_file("nla.txt")?,
+            if self.nla { "yes" } else { "" },
+        )?;
         let secret = std::mem::take(&mut self.secret);
         #[cfg(target_os = "macos")]
         let sign_in = if self.account {
-            host::SignIn::account()?
+            host::SignIn::account(self.nla)?
         } else {
             host::SignIn::Password(secret)
         };
@@ -998,6 +1006,10 @@ pub fn run(link: Option<String>) -> Result<()> {
         if let Ok(last) = trust::config_file("scale.txt").and_then(|path| trust::read(&path)) {
             let last = last.trim().parse().ok();
             app.scale = last.filter(|s| (100..=300).contains(s));
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(last) = trust::config_file("nla.txt").and_then(|path| trust::read(&path)) {
+            app.nla = last.trim() == "yes";
         }
         match trust::config_file("computers.txt").and_then(|path| load(&path)) {
             Ok((list, aside)) => {
