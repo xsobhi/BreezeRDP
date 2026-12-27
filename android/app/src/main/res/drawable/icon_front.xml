@@ -1,0 +1,24 @@
+<!-- packaging/icon.svg, inside the circle that every launcher shows. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.22" android:scaleY="0.22" android:translateX="25.84" android:translateY="25.62">
+        <path android:fillColor="#1D4ED8" android:pathData="M104,184h48l8,34H96z" />
+        <path android:pathData="M80,212h96a10,10 0,0 1,0 20h-96a10,10 0,0 1,0 -20z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="70" android:startY="212" android:endX="186" android:endY="232" android:startColor="#3B82F6" android:endColor="#1D4ED8" />
+            </aapt:attr>
+        </path>
+        <path android:pathData="M36,26h184a28,28 0,0 1,28 28v112a28,28 0,0 1,-28 28h-184a28,28 0,0 1,-28 -28v-112a28,28 0,0 1,28 -28z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="8" android:startY="26" android:endX="248" android:endY="194" android:startColor="#3B82F6" android:endColor="#1D4ED8" />
+            </aapt:attr>
+        </path>
+        <path android:pathData="M40,44h176a14,14 0,0 1,14 14v104a14,14 0,0 1,-14 14h-176a14,14 0,0 1,-14 -14v-104a14,14 0,0 1,14 -14z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="26" android:startY="44" android:endX="26" android:endY="176" android:startColor="#7DD3FC" android:endColor="#22B8CF" />
+            </aapt:attr>
+        </path>
+        <path android:strokeColor="#fff" android:strokeWidth="14" android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M48,104H150a22,22 0,1 0,-22 -22M48,128H196M76,152H164" />
+    </group>
+</vector>

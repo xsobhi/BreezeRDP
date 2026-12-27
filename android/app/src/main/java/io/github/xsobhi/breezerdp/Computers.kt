@@ -38,6 +38,7 @@ data class Computer(
     var sealed: String = "",
 ) {
     val title get() = name.ifBlank { host }
+    val address get() = (if (':' in host) "[$host]" else host) + if (port == 3389) "" else ":$port"
     val domain get() = user.substringBefore('\\', "")
     val account get() = user.substringAfter('\\')
 

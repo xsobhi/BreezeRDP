@@ -6,6 +6,7 @@ import android.text.InputType
 import android.text.TextWatcher
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 
 /**
@@ -36,7 +37,20 @@ class TypeField(context: Context, private val typed: (Edit) -> Unit) : EditText(
         })
     }
 
-    fun reset() {
+    /** The phone's keyboard, with this field behind it. */
+    fun show(on: Boolean) {
+        val input = context.getSystemService(InputMethodManager::class.java)
+        if (on) {
+            reset()
+            requestFocus()
+            input.showSoftInput(this, 0)
+        } else {
+            input.hideSoftInputFromWindow(windowToken, 0)
+            clearFocus()
+        }
+    }
+
+    private fun reset() {
         resetting = true
         before = start
         setText(start)

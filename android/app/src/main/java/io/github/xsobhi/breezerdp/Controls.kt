@@ -1,90 +1,76 @@
 package io.github.xsobhi.breezerdp
 
-import android.annotation.SuppressLint
-import android.content.Context
-import android.graphics.Color
-import android.view.MotionEvent
-import android.view.View
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.GridLayout
-import android.widget.HorizontalScrollView
-import android.widget.LinearLayout
+import android.content.SharedPreferences
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 
-private fun Context.strip(views: List<View>) = HorizontalScrollView(this).apply {
-    addView(LinearLayout(context).apply { views.forEach(::addView) })
+/** The edges of the screen, whichever way its language runs. */
+enum class Edge { TOP, RIGHT, BOTTOM, LEFT;
+
+    val side get() = this == LEFT || this == RIGHT
 }
 
-/** The key row and the combinations, shown above the phone's keyboard. */
-fun keyPanel(context: Context, sticky: Sticky, press: (List<Int>) -> Unit): View = context.run {
-    val modifiers = listOf("Ctrl" to Scan.CTRL, "Alt" to Scan.ALT, "Shift" to Scan.SHIFT, "Win" to Scan.WIN)
-        .map { (name, code) -> code to button(name) { sticky.tap(code, android.os.SystemClock.uptimeMillis()) } }
-    sticky.changed = {
-        modifiers.forEach { (code, button) ->
-            val state = sticky.state(code)
-            val name = button.text.toString().substringBefore(' ')
-            button.isSelected = state != Sticky.State.OFF
-            button.setBackgroundColor(if (button.isSelected) 0x552F6FED else Color.TRANSPARENT)
-            button.text = if (state == Sticky.State.LOCKED) "$name ●" else name
-            button.contentDescription =
-                if (state == Sticky.State.LOCKED) getString(R.string.locked, name) else name
+/** Where the handle sits: [at] runs from 0 to 1 along the [edge]. */
+data class Dock(val edge: Edge = Edge.TOP, val at: Float = 0.5f) {
+    companion object {
+        /** The place on the nearest edge of a [width] x [height] screen. */
+        fun near(x: Float, y: Float, width: Float, height: Float): Dock {
+            val edge = listOf(Edge.TOP to y, Edge.BOTTOM to height - y, Edge.LEFT to x, Edge.RIGHT to width - x).minBy { it.second }.first
+            return Dock(edge, (if (edge.side) y / height else x / width).coerceIn(0f, 1f))
         }
     }
-    val keys = Scan.KEY_ROW.map { (name, code) -> button(name) { press(listOf(code)) } }
-    // Esc and Tab first, then the modifiers, as on a keyboard's left side.
-    val first: List<Button> = keys.take(2) + modifiers.map { it.second } + keys.drop(2)
-    column(strip(first), strip(Scan.COMBOS.map { (name, codes) -> button(name) { press(codes) } }))
 }
 
-/** A small bar that can be dragged by its handle and folds away. */
-@SuppressLint("ClickableViewAccessibility")
-fun bar(context: Context, buttons: List<Button>): View = context.run {
-    val box = LinearLayout(this)
-    val narrow = resources.configuration.screenWidthDp < 640
-    // All in sight on any phone: two rows where one would not fit.
-    val items = GridLayout(this).apply {
-        columnCount = if (narrow) 5 else buttons.size
-        buttons.forEach {
-            it.textSize = 11f
-            it.maxLines = 1
-            it.setPadding(dp(2), 0, dp(2), 0)
-            addView(it, GridLayout.LayoutParams().apply {
-                width = 0
-                columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
-            })
-        }
+/** A few words over the desktop, gone after a moment. [act]: what a tap on them does. */
+class Notice(val words: String, val act: (() -> Unit)? = null)
+
+/** What floats over the desktop. With nothing open, that is the handle alone. */
+class Controls(private val kept: SharedPreferences) {
+    /** The pill with the buttons. */
+    var open by mutableStateOf(false)
+        private set
+    /** The phone's keyboard, which brings the key row. */
+    var keyboard by mutableStateOf(false)
+    /** The key row without it. */
+    var keys by mutableStateOf(false)
+    var more by mutableStateOf(false)
+    var files by mutableStateOf(false)
+    /** Each use starts the pill's time again. */
+    var uses by mutableIntStateOf(0)
+        private set
+    var notice by mutableStateOf<Notice?>(null)
+    /** A file on its way to the phone. */
+    var saving by mutableStateOf<String?>(null)
+    var fitted by mutableStateOf(true)
+    /** Until the pill was opened once on this phone. */
+    var hint by mutableStateOf(!kept.getBoolean("known", false))
+        private set
+    var dock by mutableStateOf(Dock(Edge.entries[kept.getInt("edge", 0)], kept.getFloat("at", 0.5f)))
+        private set
+
+    /** The pill goes away by itself, but not from under his hands. */
+    val folds get() = open && !keyboard && !more && !files
+
+    fun unfold(show: Boolean) {
+        open = show
+        if (show) known()
     }
-    val handle = button("⠿") {}.apply { contentDescription = getString(R.string.move_bar) }
-    val fold = button("‹") {
-        val folded = items.visibility == View.VISIBLE
-        items.visibility = if (folded) View.GONE else View.VISIBLE
-        it.text = if (folded) "›" else "‹"
-        it.contentDescription = getString(if (folded) R.string.unfold_bar else R.string.fold_bar)
-    }.apply { contentDescription = getString(R.string.fold_bar); tag = "fold" }
-    handle.setTextColor(Color.WHITE)
-    fold.setTextColor(Color.WHITE)
-    var fromX = 0f
-    var fromY = 0f
-    handle.setOnTouchListener { _, event ->
-        val parent = box.parent as ViewGroup
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                fromX = box.translationX - event.rawX; fromY = box.translationY - event.rawY
-            }
-            MotionEvent.ACTION_MOVE -> {
-                box.translationX = (fromX + event.rawX).coerceIn(-box.left.toFloat(), (parent.width - box.left - handle.width).toFloat().coerceAtLeast(0f))
-                box.translationY = (fromY + event.rawY).coerceIn(-box.top.toFloat(), (parent.height - box.top - box.height).toFloat().coerceAtLeast(0f))
-            }
-        }
-        true
+
+    fun used() { uses++ }
+
+    fun known() {
+        if (!hint) return
+        hint = false
+        kept.edit().putBoolean("known", true).apply()
     }
-    box.apply {
-        setBackgroundResource(android.R.drawable.dialog_holo_dark_frame)
-        // Stacked beside two rows, side by side before one.
-        val grip = column(handle, fold)
-        if (!narrow) grip.orientation = LinearLayout.HORIZONTAL
-        if (!narrow) listOf(handle, fold).forEach { it.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)) }
-        addView(grip, LinearLayout.LayoutParams(dp(if (narrow) 48 else 96), ViewGroup.LayoutParams.WRAP_CONTENT))
-        addView(items, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+    fun close() {
+        open = false; keyboard = false; keys = false; more = false; files = false; notice = null
     }
+
+    fun move(to: Dock) { dock = to }
+
+    fun keep() = kept.edit().putInt("edge", dock.edge.ordinal).putFloat("at", dock.at).apply()
 }
