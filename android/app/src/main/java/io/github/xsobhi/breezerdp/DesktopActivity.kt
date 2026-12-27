@@ -125,6 +125,7 @@ class DesktopActivity : ComponentActivity(), Session.Listener, Desk {
     }
 
     override fun changed() { view.changed(); connect.live() }
+    override fun pointer(look: IntArray?) = view.look(look)
     override fun reconnecting(attempt: Int) = connect.reconnecting(attempt)
     override fun copied(text: String) = clipboard.put(text)
     override fun files(list: List<Pair<String, Long?>>) = transfers.arrived(list)

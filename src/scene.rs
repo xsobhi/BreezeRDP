@@ -18,6 +18,9 @@ pub struct Frame {
     pub size: (usize, usize),
     pixels: Vec<u8>,
     dirty: Damage,
+    /// The computer's pointer looks different.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub cursor: Option<crate::client::Cursor>,
     /// Something to tell the person.
     pub notice: Option<String>,
 }

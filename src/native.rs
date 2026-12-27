@@ -244,6 +244,9 @@ mod window {
         if let Some(done) = crate::surface::message(window, message, wparam) {
             return done;
         }
+        if let Some(done) = crate::cursor::message(message, lparam) {
+            return done;
+        }
         let mut wparam = wparam;
         match message {
             // Maximize, from the button, a double click on the title bar or

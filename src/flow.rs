@@ -113,6 +113,10 @@ async fn pass(
                         shared.update(&session.image, &areas);
                     }
                     session.outputs(outputs).await?;
+                    if let Some(cursor) = session.cursor() {
+                        shared.frame().cursor = Some(cursor);
+                        shared.ring();
+                    }
                     if anew {
                         shared.update(&session.image, &[]);
                     }

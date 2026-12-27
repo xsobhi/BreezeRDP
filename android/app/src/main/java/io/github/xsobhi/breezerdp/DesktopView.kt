@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.PointerIcon
 import android.view.View
 import kotlin.math.round
 
@@ -23,7 +24,7 @@ class DesktopView(context: Context, private val sticky: Sticky) : View(context),
     private val gestures = Gestures(density, this)
     // Without antialiasing: two squares that share an edge then share it exactly.
     private val picture = Paint().apply { isAntiAlias = false }
-    private val arrow = Arrow(density)
+    private val pointer = Pointer(density)
     private var pointerX = 0f
     private var pointerY = 0f
     private var mouseButtons = 0
@@ -37,6 +38,8 @@ class DesktopView(context: Context, private val sticky: Sticky) : View(context),
     init {
         isFocusable = true
         contentDescription = context.getString(R.string.desktop)
+        // A mouse on this phone moves the computer's pointer, not a second one.
+        pointerIcon = PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
     }
 
     /** Another desktop, or the same one after a reconnect. */
@@ -52,6 +55,11 @@ class DesktopView(context: Context, private val sticky: Sticky) : View(context),
         transform.desktop(width, height)
         pointerX = pointerX.coerceIn(0f, width - 1f)
         pointerY = pointerY.coerceIn(0f, height - 1f)
+        invalidate()
+    }
+
+    fun look(now: IntArray?) {
+        pointer.look(now)
         invalidate()
     }
 
@@ -101,7 +109,7 @@ class DesktopView(context: Context, private val sticky: Sticky) : View(context),
         }
         transform.run { tiles.draw(canvas, toDeskX(0f), toDeskY(0f), toDeskX(width.toFloat()), toDeskY(height.toFloat()), picture) }
         canvas.restore()
-        arrow.draw(canvas, transform.toViewX(pointerX), transform.toViewY(pointerY))
+        pointer.draw(canvas, transform.toViewX(pointerX), transform.toViewY(pointerY), transform.scale)
     }
 
     private fun moved() {

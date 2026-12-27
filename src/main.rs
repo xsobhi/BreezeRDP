@@ -8,6 +8,8 @@ mod clip;
 mod clipboard;
 #[cfg(target_os = "linux")]
 mod code;
+#[cfg(any(windows, test))]
+mod cursor;
 mod damage;
 mod delta;
 mod desktop;

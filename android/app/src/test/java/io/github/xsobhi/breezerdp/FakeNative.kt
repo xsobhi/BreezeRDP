@@ -18,6 +18,7 @@ class FakeNative {
         /** What [Native.probe] finds. */
         @Volatile var question: Array<String>? = null
         @Volatile var dirty: IntArray? = null
+        @Volatile var cursor: IntArray? = null
         @Volatile var line = intArrayOf(24, 3400, 1, 1)
 
         fun reset() {
@@ -27,6 +28,7 @@ class FakeNative {
             known = true
             question = null
             dirty = null
+            cursor = null
         }
 
         fun say(vararg event: String) = synchronized(sent) { events.addAll(event) }
@@ -67,6 +69,7 @@ class FakeNative {
         return true
     }
 
+    @Implementation fun cursor(handle: Long): IntArray? = cursor
     @Implementation fun line(handle: Long): IntArray? = line
     @Implementation fun input(handle: Long, kind: Int, a: Int, b: Int) { sent += "$kind $a $b" }
     @Implementation fun type(handle: Long, typed: String, keys: Boolean) { sent += "type $typed $keys" }

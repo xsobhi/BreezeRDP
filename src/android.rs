@@ -1,6 +1,6 @@
 //! JNI for `io.github.xsobhi.breezerdp.Native`: thin calls into `phone_session.rs`.
 //! A handle is a boxed value that Kotlin frees once.
-use crate::{Desktop, Event, Input, News, Options, Profile, Question, readable};
+use crate::{Cursor, Desktop, Event, Input, News, Options, Profile, Question, readable};
 use crate::{Doubt, accept, known, probe};
 use jni::{
     JNIEnv,
@@ -140,6 +140,7 @@ export!(Java_io_github_xsobhi_breezerdp_Native_event(env, handle: jlong, wait: j
         Some(Event::Size(w, h)) => format!("size {w} {h}"),
         Some(Event::Changed) => "changed".into(),
         Some(Event::Reconnecting(n)) => format!("reconnecting {n}"),
+        Some(Event::Cursor) => "cursor".into(),
         Some(Event::Clipboard) => "clipboard".into(),
         Some(Event::Files(News::Files)) => "files".into(),
         Some(Event::Files(News::Percent(n))) => format!("saving {n}"),
@@ -150,14 +151,15 @@ export!(Java_io_github_xsobhi_breezerdp_Native_event(env, handle: jlong, wait: j
     java(&mut env, &words)
 });
 
-fn ints<'a>(env: &mut JNIEnv<'a>, values: Option<[i32; 4]>) -> JIntArray<'a> {
+fn ints<'a>(env: &mut JNIEnv<'a>, values: Option<impl AsRef<[i32]>>) -> JIntArray<'a> {
     let Some(values) = values else {
         return JIntArray::default();
     };
-    let Ok(array) = env.new_int_array(4) else {
+    let values = values.as_ref();
+    let Ok(array) = env.new_int_array(values.len() as i32) else {
         return JIntArray::default();
     };
-    let _ = env.set_int_array_region(&array, 0, &values);
+    let _ = env.set_int_array_region(&array, 0, values);
     array
 }
 
@@ -193,6 +195,22 @@ export!(Java_io_github_xsobhi_breezerdp_Native_known(env, host: JString<'a>, por
     let host = text(&mut env, &host);
     let trusted = PathBuf::from(text(&mut env, &trusted));
     u8::from(known(&host, port as u16, &trusted))
+});
+
+// Null: this side's own arrow. Empty: hidden. Else width, height, the hot spot
+// and the pixels as ARGB, not premultiplied.
+export!(Java_io_github_xsobhi_breezerdp_Native_cursor(env, handle: jlong) -> JIntArray<'a> {
+    let look = match unsafe { desktop(handle) }.cursor() {
+        Cursor::Arrow => None,
+        Cursor::Hidden => Some(Vec::new()),
+        Cursor::Shape(s) => {
+            let head = [s.width, s.height, s.hotspot_x, s.hotspot_y].map(i32::from);
+            let pixels = s.bitmap_data.as_chunks().0.iter();
+            let argb = pixels.map(|&[r, g, b, a]| i32::from_be_bytes([a, r, g, b]));
+            Some(head.into_iter().chain(argb).collect())
+        }
+    };
+    ints(&mut env, look)
 });
 
 export!(Java_io_github_xsobhi_breezerdp_Native_line(env, handle: jlong) -> JIntArray<'a> {

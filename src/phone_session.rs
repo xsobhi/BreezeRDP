@@ -1,7 +1,7 @@
 //! A desktop session driven from outside: commands go in, events and changed
 //! pixels come out. The Android app and `examples/drive.rs` use this.
 use crate::{
-    client::{self, Options, Session, interrupted, lost_udp},
+    client::{self, Cursor, Options, Session, interrupted, lost_udp},
     meter,
     phone::{News, Phone},
     trust::{self, Question, Store},
@@ -84,6 +84,8 @@ pub enum Event {
     Changed,
     /// The line dropped: attempt 1 to 3.
     Reconnecting(u32),
+    /// The pointer looks different: [`Desktop::cursor`].
+    Cursor,
     /// The computer copied text: [`Desktop::take_clipboard`].
     Clipboard,
     /// Files: a new list, progress or the end of a save.
@@ -184,6 +186,7 @@ pub struct Desktop {
     events: Mutex<mpsc::Receiver<Event>>,
     frame: Arc<Mutex<Frame>>,
     line: Arc<Mutex<Option<Line>>>,
+    cursor: Arc<Mutex<Cursor>>,
     phone: Phone,
 }
 
@@ -212,6 +215,8 @@ impl Desktop {
         let shared = frame.clone();
         let line = Arc::new(Mutex::new(None));
         let figures = line.clone();
+        let cursor = Arc::new(Mutex::new(Cursor::Arrow));
+        let look = cursor.clone();
         let phone = Phone::default();
         let clipboard = phone.clone();
         std::thread::spawn(move || {
@@ -220,6 +225,7 @@ impl Desktop {
                 events: outbox.clone(),
                 frame: shared,
                 line: figures,
+                cursor: look,
                 measured: (Instant::now(), 0),
                 size: None,
                 keys_only: false,
@@ -240,8 +246,13 @@ impl Desktop {
             events: Mutex::new(events),
             frame,
             line,
+            cursor,
             phone,
         }
+    }
+
+    pub fn cursor(&self) -> Cursor {
+        self.cursor.lock().unwrap().clone()
     }
 
     /// The text this side's clipboard holds now.
@@ -327,6 +338,7 @@ struct Worker {
     events: mpsc::Sender<Event>,
     frame: Arc<Mutex<Frame>>,
     line: Arc<Mutex<Option<Line>>>,
+    cursor: Arc<Mutex<Cursor>>,
     /// When the received bytes were last counted, and how many.
     measured: (Instant, u64),
     /// The size wanted, kept for a new connection.
@@ -469,6 +481,11 @@ impl Worker {
         self.measured = (Instant::now(), now);
     }
 
+    fn point(&self, cursor: Cursor) {
+        *self.cursor.lock().unwrap() = cursor;
+        self.send(Event::Cursor);
+    }
+
     fn paint(&self, image: &DecodedImage, part: Option<&InclusiveRectangle>) {
         let size = (usize::from(image.width()), usize::from(image.height()));
         let part = part.map(|r| {
@@ -492,6 +509,8 @@ impl Worker {
         inbox: &mut UnboundedReceiver<Command>,
     ) -> Result<End> {
         self.paint(&session.image, None);
+        // A new sign-in begins with the arrow.
+        self.point(session.cursor().unwrap_or_default());
         if self.hidden {
             session.show_picture(false).await?;
         }
@@ -518,6 +537,9 @@ impl Worker {
                         .collect();
                     let again = outputs.iter().any(|o| matches!(o, ActiveStageOutput::DeactivateAll));
                     session.outputs(outputs).await?;
+                    if let Some(cursor) = session.cursor() {
+                        self.point(cursor);
+                    }
                     for part in &changed {
                         self.paint(&session.image, Some(part));
                     }
@@ -809,6 +831,71 @@ mod tests {
             }
         };
         passing.abort();
+        let _ = std::fs::remove_dir_all(folder);
+        result
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn the_pointer_looks_as_on_the_computer() -> Result<()> {
+        use crate::{auth, gfx_tests, pointers};
+        let own = auth::identity()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let at = listener.local_addr()?;
+        let options = gfx_tests::options(at.port(), &own, false);
+        let screen = gfx_tests::Desktop::default();
+        // Half red, half see-through green, the hot spot in the second row.
+        let mut host = pointers::Pointers::new(8, 96);
+        let shape = pointers::Cursor {
+            width: 2,
+            height: 2,
+            hot: (0, 1),
+            pixels: vec![0xffff0000, 0xffff0000, 0x80008000, 0],
+        };
+        let nothing = pointers::Cursor {
+            pixels: vec![0; 4],
+            ..shape.clone()
+        };
+        let looks = [
+            ("shape", shape.clone()),
+            ("no pointer", nothing),
+            ("the kept shape", shape),
+        ];
+        let sent = screen.pointers.clone();
+        let mut server = gfx_tests::server(at, at, &screen, &own, None, None);
+        let folder = std::env::temp_dir().join(format!("breezerdp-cursor-{}", at.port()));
+        let trusted = folder.join("trusted.txt");
+        let view = tokio::task::spawn_blocking(move || -> Result<()> {
+            let desktop = Desktop::open(options, trusted);
+            for (what, look) in looks {
+                let wanted = look.pixels[0] != 0;
+                sent.lock().unwrap().push_back(host.show(look));
+                wait(&desktop, what, |e| {
+                    e == Some(&Event::Cursor)
+                        && match desktop.cursor() {
+                            Cursor::Shape(s) => {
+                                wanted
+                                    && (s.width, s.height, s.hotspot_x, s.hotspot_y) == (2, 2, 0, 1)
+                                    && s.bitmap_data[..8] == [255, 0, 0, 255, 255, 0, 0, 255]
+                                    && s.bitmap_data[8..12] == [0, 255, 0, 128]
+                                    && s.bitmap_data[15] == 0
+                            }
+                            Cursor::Hidden => !wanted,
+                            Cursor::Arrow => false,
+                        }
+                })?;
+            }
+            Ok(())
+        });
+        let serve = async {
+            let (tcp, _) = listener.accept().await?;
+            let _ = server.run_connection(tcp).await;
+            std::future::pending::<Result<()>>().await
+        };
+        let result = tokio::select! {
+            result = view => result?,
+            result = Box::pin(serve) => result,
+        };
         let _ = std::fs::remove_dir_all(folder);
         result
     }

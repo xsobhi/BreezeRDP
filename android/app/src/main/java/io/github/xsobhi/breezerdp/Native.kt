@@ -20,6 +20,8 @@ object Native {
     external fun copy(handle: Long, tile: Bitmap, x: Int, y: Int, l: Int, t: Int, r: Int, b: Int): Boolean
     /** [round trip in ms or -1, received kbit/s, 1 UDP or 0 TCP, video: 0 none, 1 H.264, 2 HEVC, 3 AV1]; null before the desktop is there. */
     external fun line(handle: Long): IntArray?
+    /** Null: this phone's own arrow. Empty: hidden. Else width, height, the hot spot x and y, and the pixels as ARGB. */
+    external fun cursor(handle: Long): IntArray?
     external fun input(handle: Long, kind: Int, a: Int, b: Int)
     external fun type(handle: Long, typed: String, keys: Boolean)
     external fun resize(handle: Long, width: Int, height: Int, scale: Int)

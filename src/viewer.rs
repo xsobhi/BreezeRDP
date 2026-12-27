@@ -467,6 +467,8 @@ async fn show(
     );
     // Its end also closes the channel for orders, which ends the connection.
     let looked = looked.await;
+    #[cfg(windows)]
+    crate::cursor::show(&client::Cursor::Arrow);
     match (looked, connection.await) {
         (Ok(()), Ok(ended)) => ended,
         (Err(error), _) => (Err(error), false),
@@ -534,7 +536,12 @@ async fn look(
             #[cfg(windows)]
             let changed = {
                 screen.allow(shared.monitors.load(std::sync::atomic::Ordering::Relaxed));
-                screen.step(window, &mut events, active)
+                let moves = |e: &[Event]| e.iter().any(|e| matches!(e, Event::Move(..)));
+                let moved = moves(&events);
+                let changed = screen.step(window, &mut events, active);
+                // What the bar in full screen takes is not over the picture.
+                input.inside &= !moved || moves(&events);
+                changed
             };
             #[cfg(not(windows))]
             let changed = false;
@@ -560,11 +567,20 @@ async fn look(
             }
             focused = active;
             #[cfg(windows)]
+            crate::cursor::inside(input.inside);
+            #[cfg(windows)]
             if crate::native::STOP_FILES.take() {
                 let _ = orders.send(Order::StopFiles);
             }
         }
 
+        #[cfg(windows)]
+        {
+            let cursor = shared.frame().cursor.take();
+            if let Some(cursor) = cursor {
+                crate::cursor::show(&cursor);
+            }
+        }
         let size = window.get_size();
         #[cfg(windows)]
         crate::surface::scene(|scene| {

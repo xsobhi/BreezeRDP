@@ -14,6 +14,7 @@ use ironrdp_server::{
     ServerEventSender, ServerResult, SoundServerFactory,
 };
 use std::{
+    collections::VecDeque,
     net::{SocketAddr, UdpSocket},
     sync::{
         Arc, Mutex,
@@ -49,6 +50,8 @@ pub struct Desktop {
     chosen: Arc<Mutex<Option<CapabilitySet>>>,
     /// When each picture of the measurement below was sent.
     pictures: Option<Arc<Mutex<Vec<Instant>>>>,
+    /// Pointers to send after the first picture.
+    pub pointers: Arc<Mutex<VecDeque<DisplayUpdate>>>,
 }
 impl ServerEventSender for Desktop {
     fn set_sender(&mut self, sender: UnboundedSender<ServerEvent>) {
@@ -209,7 +212,13 @@ impl RdpServerDisplayUpdates for Updates {
                 tokio::spawn(self.clone().measured(id, sent));
             }
         }
-        std::future::pending().await
+        loop {
+            let next = self.0.pointers.lock().unwrap().pop_front();
+            if next.is_some() {
+                return Ok(next);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 

@@ -15,6 +15,8 @@ class Session(computer: Computer, password: String, trusted: String, private val
         fun size(width: Int, height: Int)
         /** Some of it changed: [dirty] tells what. */
         fun changed()
+        /** The pointer looks different: see [Native.cursor]. */
+        fun pointer(look: IntArray?)
         fun reconnecting(attempt: Int)
         fun copied(text: String)
         fun files(list: List<Pair<String, Long?>>)
@@ -48,6 +50,7 @@ class Session(computer: Computer, password: String, trusted: String, private val
                 listener.size(w, h)
             }
             "changed" -> listener.changed()
+            "cursor" -> listener.pointer(Native.cursor(handle))
             "reconnecting" -> listener.reconnecting(rest.toInt())
             "clipboard" -> Native.takeClipboard(handle).let { if (it.isNotEmpty()) listener.copied(it) }
             "files" -> listener.files(Native.remoteFiles(handle).toList().chunked(2) { it[0] to it[1].toLongOrNull() })

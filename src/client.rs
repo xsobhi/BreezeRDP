@@ -24,6 +24,7 @@ use ironrdp_egfx::{
     decode::H264Decoder,
     pdu::{CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV107Flags, CapabilitySet},
 };
+use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_input::{Database, Operation};
 use ironrdp_pdu::{
     Action,
@@ -45,6 +46,7 @@ use ironrdp_session::{
 use ironrdp_tokio::{self as rdp, FramedWrite, TokioFramed, reqwest::ReqwestNetworkClient};
 use std::{
     collections::VecDeque,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{net::TcpStream, time::timeout};
@@ -316,7 +318,7 @@ fn config(opts: Options) -> Result<conn::Config> {
         timezone_info: TimezoneInfo::default(),
         dynamic_time_zone: None,
         compression_type: Some(CompressionType::Rdp61),
-        enable_server_pointer: false,
+        enable_server_pointer: true,
         pointer_software_rendering: false,
         multitransport_flags: opts.udp.then_some(
             MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR
@@ -387,7 +389,20 @@ pub fn lost_udp(over_udp: bool, error: &anyhow::Error) -> bool {
     error.is::<crate::udp::Lost>() || over_udp && interrupted(error)
 }
 
+/// How the computer wants its pointer to look.
+#[derive(Clone, Debug, Default)]
+pub enum Cursor {
+    /// The arrow of this side.
+    #[default]
+    Arrow,
+    Hidden,
+    /// RGBA, not premultiplied, top row first.
+    Shape(Arc<DecodedPointer>),
+}
+
 pub struct Session {
+    /// Changed, and not taken yet.
+    cursor: Option<Cursor>,
     activation: conn::connection_activation::ConnectionActivationFactory,
     refresh: bool,
     suppress: bool,
@@ -419,13 +434,27 @@ pub async fn connect_with(options: Options, store: Result<Store>) -> Result<Sess
 
 // One place turns protocol errors into words for the person signing in.
 fn negotiation_error(error: ConnectorError) -> anyhow::Error {
-    let words = match error.kind() {
-        ConnectorErrorKind::Negotiation(_) | ConnectorErrorKind::Reason(_) => {
+    let error = anyhow::Error::new(error);
+    // What a host does with an address that is not on its list.
+    let hung_up = error.chain().any(|e| {
+        use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, UnexpectedEof};
+        e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                ConnectionAborted | ConnectionReset | UnexpectedEof
+            )
+        })
+    });
+    let words = match error.downcast_ref::<ConnectorError>().map(|e| e.kind()) {
+        Some(ConnectorErrorKind::Negotiation(_) | ConnectorErrorKind::Reason(_)) => {
             "The computer asks for a kind of sign-in that BreezeRDP does not have. It must allow NLA or TLS."
+        }
+        _ if hung_up => {
+            "The computer hung up at once. It may not let in the place you connect from, or the port is wrong."
         }
         _ => "The computer answered, but not like a Remote Desktop server. Is the port right?",
     };
-    anyhow::Error::new(error).context(words)
+    error.context(words)
 }
 
 fn logon_error(error: ConnectorError, nla: bool) -> anyhow::Error {
@@ -800,7 +829,7 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         message_channel_id: result.message_channel_id,
         share_id: result.share_id,
         compression_type: result.compression_type,
-        enable_server_pointer: false,
+        enable_server_pointer: true,
         pointer_software_rendering: false,
     }
     .build();
@@ -813,6 +842,7 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         stage.expect_reliable_udp_dvc_tunnel()?;
     }
     Ok(Session {
+        cursor: None,
         activation: result.activation_factory,
         refresh: result.refresh_rect_support,
         suppress: result.suppress_output_support,
@@ -1060,6 +1090,11 @@ impl Session {
                     }
                 }
                 ActiveStageOutput::GraphicsUpdate(_) => changed = true,
+                ActiveStageOutput::PointerDefault => self.cursor = Some(Cursor::Arrow),
+                ActiveStageOutput::PointerHidden => self.cursor = Some(Cursor::Hidden),
+                ActiveStageOutput::PointerBitmap(shape) => {
+                    self.cursor = Some(Cursor::Shape(shape));
+                }
                 ActiveStageOutput::Terminate(reason) => {
                     bail!("Server closed the session ({reason:?})")
                 }
@@ -1096,6 +1131,11 @@ impl Session {
             }
         }
         Ok(changed)
+    }
+
+    /// The pointer's new look, if it changed since the last call.
+    pub fn cursor(&mut self) -> Option<Cursor> {
+        self.cursor.take()
     }
 
     pub async fn send(&mut self, actions: Option<Vec<Operation>>) -> Result<()> {
@@ -1347,6 +1387,28 @@ mod tests {
             config(options).unwrap().multitransport_flags
         };
         assert!(offer(false).is_none() && offer(true).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_host_that_hangs_up_at_once_is_told_from_a_wrong_port() {
+        for (answer, words) in [
+            (&b""[..], "hung up at once"),
+            (b"SSH-2.0-x\r\n\r\n", "not like"),
+        ] {
+            let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = door.local_addr().unwrap().port();
+            let host = async {
+                let mut visitor = door.accept().await.unwrap().0;
+                tokio::io::AsyncWriteExt::write_all(&mut visitor, answer)
+                    .await
+                    .unwrap();
+                // Read what came, or the system throws the answer away.
+                let _ = tokio::io::AsyncReadExt::read(&mut visitor, &mut [0; 512]).await;
+            };
+            let (seen, ()) = tokio::join!(probe("127.0.0.1", port), host);
+            let error = seen.err().unwrap().to_string();
+            assert!(error.contains(words), "{error}");
+        }
     }
 
     #[test]

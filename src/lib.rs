@@ -51,7 +51,7 @@ mod link {
 }
 
 pub use auth::Certificate;
-pub use client::Options;
+pub use client::{Cursor, Options};
 pub use phone::News;
 pub use phone_session::{Desktop, Event, Frame, Input, Line, accept, known, probe};
 pub use profile::Profile;
