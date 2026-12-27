@@ -15,6 +15,8 @@ use tokio::{
 
 const LEASE: Duration = Duration::from_secs(3600);
 const RENEW: Duration = Duration::from_secs(1200);
+/// Routers forget their ports when they start again, and some at other times too.
+const CHECK: Duration = Duration::from_secs(60);
 /// After a failure.
 const AGAIN: Duration = Duration::from_secs(60);
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -240,6 +242,23 @@ impl Router {
         Ok(SocketAddr::new(address, outside))
     }
 
+    /// Looks every now and then whether the port still leads here. Says so as
+    /// soon as it does not, or after `RENEW`.
+    async fn watch(&self, outside: u16, open: &[Over], every: Duration) -> Result<()> {
+        let end = Instant::now() + RENEW;
+        while Instant::now() < end {
+            sleep(every).await;
+            for &over in open {
+                let holder = self.holder(outside, over).await?;
+                ensure!(
+                    holder.as_ref() == Some(&self.me.to_string()),
+                    "The router lost port {outside}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn close(&self, outside: u16, over: Over) -> Result<()> {
         if self.holder(outside, over).await?.as_ref() == Some(&self.me.to_string()) {
             let gone = self
@@ -266,22 +285,34 @@ pub async fn keep(
     loop {
         let open = async {
             let router = Router::find(own(inside)?).await?;
-            let open = router.open(outside, inside.port(), Over::Tcp).await?;
-            if udp
-                && let Err(e) = router.open(outside, inside.port(), Over::Udp).await
-                && !std::mem::replace(&mut told, true)
-            {
-                eprintln!("No UDP from outside: {e:#}");
+            let at = router.open(outside, inside.port(), Over::Tcp).await?;
+            let mut open = vec![Over::Tcp];
+            if udp {
+                match router.open(outside, inside.port(), Over::Udp).await {
+                    Ok(_) => open.push(Over::Udp),
+                    Err(e) if !std::mem::replace(&mut told, true) => {
+                        eprintln!("No UDP from outside: {e:#}");
+                    }
+                    Err(_) => {}
+                }
             }
-            anyhow::Ok(open)
+            anyhow::Ok((at, router, open))
         };
-        let now = open.await.map_err(|e| format!("{e:#}"));
-        let pause = if now.is_ok() { RENEW } else { AGAIN };
+        let (now, watched) = match open.await {
+            Ok((at, router, open)) => (Ok(at), Some((router, open))),
+            Err(e) => (Err(format!("{e:#}")), None),
+        };
         if last.as_ref() != Some(&now) {
             tell(now.clone());
             last = Some(now);
         }
-        sleep(pause).await;
+        let Some((router, open)) = watched else {
+            sleep(AGAIN).await;
+            continue;
+        };
+        if let Err(e) = router.watch(outside, &open, CHECK).await {
+            eprintln!("{e:#}. Opening it again");
+        }
     }
 }
 
@@ -388,6 +419,23 @@ mod tests {
     fn a_port_is_for_one_of_both() {
         let of = |over| Router::port(53390, over)[2].1.clone();
         assert_eq!((of(Over::Tcp), of(Over::Udp)), ("TCP".into(), "UDP".into()));
+    }
+
+    #[tokio::test]
+    async fn a_port_the_router_lost_is_noticed() {
+        let holder = Arc::new(Mutex::new(None));
+        let box_ = router(holder.clone(), "203.0.113.4").await;
+        box_.open(53390, 3390, Over::Tcp).await.unwrap();
+        let often = Duration::from_millis(20);
+        let watch = box_.watch(53390, &[Over::Tcp], often);
+        let lose = async {
+            sleep(Duration::from_millis(200)).await;
+            *holder.lock().unwrap() = None;
+        };
+        let both = async { tokio::join!(watch, lose) };
+        let end = timeout(PATIENCE, both).await.unwrap().0.unwrap_err();
+        assert!(end.to_string().contains("lost port 53390"));
+        assert!(holder.lock().unwrap().is_none());
     }
 
     #[tokio::test]

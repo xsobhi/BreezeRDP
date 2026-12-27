@@ -51,6 +51,8 @@ use tokio::sync::{mpsc::UnboundedSender, watch};
 
 /// Shortest time between two looks at the desktop.
 const FRAME: Duration = Duration::from_millis(16);
+/// A delay that no network in a house has.
+const FAR: Duration = Duration::from_millis(40);
 /// A client offers the tiles it kept right after the pipeline opens.
 const OFFER: Duration = Duration::from_secs(3);
 
@@ -763,6 +765,7 @@ impl Work {
                     _ => line,
                 };
                 canvas.run_bytes = 4. * self.ratio;
+                canvas.far = self.pacer.delay() >= FAR;
                 canvas.focus = layout.pointed().map(|(x, y)| (x.into(), y.into()));
                 for command in canvas.settle(now, speed) {
                     self.encode(&mut batch, &mut canvas, command)?;

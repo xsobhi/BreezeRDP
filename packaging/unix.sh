@@ -28,6 +28,7 @@ case "$(uname -s)" in
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>LSAppNapIsDisabled</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>To reach computers on your network, and to ask the router for a port if you choose that.</string>
 </dict>
 </plist>
