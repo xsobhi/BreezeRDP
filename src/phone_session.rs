@@ -379,8 +379,12 @@ impl Worker {
                     command = inbox.recv() => match command {
                         None | Some(Command::Close) => return Ok(()),
                         Some(Command::Resize(w, h, s)) => self.size = Some((w, h, s)),
-                        // Another network may carry UDP again.
-                        Some(Command::Reconnect) => template.udp = udp,
+                        // Another network may carry UDP again, and its change
+                        // may be all that ended the session.
+                        Some(Command::Reconnect) => {
+                            template.udp = udp;
+                            lost = None;
+                        }
                         Some(Command::Visible(yes)) => self.hidden = !yes,
                         _ => {}
                     }
@@ -434,10 +438,12 @@ impl Worker {
                     // A line that loses UDP once gets TCP alone from here on.
                     template.udp &= !lost_udp;
                     attempts += 1;
-                    // Only what UDP itself reported: a change of network ends
-                    // a session over UDP too.
+                    // The computer may notice first, and then it only hangs up:
+                    // that counts as a silence, for an hour.
                     if e.is::<udp::Lost>() {
                         lost = Some(e);
+                    } else if lost_udp {
+                        lost = Some(udp::Lost(udp::SILENT.into()).into());
                     }
                 }
             }

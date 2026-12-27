@@ -1220,12 +1220,13 @@ mod tests {
             assert_eq!(remote.offers(), before + 1);
             assert_eq!(remote.files.lock().unwrap().list[0].name, "film.mkv");
             let at = Instant::now();
-            whole(&mut session, &remote).await;
+            let mut notices = whole(&mut session, &remote).await;
             println!("40 MB to the server in {:?}", at.elapsed());
-            // It is said once a second at most.
+            // It is said once a second at most: with the last part, or up to a second later.
             let start = Instant::now();
-            let notices = until(&mut session, || start.elapsed().as_millis() > 1200).await;
-            assert_eq!(notices, ["Files sent"]);
+            notices.extend(until(&mut session, || start.elapsed().as_millis() > 1200).await);
+            let sent = notices.iter().position(|n| n == "Files sent");
+            assert_eq!(sent, Some(notices.len() - 1), "{notices:?}");
             assert_eq!(remote.files.lock().unwrap().refused, 0);
             // The text before, the file that was never offered, and this one.
             assert_eq!(local.files.lock().unwrap().answers, [true, false, true]);
