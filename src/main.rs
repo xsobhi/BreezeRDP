@@ -1,21 +1,38 @@
+#[cfg(target_os = "linux")]
+mod account;
 mod auth;
 mod capture;
 mod client;
+#[cfg(target_os = "linux")]
+mod clip;
 mod clipboard;
+#[cfg(target_os = "linux")]
+mod code;
 mod damage;
 mod delta;
 mod desktop;
 mod diagnostics;
+#[cfg(target_os = "linux")]
+mod displays;
+#[cfg(target_os = "linux")]
+mod door;
 // The viewer on Windows needs only the names. The rest is for other systems.
 #[allow(dead_code)]
 mod files;
+#[cfg(target_os = "linux")]
+mod film;
 mod flow;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod fullscreen;
+mod gfx;
 #[cfg(test)]
 mod gfx_tests;
+#[cfg(target_os = "linux")]
+mod guests;
 mod host;
+#[cfg(target_os = "linux")]
+mod host_sound;
 // The viewer on Windows gets scancodes from the system instead of `scan`.
 #[cfg_attr(windows, allow(dead_code))]
 mod input;
@@ -27,10 +44,21 @@ mod meter;
 mod monitors;
 #[cfg(any(windows, test))]
 mod native;
+#[cfg(target_os = "linux")]
+mod notice;
+mod pacing;
+#[cfg(target_os = "linux")]
+mod page;
 mod paint;
+#[cfg(target_os = "linux")]
+mod pasted;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pictures;
 mod scene;
+#[cfg(target_os = "linux")]
+mod seat;
+#[cfg(target_os = "linux")]
+mod session;
 #[cfg(windows)]
 mod shell;
 mod silence;
@@ -39,6 +67,7 @@ mod sound;
 mod surface;
 #[cfg(test)]
 mod tests;
+mod tiles;
 mod transfer;
 #[cfg(test)]
 mod transfer_tests;
@@ -48,6 +77,9 @@ mod udp;
 mod update;
 mod vault;
 mod viewer;
+#[cfg(target_os = "linux")]
+mod x11;
+mod zgfx;
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -85,6 +117,10 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         profile: Profile,
     },
+    /// A desktop of its own on this computer that stays when you disconnect
+    #[cfg(target_os = "linux")]
+    #[command(subcommand)]
+    Session(session::Action),
     /// Open a desktop viewer. Asks once about a certificate the system does not trust
     Connect {
         /// DNS name or IP address
@@ -168,6 +204,10 @@ fn main() -> Result<()> {
     if let Command::Gui { link } = command {
         return desktop::run(link);
     }
+    #[cfg(target_os = "linux")]
+    if let Command::Session(action) = command {
+        return session::run(action);
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -175,6 +215,8 @@ fn main() -> Result<()> {
         .build()?;
     match command {
         Command::Gui { .. } => unreachable!(),
+        #[cfg(target_os = "linux")]
+        Command::Session(_) => unreachable!(),
         Command::Link(command) => link::command::run(command),
         #[cfg(windows)]
         Command::Mstsc(client) => client.launch(),

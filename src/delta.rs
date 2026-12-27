@@ -7,11 +7,11 @@ use std::sync::Arc;
 const TILE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Rect {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
 }
 
 pub struct Damage {

@@ -988,6 +988,7 @@ mod tests {
             metrics: Arc::default(),
             started: Arc::default(),
             refresh: Arc::default(),
+            graphics: Default::default(),
         };
         let remote = Fake::new(ToServer(None));
         let (typed, mut keys) = unbounded_channel();

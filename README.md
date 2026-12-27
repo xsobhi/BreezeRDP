@@ -2,7 +2,7 @@
 
 A small RDP host and desktop viewer for working over a limited connection. One Rust binary can share the primary monitor of a signed-in user, open a resizable viewer, or check local screen capture.
 
-By default the host mirrors the current desktop. Linux also has an optional virtual desktop launcher. Anyone at the host can see the same screen. The host has no separate login session, lock-screen access, background service or unattended startup. Use it with a trusted peer over a private network or VPN.
+By default the host mirrors the current desktop. Linux also has an optional virtual desktop launcher. Anyone at the host can see the same screen. Apart from [a Linux desktop that stays](#a-linux-desktop-that-stays), the host has no separate login session, lock-screen access, background service or unattended startup. Use it with a trusted peer over a private network or VPN.
 
 ## Try it on two computers
 
@@ -74,7 +74,36 @@ The server compares pixels and encodes RDP updates on the CPU. The normal Window
 
 The MSI installs the standard executable. To build the software capture variant from source, run `cargo build --release --locked --no-default-features`. Both versions need an unlocked graphical desktop. Neither can create a Windows login session. To connect to an existing Windows RDP service, use the viewer instructions below.
 
-## Running a separate desktop on Linux
+## A Linux desktop that stays
+
+`breezerdp session` gives one ordinary user a desktop on a server, like Remote Desktop Services on Windows. The desktop starts with the computer and keeps running when you disconnect. Signing in again, from the same or another computer, picks up where you were and closes the older connection. Any RDP client that supports Network Level Authentication can sign in.
+
+```sh
+sudo apt install xvfb dbus-daemon x11-xserver-utils x11-xkb-utils lxqt   # or xfce4
+breezerdp session setup --bind 192.168.1.25:3390
+loginctl enable-linger   # start with the computer, without anyone signed in
+```
+
+`setup` asks for a sign-in password, or makes one up with `--generate`, and keeps it with the certificate in `~/.config/breezerdp`, readable only by you. It prints the certificate fingerprint, which stays the same from then on. Run `setup` again to change the password or the address. The desktop and its programs keep running.
+
+`setup --system-password` uses the password your Linux user already has and stores none. NLA cannot do that, so the client sends the password inside TLS and `unix_chkpwd` of PAM checks it before anything is shown. Compare the certificate fingerprint when a client first asks: whoever you accept there gets this password. Clients that insist on NLA cannot sign in this way, and most show a general connection error for a wrong password.
+
+`breezerdp session code` adds a second step to that: it shows a key for an app like Google Authenticator, and from then on a page asks for the app's six digits after the password. Until they are right there is no desktop, no list of displays, no clipboard and no sound, and whoever is signed in stays. A code counts once, and five wrong ones close sign-in for that address like wrong passwords do. `--trust 10.0.0.0/8` asks nobody at those addresses, `--off` ends it. After a right code the same address is not asked again for 12 hours; `--remember 0` asks every time, another number sets the hours. The password is always needed, and restarting the host forgets all addresses. The clock of the computer has to be right.
+
+- The desktop is `~/.xsession` if you have one, otherwise LXQt or Xfce. To choose another, append `--` and the command.
+- The desktop never counts as idle, so no screensaver starts on it and it does not lock itself. It is behind the sign-in, and no monitor shows it.
+- The screen takes the size of the client's window, up to 5120×2880. Programs started after that use its scale.
+- The keyboard layout follows the client. `--keyboard us,ara` sets fixed layouts, switched with Alt+Shift.
+- If other X displays of your user are open, a page after signing in lets you choose one. Ctrl+Alt+Shift+D returns to it. Displays that BreezeRDP did not start keep their size and settings.
+- Copied text, files and folders travel both ways, up to 1000 files at a time. Those from the client are fetched when you paste, into a private folder that is emptied a minute after the client has gone. What takes longer than four seconds needs a second paste, and a small window tells how far it is. Sound needs `pulseaudio-utils` and plays with clients that know Opus or IMA ADPCM. `--no-sound` keeps it off.
+- After five wrong passwords in a row, sign-in closes for a minute, then for longer each time. With `--system-password` it closes only for the address they came from.
+- `--link`, together with `--system-password`, lets devices in that come through a tunnel of ours: over a socket in the user's runtime folder that nobody else can open, with the device's key in front. Wrong passwords count for each device, and a device is always asked for the code if there is one. Off unless you ask for it.
+- `--udp` offers UDP on the same port to clients that support it, and needs that port open for UDP too. On a line that loses packets typing gets faster, but the first picture does not.
+- Two user services do the work: `breezerdp-desktop` holds the desktop, `breezerdp-host` lets you in. `systemctl --user restart breezerdp-host` leaves the desktop alone. `systemctl --user disable --now breezerdp-host breezerdp-desktop` ends both. Save your work first.
+
+Clients that open the RDP graphics pipeline get only what changed: fills, moved areas, tiles they already have and exact text. Tiles a client kept from an earlier session are not sent again. Photos arrive as a rough picture first and become exact when the line is free. A video goes to clients with H.264 as H.264, if this computer has the OpenH264 library (`libopenh264-7` on Ubuntu 24.04, or [Cisco's](https://github.com/cisco/openh264/releases)); it is not part of BreezeRDP. Without it a video is sent as pictures. Other clients get compressed bitmaps.
+
+## Running a temporary desktop on Linux
 
 On Ubuntu 24.04, install the `.deb` and the optional desktop packages. Start the session from an ordinary user terminal on the host. A terminal over SSH works too. Replace the bind address with the host's private address.
 

@@ -114,3 +114,68 @@ The Linux desktop test in `tests/desktop.sh` starts two Xvfb servers. A fixture 
 In an X11 session identified by `XDG_SESSION_TYPE=x11`, BreezeRDP requests each image at the current capture rate. This avoids continuously capturing the root window while the encoder is waiting for network capacity. Wayland keeps a single capture stream open to avoid repeated portal requests.
 
 For a separate local display check, run `breezerdp check --roundtrip` from an unlocked desktop. It captures the actual primary monitor, connects a temporary local viewer with input disabled, waits for decoded updates covering every pixel, prints aggregate counts and closes. No files are recorded. The displayed time includes connection setup and first-frame pacing.
+
+## The Linux host beside xrdp
+
+Both on the same computer (4 cores of an ARM server, in use by other programs), one after the other, with FreeRDP 3 as the client of both at 1600×900. xrdp is version 0.9.24 with xorgxrdp 0.9.19, as Ubuntu 24.04 has it, with its own settings except for addresses, folders and the sign-in. The desktop has a terminal and a Chromium window. The line is simulated with `tc netem`. Two runs each, both given. Bytes are what the host sent. "Before" is commit 63d28a8, "now" the code of 26 December in the evening, measured later on the same day with the same script.
+
+| Line | | before | now | xrdp |
+| --- | --- | ---: | ---: | ---: |
+| 600 kbit/s, 150 ms round trip ±15 each way, 1.7% loss | first exact picture | 4.9 / 4.7 s | 5.8 / 5.4 s | 5.0 / 6.0 s |
+| | key to picture, median | 175 / 186 ms | 189 / 202 ms | 198 / 190 ms |
+| | 40 scroll steps, exact after the last one | 2.5 / 1.7 s, 225 / 275 kB | 2.2 / 2.5 s, 289 / 277 kB | 11.0 / 3.9 s, 3993 / 4248 kB |
+| | photo recognisable | 0.8 / 0.8 s | 0.9 / 0.7 s | 9.8 / 10.1 s |
+| | photo exact | 15.1 / 14.4 s | 14.0 / 15.6 s | 11.3 / 11.3 s |
+| | video 640×360, pictures a second | 8.3 / 9.1 | 10.3 / 9.1 | 0.9 / 2.1 |
+| 512 kbit/s, 100 ms | first exact picture | 3.8 / 3.8 s | 4.1 / 5.3 s | 4.4 / 4.4 s |
+| | key to picture, median | 117 / 171 ms | 127 / 168 ms | 130 / 127 ms |
+| | 40 scroll steps, exact after the last one | 1.8 / 3.2 s, 303 / 252 kB | 1.9 / 1.9 s, 318 / 373 kB | 21.1 / 21.0 s, 2504 / 2085 kB |
+| | photo recognisable | 0.6 / 1.2 s | 0.7 / 0.8 s | – / 11.6 s |
+| | photo exact | 14.5 / 16.9 s | 13.7 / 14.0 s | – / 12.7 s |
+| | video, pictures a second | 10.2 / 5.9 | 10.4 / – | 1.3 / 1.4 |
+| 2 Mbit/s, 150 ms, 1% loss | first exact picture | 4.1 / 5.9 s | 4.0 / 3.7 s | 3.2 / 3.3 s |
+| | key to picture, median | 170 / 185 ms | 194 / 220 ms | 172 / 178 ms |
+| | 40 scroll steps, exact after the last one | 0.7 / 1.4 s, 359 / 345 kB | 1.6 / 1.8 s, 652 / 563 kB | 3.6 / 2.5 s, 810 / 990 kB |
+| | photo recognisable | 0.5 / 0.7 s | 0.6 / 0.7 s | 3.5 / 6.9 s |
+| | photo exact | 6.7 / 11.9 s | 10.7 / 8.3 s | 3.9 / 7.7 s |
+| | video, pictures a second | 9.0 / 10.3 | 8.4 / 9.1 | 3.6 / 3.0 |
+| 20 Mbit/s, 30 ms | first exact picture | 1.3 / 1.7 s | 1.4 / 0.9 s | 1.5 / 0.8 s |
+| | key to picture, median | 75 / 49 ms | 54 / 42 ms | 95 / 48 ms |
+| | 40 scroll steps, exact after the last one | 1.2 / 0.3 s, 258 / 307 kB | 0.4 / 0.3 s, 344 / 359 kB | 0.8 / 1.2 s, 10301 / 10293 kB |
+| | photo recognisable | 0.6 / 0.5 s | 0.6 / 0.5 s | 0.6 / 0.8 s |
+| | photo exact | 4.9 / 3.6 s | 0.9 / 0.7 s | 0.6 / 0.8 s |
+| | video, pictures a second | 11.9 / 9.2 | 16.9 / 21.7 | 19.9 / 20.1 |
+
+What it shows: scrolling, photos and video are much quicker on slow lines. Keys are not. At 20 Mbit/s a photo is now exact about as soon as with xrdp, and a video of 25 pictures a second has 17 to 22 instead of 9 to 12, with a seventh of the bytes. Up to 2 Mbit/s a photo still becomes exact later than with xrdp, because a rough one is sent first and the exact one waits until nothing moves. At 2 Mbit/s scrolling now costs about twice the bytes of before, with as many pictures and the same median time until it is exact (1.5 s over four and three runs in turns). A missing value is a run in which the page did not change, or in which it was not measured. FreeRDP as used here has no H.264, so these videos went out as pictures. Scrolling was done with the arrow key.
+
+The first picture varies most, because a lost packet costs a round trip. More runs in turns, seconds until it is exact, median:
+
+| Line | runs | before | now | xrdp |
+| --- | ---: | ---: | ---: | ---: |
+| 2 Mbit/s, 150 ms, 1% loss | 17, 8, 16 | 4.3 | 4.0 | 3.7 |
+| 2 Mbit/s, 150 ms, no loss | 4 each | 3.8 | 3.4 | 3.3 |
+| 600 kbit/s, 150 ms, 1.7% loss | 7 each | 5.0 | 5.1 | |
+| 512 kbit/s, 100 ms | 7 each | 4.1 | 4.0 | |
+
+## H.264 for a video on the Linux host
+
+The BreezeRDP viewer with an H.264 decoder built in for the test, 640×360 at 25 pictures a second beside a terminal, 600 kbit/s, 100 ms round trip, 1.5% loss. Two runs each of 20 s, taken in turns.
+
+| | as pictures | H.264 (OpenH264 2.4.1) |
+| --- | ---: | ---: |
+| pictures a second | 8.2 / 14.4 | 22.1 / 23.1 |
+| kB a second | 35 / 66 | 45 / 51 |
+| processor of the host, one core | 11 / 19% | 10 / 11% |
+| key to picture, median | 279 / 316 ms | 232 / 272 ms |
+
+The differences between runs come from other programs on this computer.
+
+A video of 60 pictures a second in the same test, runs in turns, before / now. Two of three rounds at most, those with the least load:
+
+| Line | runs | pictures a second | key to picture, median |
+| --- | ---: | ---: | ---: |
+| 600 kbit/s, 100 ms, 1.5% loss | 2 | 22, 24 / 25, 25 | 227, 202 / 233, 196 ms |
+| 3 Mbit/s, 100 ms | 2 | 25, 26 / 56, 44 | 209, 196 / 188, 212 ms |
+| 20 Mbit/s, 30 ms | 2 | 25, 27 / 52, 54 | 91, 113 / 116, 114 ms |
+
+Below 1 Mbit/s a video stays at about 25 pictures a second and leaves half of the line to the rest. In the third round, when the speed of the line was taken for higher, it had 40, and the keys were no slower than before (272 against 325 ms).
