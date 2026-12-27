@@ -763,6 +763,7 @@ impl Work {
                     _ => line,
                 };
                 canvas.run_bytes = 4. * self.ratio;
+                canvas.focus = layout.pointed().map(|(x, y)| (x.into(), y.into()));
                 for command in canvas.settle(now, speed) {
                     self.encode(&mut batch, &mut canvas, command)?;
                 }

@@ -343,6 +343,7 @@ impl Controller {
         }
     }
     fn position(&mut self, x: u16, y: u16) {
+        self.remote.point(x, y);
         if let Some(d) = &mut self.device {
             let remote = self.remote.current();
             // The screen of a seat always has the size the client sees.

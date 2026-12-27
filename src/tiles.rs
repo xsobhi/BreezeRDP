@@ -28,9 +28,13 @@ const SHARPEN: Duration = Duration::from_millis(100);
 const SOON: f64 = 1.;
 /// This many tiles with a large change make a scene.
 const MANY: usize = 6;
-/// A scene is exact if that takes no longer than this, in seconds. A band of
-/// text or pictures that gets better is about as long.
+/// A scene is exact if that takes no longer than this, in seconds.
 const EXACT_TIME: f64 = 0.15;
+/// All that is rough gets better in one step if the line needs no more seconds
+/// for it, and otherwise in parts that take about so long. Small ones look like a
+/// curtain of boxes on a slow line. What the user does goes between.
+const AT_ONCE: f64 = 2.5;
+const PART: f64 = 1.;
 const EXACT_VIDEO: f64 = 0.02;
 /// The better of the two rough pictures is taken up to this time.
 const ROUGH_TIME: f64 = 0.2;
@@ -271,6 +275,8 @@ pub struct Canvas {
     pub stages: bool,
     /// Compressed text takes about this many bytes per run of colour.
     pub run_bytes: f64,
+    /// Where the user points. What is near it gets sharp first.
+    pub focus: Option<(usize, usize)>,
     /// Bytes for a pixel of an exact photo.
     pub photo_bytes: f64,
     scene: Option<Scene>,
@@ -319,6 +325,7 @@ impl Canvas {
             rough: true,
             stages: false,
             run_bytes: 1.5,
+            focus: None,
             photo_bytes: PHOTO_BYTES,
             scene: None,
             later: Vec::new(),
@@ -337,6 +344,7 @@ impl Canvas {
             films: self.films,
             photo_bytes: self.photo_bytes,
             stages: self.stages,
+            focus: self.focus,
             ..Self::new(width, height, 0)
         };
     }
@@ -1408,11 +1416,11 @@ impl Canvas {
         speed: Option<f64>,
         quick: bool,
     ) -> Result<(), Option<Duration>> {
-        let budget = speed.unwrap_or(UNMEASURED) * EXACT_TIME;
+        let speed = speed.unwrap_or(UNMEASURED);
         let mut soonest: Option<Duration> = None;
         // Better pictures are only worth it if the exact ones take a while.
         for &photos in &[false, true][..2 - usize::from(quick)] {
-            let (mut bytes, mut band) = (0., Vec::new());
+            let mut band = Vec::new();
             for i in 0..self.tiles.len() {
                 let tile = self.tiles[i];
                 let goal = if photos {
@@ -1435,19 +1443,31 @@ impl Canvas {
                     soonest = Some(soonest.map_or(wait, |s| s.min(wait)));
                     continue;
                 }
+                band.push(i);
+            }
+            band.sort_by_key(|&i| self.away(i));
+            let (mut bytes, mut part) = (0., 0);
+            for (n, &i) in band.iter().enumerate() {
                 let whole = self.tile_rect(i);
                 self.tiles[i].kind = self.look(whole);
                 self.tiles[i].dirty = Some(whole);
                 bytes += if photos { 700. } else { self.cost(i) };
-                self.tiles[i].before = tile.quality;
-                self.tiles[i].staged = true;
-                band.push(i);
-                if bytes > budget {
+                self.tiles[i].dirty = None;
+                if bytes <= speed * PART {
+                    part = n + 1;
+                }
+                if bytes > speed * AT_ONCE {
+                    band.truncate(part.max(1));
                     break;
                 }
             }
             if !band.is_empty() {
-                band.reverse();
+                for &i in &band {
+                    self.tiles[i].dirty = Some(self.tile_rect(i));
+                    self.tiles[i].before = self.tiles[i].quality;
+                    self.tiles[i].staged = true;
+                }
+                band.sort_by(|a, b| b.cmp(a));
                 self.queue = band;
                 self.scene = Some(Scene {
                     started: at,
@@ -1461,6 +1481,14 @@ impl Canvas {
             }
         }
         Err(soonest)
+    }
+
+    /// Tiles between this one and the pointer, or the top without one.
+    fn away(&self, i: usize) -> usize {
+        let (row, col) = (i / self.cols, i % self.cols);
+        self.focus.map_or(row, |(x, y)| {
+            row.abs_diff(y / TILE).max(col.abs_diff(x / TILE))
+        })
     }
 
     /// Seconds until everything shown is exact, if nothing else happens.
@@ -1968,6 +1996,50 @@ mod tests {
                 old = new;
             }
         }
+    }
+
+    /// The screen after each step in which it gets better.
+    fn steps(rig: &mut Rig, speed: f64) -> Vec<Vec<u32>> {
+        let mut out = Vec::new();
+        loop {
+            match rig.canvas.next(rig.at, Some(speed), true) {
+                Next::Op(op) => {
+                    rig.client.apply(&rig.canvas, op);
+                    if rig.client.log.pop() == Some("show") {
+                        out.push(rig.client.screen.clone());
+                    }
+                }
+                Next::Later(time) if time < Duration::from_secs(1) => rig.at += time,
+                _ => return out,
+            }
+        }
+    }
+
+    #[test]
+    fn a_blurry_page_gets_sharp_in_few_steps_and_first_at_the_pointer() {
+        let blurry = |speed| {
+            let mut rig = Rig::new(W, H, 100);
+            rig.canvas.stages = true;
+            rig.canvas.focus = Some((600, 400));
+            rig.show(&page(0), speed);
+            assert!(rig.client.screen != page(0), "Already sharp");
+            rig
+        };
+        let all = page(0);
+        // Seconds for the whole page: about one, and many.
+        let total = blurry(SLOW).canvas.rest(Some(1.));
+        let quick = steps(&mut blurry(total), total);
+        assert_eq!(quick.len(), 1, "All in one step");
+        assert_eq!(quick[0], all);
+        let slow = steps(&mut blurry(total / 8.), total / 8.);
+        assert!((5..=16).contains(&slow.len()), "{} steps", slow.len());
+        let (here, far) = (400 * W + 576..400 * W + 640, 0..64);
+        assert_eq!(slow[0][here.clone()], all[here]);
+        let row = |screen: &[u32]| {
+            (0..64).all(|y| screen[y * W..][far.clone()] == all[y * W..][far.clone()])
+        };
+        assert!(!row(&slow[0]) && row(slow.last().unwrap()));
+        assert_eq!(slow.last().unwrap(), &all);
     }
 
     #[test]

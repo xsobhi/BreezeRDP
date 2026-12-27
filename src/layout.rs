@@ -22,6 +22,8 @@ pub struct Layout {
     /// For `breezerdp session`: the client sees screens in their real size.
     seat: bool,
     sizes: Arc<Mutex<Sizes>>,
+    /// Where the client last put the pointer.
+    pointer: Arc<Mutex<Option<(u16, u16)>>>,
 }
 
 struct Sizes {
@@ -41,6 +43,7 @@ impl Layout {
         Self {
             limit,
             seat: false,
+            pointer: Arc::default(),
             sizes: Arc::new(Mutex::new(Sizes {
                 current: limit,
                 pending: None,
@@ -59,6 +62,14 @@ impl Layout {
             seat: true,
             ..Self::new(now)
         }
+    }
+
+    pub fn point(&self, x: u16, y: u16) {
+        *self.pointer.lock().unwrap() = Some((x, y));
+    }
+
+    pub fn pointed(&self) -> Option<(u16, u16)> {
+        *self.pointer.lock().unwrap()
     }
 
     pub fn seat(&self) -> bool {
