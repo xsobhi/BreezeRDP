@@ -456,7 +456,7 @@ impl Worker {
         // The clipboard channel, the watch over UDP and the line's figures go by
         // the clock: soon after something happened, seldom while nothing does, to
         // let the phone sleep.
-        const SOON: Duration = Duration::from_millis(50);
+        const SOON: Duration = Duration::from_millis(20);
         const IDLE: Duration = Duration::from_millis(250);
         let mut tick = Instant::now();
         loop {
