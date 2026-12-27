@@ -11,6 +11,8 @@ use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 use tokio::{net::TcpListener, time::timeout};
 
+const EMPTY: Duration = Duration::from_secs(8);
+
 pub async fn roundtrip() -> Result<()> {
     timeout(Duration::from_secs(30), Box::pin(run()))
         .await
@@ -73,8 +75,24 @@ async fn run() -> Result<()> {
         let (width, height) = (usize::from(size.width), usize::from(size.height));
         let mut drawn = vec![false; width * height];
         let mut remaining = drawn.len();
-        while remaining > 0 {
-            let outputs = session.read().await.context(
+        // The graphics pipeline starts with an empty picture. That is no desktop
+        // yet, so a picture of one colour gets some time to become one.
+        let mut empty = None::<Instant>;
+        loop {
+            if remaining == 0 {
+                let since = empty.get_or_insert_with(Instant::now).elapsed();
+                match capture::check_content(session.image.data()) {
+                    Err(e) if since > EMPTY => return Err(e),
+                    Err(_) => {}
+                    Ok(()) => break,
+                }
+            }
+            let next = match timeout(Duration::from_secs(1), session.read()).await {
+                Err(_) if remaining == 0 => continue,
+                Err(_) => session.read().await,
+                Ok(next) => next,
+            };
+            let outputs = next.context(
                 "Desktop stream ended before the first full image. Run breezerdp check on the host.",
             )?;
             for output in &outputs {
@@ -92,7 +110,6 @@ async fn run() -> Result<()> {
             }
             session.outputs(outputs).await?;
         }
-        capture::check_content(session.image.data())?;
         println!(
             "Decoded the full {width} x {height} desktop over loopback in {:.2} s. {} host bytes including setup. No pixels saved.",
             started.elapsed().as_secs_f64(),

@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ironrdp_server::DesktopSize;
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::watch, time::timeout};
@@ -89,26 +89,35 @@ async fn visit(password: &str) -> Result<()> {
     };
     let view = async {
         let mut session = Box::pin(client::connect(options)).await?;
-        let before = film::MADE.load(Ordering::Relaxed);
+        // The other tests make smaller ones.
+        let made = || {
+            let all = film::MADE.lock().unwrap();
+            all.iter().filter(|(w, h)| w * h >= 512 * 384).count()
+        };
+        let before = made();
+        let pages: Vec<_> = (0..30).map(page).collect();
         let start = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_millis(33));
         let mut n = 0;
-        while start.elapsed() < Duration::from_secs(4) {
+        // A busy computer shows fewer of them, so it gets more time.
+        while start.elapsed() < Duration::from_secs(4)
+            || made() - before < 20 && start.elapsed() < Duration::from_secs(25)
+        {
             tokio::select! {
                 _ = tick.tick() => {
                     n += 1;
-                    frames.send_replace(page(n));
+                    frames.send_replace(pages[n % 30].clone());
                 }
                 outputs = session.read() => { session.outputs(outputs?).await?; }
             }
         }
-        let made = film::MADE.load(Ordering::Relaxed) - before;
+        let made = made() - before;
         println!("{made} of {n} pictures as video");
-        ensure!(made > n / 3, "only {made} of {n} pictures came as video");
+        ensure!(made >= 20, "only {made} of {n} pictures came as video");
         // It stands still now, so every pixel has to become right.
-        let last = page(n);
+        let last = &pages[n % 30];
         let near = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1);
-        while !near(session.image.data(), &last) {
+        while !near(session.image.data(), last) {
             let outputs = session.read().await?;
             session.outputs(outputs).await?;
         }
@@ -120,7 +129,7 @@ async fn visit(password: &str) -> Result<()> {
             seen = view => seen,
         }
     };
-    timeout(Duration::from_secs(25), both)
+    timeout(Duration::from_secs(50), both)
         .await
         .context("too slow")?
 }

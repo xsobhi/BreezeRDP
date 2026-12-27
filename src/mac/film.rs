@@ -29,9 +29,9 @@ pub fn available() -> bool {
     })
 }
 
-/// Pictures made by all films.
+/// The size of each picture that became video, for tests.
 #[cfg(test)]
-pub static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static MADE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// What came out of the last picture.
 #[derive(Default)]
@@ -212,7 +212,7 @@ impl Film {
         let made = std::mem::take(&mut *self.made.lock().unwrap());
         ensure!(made.status == 0, "VideoToolbox failed: {}", made.status);
         #[cfg(test)]
-        MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MADE.lock().unwrap().push((self.width, self.height));
         made.sample.as_ref().map_or(Ok(Vec::new()), stream)
     }
 

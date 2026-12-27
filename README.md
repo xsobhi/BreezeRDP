@@ -232,7 +232,7 @@ The executable is in `target/release`. To package a release locally, run `bash p
 | Platform | Capture and input | Verification |
 | --- | --- | --- |
 | Windows | Windows Graphics Capture or GDI and standard desktop input | Built on Windows 11 x64. Captured a visible 1920×1080 desktop and decoded a 1024×576 version over an authenticated loopback session. Input tests use a test receiver. |
-| macOS | ScreenCaptureKit and Accessibility input | Requires Screen Recording permission and Accessibility for control. Built and tested on an M4 with macOS 27: sign-in, and video over an authenticated loopback session with made-up pictures. Capture of a real screen and input are pending. |
+| macOS | ScreenCaptureKit and Accessibility input | Requires Screen Recording permission and Accessibility for control. Built and tested on an M4 with macOS 27: sign-in, and video with made-up pictures, and a real 1920×1080 screen decoded at 1024×576, over authenticated loopback sessions. Input is pending. |
 | Linux X11 | XCap and X11 input | Use an existing desktop or launch a virtual one. CI exercises capture, click and key input on virtual X11 displays. |
 | Linux Wayland | Experimental view-only capture through the compositor or portal | Use X11 for control. Portal availability depends on the desktop. |
 
