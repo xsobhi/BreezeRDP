@@ -60,7 +60,7 @@ fun LastComputer(computer: Computer, actions: Actions, modifier: Modifier = Modi
     CompositionLocalProvider(LocalContentColor provides Color.White) {
         Box(modifier.fillMaxWidth().clip(MaterialTheme.shapes.extraLarge).background(Brand).computer({ menu = true }) { actions.connect(computer) }) {
             // The icon's wind, blowing off the end of the panel.
-            Breeze(Color.White.copy(alpha = 0.13f), Modifier.align(Alignment.BottomEnd).offset(x = 26.dp, y = 6.dp).size(190.dp, 124.dp))
+            if (!low()) Breeze(Color.White.copy(alpha = 0.13f), Modifier.align(Alignment.BottomEnd).offset(x = 26.dp, y = 6.dp).size(190.dp, 124.dp))
             if (low()) Row(Modifier.padding(start = 22.dp, top = 12.dp, end = 6.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(end = 16.dp)) {
                     Name(computer)
