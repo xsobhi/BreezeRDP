@@ -44,6 +44,9 @@ class Question(texts: Array<String>) {
 /** The computer said no to the account, not to the line: worth another try with other words. */
 fun aboutTheAccount(why: String) = Regex("password|account", RegexOption.IGNORE_CASE).containsMatchIn(why)
 
+/** A plain no to the password. A line that drops while signing in only asks to check it. */
+fun wrongPassword(why: String) = why.startsWith("Wrong ")
+
 /**
  * Password, then the certificate question if there is one, then the desktop.
  * The password stays here, in memory, only until the desktop shows.
@@ -183,8 +186,7 @@ class Connect(
     fun closed(why: String) {
         if (why.isEmpty()) return activity.finish()
         if (stage == Stage.Connecting && aboutTheAccount(why)) {
-            computer.sealed = "" // it does not open this computer
-            computers.save(computer)
+            if (wrongPassword(why)) computers.save(computer.apply { sealed = "" })
             ask(why)
         } else stage = Stage.Ended(why)
     }

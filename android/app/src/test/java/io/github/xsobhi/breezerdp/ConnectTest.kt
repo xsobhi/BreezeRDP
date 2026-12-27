@@ -161,5 +161,7 @@ class ConnectTest {
         assertTrue(aboutTheAccount("The computer refused the sign-in. Check the user name and password."))
         assertTrue(aboutTheAccount("The computer does not allow this account to sign in remotely."))
         assertFalse(aboutTheAccount("The computer cannot be reached."))
+        assertTrue(wrongPassword("Wrong user name or password."))
+        assertFalse(wrongPassword("The computer ended the sign-in. Check the user name and password."))
     }
 }

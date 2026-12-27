@@ -72,6 +72,8 @@ class ComputersActivity : ComponentActivity() {
 
     private fun delete(computer: Computer) {
         computers.delete(computer)
+        // Parts of its desktop the engine kept. The others' are only fetched again.
+        filesDir.resolve("pictures").deleteRecursively()
         show()
     }
 
