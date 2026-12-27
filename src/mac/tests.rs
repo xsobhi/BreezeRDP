@@ -238,6 +238,74 @@ async fn a_wrong_password_shows_nothing() {
     assert!(format!("{end:#}").contains("Check the user name and password"));
 }
 
+/// It starts small, and gets every pixel when the line turns out to be fast.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fast_line_gets_a_larger_picture() {
+    let identity = auth::identity().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (frames, rx) = watch::channel(page(0));
+    let size = |width, height| DesktopSize { width, height };
+    let full = size(W as u16, H as u16);
+    let layout = Layout::growing(size(480, 320), full);
+    let display = Display {
+        layout: layout.clone(),
+        max_kbps: None,
+        source: Source::Test(rx, (full.width, full.height)),
+        profile: Profile::Balanced,
+        bytes: Arc::default(),
+        metrics: Arc::default(),
+        started: Arc::default(),
+        refresh: Arc::default(),
+        graphics: Default::default(),
+    };
+    let control = host::Control::default();
+    let serve = async {
+        let (tcp, _) = listener.accept().await?;
+        let door = SignIn::Account(super::user::tests::guard());
+        let input = Controller::new(false, layout)?;
+        let host = host::connection(tcp, &identity, door, input, display, &control, false);
+        Box::pin(host).await
+    };
+    let view = async {
+        let mut session =
+            Box::pin(client::connect(options(port, identity.pin, "right one"))).await?;
+        ensure!(session.image.width() == 480, "not small at first");
+        // Pictures that stay until they are exact, so that the line is busy and
+        // shows what it takes.
+        let mut seed = 1_u32;
+        let mut tick = tokio::time::interval(Duration::from_millis(1500));
+        while session.image.width() == 480 {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let noise = (0..W * H).flat_map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        [(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8, 255]
+                    });
+                    frames.send_replace(Arc::new(noise.collect()));
+                }
+                outputs = session.read() => { session.outputs(outputs?).await?; }
+            }
+        }
+        let last = page(7);
+        frames.send_replace(last.clone());
+        while session.image.data() != &last[..] {
+            let outputs = session.read().await?;
+            session.outputs(outputs).await?;
+        }
+        ensure!((session.image.width(), session.image.height()) == (full.width, full.height));
+        session.close().await
+    };
+    let both = async {
+        tokio::select! {
+            end = serve => end.context("The host ended first").and(Err(anyhow::anyhow!("ended"))),
+            seen = view => seen,
+        }
+    };
+    let seen = timeout(Duration::from_secs(40), both).await;
+    seen.expect("too slow").unwrap();
+}
+
 /// Remote Desktop asks for the password by itself if NLA is offered.
 #[tokio::test(flavor = "multi_thread")]
 async fn nla_from_the_second_sign_in_on() {

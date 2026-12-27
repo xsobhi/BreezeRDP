@@ -3,6 +3,7 @@
 //! much the line can take. While the line is busy nothing is read, so what is
 //! sent next is always the newest state.
 use crate::{
+    Profile,
     capture::{Display, Snapshot},
     delta::Rect,
     pacing::Pacer,
@@ -645,7 +646,14 @@ impl Work {
                 crate::pointers::Pointers::new(ctx.pointer_cache_size, ctx.max_pointer_size);
             return Ok(Feed::View(view, pointers));
         }
-        let pace = 1000 / u64::from(self.display.profile.fps());
+        // macOS shows 60 pictures a second and leaves out whole ones: 25 would
+        // become 20.
+        let fps = match self.display.profile {
+            _ if self.display.layout.wide() => 60,
+            Profile::Balanced if cfg!(target_os = "macos") => 30,
+            profile => profile.fps(),
+        };
+        let pace = 1000 / u64::from(fps);
         let mut frames = self.display.frames(Arc::new(pace.into()))?;
         frames.mark_changed();
         Ok(Feed::Frames(frames))
@@ -701,8 +709,12 @@ impl Work {
                 canvas.remember(kept);
                 self.settled = Some(Instant::now());
             }
+            let speed = self.pacer.speed();
+            let turned = speed.is_some_and(|s| layout.line(s, Instant::now()));
             if let Some(size) = layout.apply() {
                 self.resize(&mut canvas, size)?;
+                self.reread(&mut feed)?;
+            } else if turned {
                 self.reread(&mut feed)?;
             }
             let now = Instant::now();

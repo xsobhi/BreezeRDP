@@ -2,7 +2,15 @@
 //! physical monitor, and cannot ask the host to exceed the selected profile.
 //! The virtual screen of `breezerdp session` does take the size asked for.
 use ironrdp_server::DesktopSize;
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+/// Bytes per second from which a client gets all it can show.
+const FAST: f64 = 375_000.;
+/// How long a line has to be fast, or slow again, until that counts.
+const HOLDS: Duration = Duration::from_secs(3);
 
 /// What a seat shows, and with that who decides about its size.
 #[derive(Clone, PartialEq)]
@@ -19,6 +27,8 @@ pub enum Place {
 #[derive(Clone)]
 pub struct Layout {
     limit: DesktopSize,
+    /// The limit on a fast line, if that is another one.
+    full: Option<DesktopSize>,
     /// For `breezerdp session`: the client sees screens in their real size.
     seat: bool,
     sizes: Arc<Mutex<Sizes>>,
@@ -28,6 +38,12 @@ pub struct Layout {
 
 struct Sizes {
     current: DesktopSize,
+    /// The line turned out to be fast.
+    wide: bool,
+    /// Since when it looks like the other kind.
+    turning: Option<Instant>,
+    /// What the client asked for last, whatever it got.
+    first: Option<(u32, u32)>,
     pending: Option<DesktopSize>,
     place: Place,
     /// Asked for by the client last.
@@ -42,10 +58,14 @@ impl Layout {
     pub fn new(limit: DesktopSize) -> Self {
         Self {
             limit,
+            full: None,
             seat: false,
             pointer: Arc::default(),
             sizes: Arc::new(Mutex::new(Sizes {
                 current: limit,
+                wide: false,
+                turning: None,
+                first: None,
                 pending: None,
                 place: Place::Page,
                 #[cfg(target_os = "linux")]
@@ -54,6 +74,64 @@ impl Layout {
                 scale: 100,
             })),
         }
+    }
+
+    /// Starts with `limit`, and may grow to `full` on a fast line.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn growing(limit: DesktopSize, full: DesktopSize) -> Self {
+        Self {
+            full: Some(full),
+            ..Self::new(limit)
+        }
+    }
+
+    /// The size the client has when it connects. It gets no more than that, as
+    /// some clients show bars to scroll instead of a smaller picture.
+    pub fn greet(&self, width: u16, height: u16) {
+        self.sizes.lock().unwrap().first = Some((width.into(), height.into()));
+    }
+
+    /// Takes the speed of the line in bytes per second. True when it turned out
+    /// to be a fast one, or a slow one after all.
+    pub fn line(&self, speed: f64, now: Instant) -> bool {
+        if self.full.is_none() {
+            return false;
+        }
+        let (wide, asked, size) = {
+            let mut state = self.sizes.lock().unwrap();
+            let turns = if state.wide {
+                speed < FAST / 3.
+            } else {
+                speed >= FAST
+            };
+            if !turns {
+                state.turning = None;
+                return false;
+            }
+            // Mobile lines are fast for a moment at times.
+            if now - *state.turning.get_or_insert(now) < HOLDS {
+                return false;
+            }
+            state.turning = None;
+            state.wide = !state.wide;
+            let size = state.pending.unwrap_or(state.current);
+            (state.wide, state.first, size)
+        };
+        if let Some((width, height)) = asked
+            && let Some(next) = self.fit(width, height)
+            && if wide {
+                next.width > size.width
+            } else {
+                size.width > self.limit.width
+            }
+        {
+            self.request(width, height);
+        }
+        true
+    }
+
+    pub fn wide(&self) -> bool {
+        self.sizes.lock().unwrap().wide
     }
 
     #[cfg(target_os = "linux")]
@@ -118,25 +196,31 @@ impl Layout {
         self.sizes.lock().unwrap().current
     }
 
-    pub fn request(&self, width: u32, height: u32) {
+    /// The largest size of the right shape in this one, within the limit.
+    fn fit(&self, width: u32, height: u32) -> Option<DesktopSize> {
         if !(200..=8192).contains(&width) || !(200..=8192).contains(&height) {
-            return;
+            return None;
         }
         let (width, height) = if self.seat {
             (width, height)
         } else {
-            let (w, h) = (u32::from(self.limit.width), u32::from(self.limit.height));
+            let limit = self.full.filter(|_| self.wide()).unwrap_or(self.limit);
+            let (w, h) = (u32::from(limit.width), u32::from(limit.height));
             let width = width.min(w).min(height * w / h) & !3;
             (width, (width * h / w) & !1)
         };
-        if width < 200 || height < 200 {
-            return;
-        }
-        let next = DesktopSize {
+        (width >= 200 && height >= 200).then_some(DesktopSize {
             width: width as u16,
             height: height as u16,
+        })
+    }
+
+    pub fn request(&self, width: u32, height: u32) {
+        let Some(next) = self.fit(width, height) else {
+            return;
         };
         let mut state = self.sizes.lock().unwrap();
+        state.first = Some((width, height));
         #[cfg(target_os = "linux")]
         {
             state.wanted = next;
@@ -191,6 +275,42 @@ fn a_foreign_display_keeps_its_size() {
     l.request(800, 600);
     assert!(l.apply().is_none());
     assert_eq!((l.current().width, l.wanted().width), (1920, 800));
+}
+
+#[test]
+fn a_fast_line_gets_what_the_client_can_show() {
+    let size = |width, height| DesktopSize { width, height };
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let after = |client: (u16, u16)| {
+        let l = Layout::growing(size(1600, 900), size(2560, 1440));
+        l.greet(client.0, client.1);
+        assert!(l.apply().is_none(), "It starts small");
+        // A moment is not enough.
+        assert!(!l.line(FAST, at(0)) && !l.line(FAST / 2., at(4)));
+        assert!(!l.line(FAST, at(5)) && !l.line(FAST, at(7)) && !l.wide());
+        assert!(l.line(FAST, at(8)) && !l.line(FAST, at(20)) && l.wide());
+        let wide = l.apply().map(|s| (s.width, s.height));
+        // A line that is a little slower keeps it, a slow one does not.
+        assert!(!l.line(FAST / 2., at(30)) && !l.line(FAST / 2., at(40)));
+        assert!(!l.line(FAST / 4., at(50)) && l.line(FAST / 4., at(53)) && !l.wide());
+        assert_eq!(l.apply().is_some(), wide.is_some());
+        assert_eq!(l.current().width, 1600);
+        wide
+    };
+    assert_eq!(after((1920, 1080)), Some((1920, 1080)));
+    assert_eq!(after((2400, 1080)), Some((1920, 1080)));
+    assert_eq!(after((3840, 2160)), Some((2560, 1440)));
+    // Never smaller than it was.
+    assert_eq!(after((1280, 720)), None);
+    // What was asked for later counts, though it did not fit then.
+    let l = Layout::growing(size(1600, 900), size(2560, 1440));
+    l.request(2560, 1440);
+    assert!(l.apply().is_none());
+    assert!(!l.line(FAST, at(0)) && l.line(FAST, at(3)));
+    assert_eq!(l.apply().unwrap().width, 2560);
+    let l = Layout::new(size(1600, 900));
+    assert!(!l.line(FAST, at(0)) && !l.line(FAST, at(3)));
 }
 
 #[test]
