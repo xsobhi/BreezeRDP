@@ -1,241 +1,183 @@
 package io.github.xsobhi.breezerdp
 
-import android.app.Activity
-import android.app.AlertDialog
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.os.Looper
+import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.view.KeyEvent
-import android.view.View
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.TextView
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextReplacement
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
-import org.robolectric.annotation.Implementation
-import org.robolectric.annotation.Implements
-import org.robolectric.shadows.ShadowDialog
-import org.robolectric.shadows.ShadowParcelFileDescriptor
 import java.io.File
-
-/** The core, pretended: the screens run without the Rust library. */
-@Implements(Native::class)
-class FakeNative {
-    companion object {
-        val sent = mutableListOf<String>()
-        @Volatile var events = ArrayDeque<String>()
-        @Volatile var current = 0L
-    }
-
-    @Implementation fun probe(host: String, port: Int, trusted: String): Array<String>? = null
-
-    @Implementation fun open(host: String, port: Int, user: String, domain: String, password: String, profile: Int, trusted: String) = ++current
-
-    @Implementation fun event(handle: Long, waitMs: Int): String? {
-        // The threads of earlier tests end, and take nothing from this one.
-        if (handle != current) return "closed "
-        synchronized(sent) { events.removeFirstOrNull() }?.let { return it }
-        Thread.sleep(20)
-        return null
-    }
-
-    @Implementation fun draw(handle: Long, bitmap: Bitmap, whole: Boolean): Boolean {
-        val canvas = Canvas(bitmap)
-        canvas.drawColor(Color.rgb(25, 77, 181))
-        canvas.drawRect(300f, 200f, 900f, 600f, android.graphics.Paint().apply { color = Color.WHITE })
-        return true
-    }
-
-    @Implementation fun input(handle: Long, kind: Int, a: Int, b: Int) { sent += "$kind $a $b" }
-    @Implementation fun type(handle: Long, typed: String, keys: Boolean) { sent += "type $typed $keys" }
-    @Implementation fun resize(handle: Long, width: Int, height: Int, scale: Int) { sent += "resize $width $height $scale" }
-    @Implementation fun reconnect(handle: Long) {}
-    @Implementation fun setClipboard(handle: Long, copied: String) {}
-    @Implementation fun takeClipboard(handle: Long) = ""
-    @Implementation fun sendFiles(handle: Long, names: Array<String>, fds: IntArray): Boolean {
-        sent += "send ${names.joinToString()}"
-        return true
-    }
-    @Implementation fun remoteFiles(handle: Long) = arrayOf("report.pdf", "1200", "photo.jpg", "")
-    @Implementation fun saveFile(handle: Long, index: Int, fd: Int): Boolean { sent += "save $index"; return false }
-    @Implementation fun stopSaving(handle: Long) {}
-    @Implementation fun close(handle: Long) { sent += "close" }
-    @Implementation fun free(handle: Long) {}
-}
-
-// The real detachFd needs internals that the desktop's Java does not have.
-@Implements(ParcelFileDescriptor::class)
-class FakeDescriptor : ShadowParcelFileDescriptor() {
-    @Implementation fun detachFd() = 7
-}
 
 @RunWith(RobolectricTestRunner::class)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 @Config(sdk = [34], shadows = [FakeNative::class, FakeDescriptor::class], qualifiers = "w360dp-h780dp-xxhdpi")
 class ScreensTest {
-    private val shots = System.getProperty("breeze.shots")
+    @get:Rule val rule = createEmptyComposeRule()
+    private val stand = Stand(rule)
+    private val sent get() = FakeNative.sent
 
-    @Before fun clear() {
-        FakeNative.sent.clear()
-        FakeNative.current++ // before the events: threads of earlier tests must not take them
-        FakeNative.events = ArrayDeque(listOf("size 1600 900", "changed"))
+    @After fun close() = stand.close()
+    @Before fun clear() = FakeNative.reset()
+
+    /** Keys lie outside a sliding row's sight as often as not: they are pressed by name. */
+    private fun key(words: String) {
+        rule.onNode(hasContentDescription(words)).performSemanticsAction(SemanticsActions.OnClick)
+        stand.idle()
     }
 
-    private fun idle() {
-        repeat(10) { Thread.sleep(30); shadowOf(Looper.getMainLooper()).idle() }
-    }
-
-    private fun all(view: View): List<View> =
-        listOf(view) + ((view as? ViewGroup)?.let { g -> (0 until g.childCount).flatMap { all(g.getChildAt(it)) } } ?: emptyList())
-
-    private fun press(activity: Activity, text: String) {
-        all(activity.window.decorView).filterIsInstance<Button>().first { it.text.toString() == text }.performClick()
-        idle()
-    }
-
-    private fun shot(name: String, view: View) {
-        val folder = shots ?: return
-        val picture = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
-        view.draw(Canvas(picture))
-        File(folder, "$name.png").outputStream().use { picture.compress(Bitmap.CompressFormat.PNG, 100, it) }
-    }
-
-    private fun desktop(): DesktopActivity {
-        val computer = Computer(name = "Office", host = "pc.example", user = "alex")
-        Target.next = Target(computer, "secret")
-        val activity = Robolectric.buildActivity(DesktopActivity::class.java).setup().get()
-        // The events come on a thread of their own, slow under emulation.
-        repeat(100) { if (FakeNative.events.isNotEmpty()) Thread.sleep(50) }
-        idle()
-        assertTrue(all(activity.window.decorView).filterIsInstance<TextView>()
-            .none { it.text.toString() == "Connecting…" && it.visibility == View.VISIBLE })
-        return activity
-    }
-
-    private fun screens(prefix: String) {
-        Computers(RuntimeEnvironment.getApplication()).save(Computer(name = "Office", host = "pc.example", user = "alex"))
-        val list = Robolectric.buildActivity(ComputersActivity::class.java).setup().get()
-        idle()
-        shot("$prefix-computers", list.window.decorView)
-        press(list, "Add computer")
-        shot("$prefix-add", ShadowDialog.getLatestDialog().window!!.decorView)
-        val desktop = desktop()
-        shot("$prefix-desktop", desktop.window.decorView)
-        press(desktop, "Keyboard")
-        shot("$prefix-keys", desktop.window.decorView)
-    }
-
-    @Test fun portrait() = screens("portrait")
-
-    @Test @Config(qualifiers = "w780dp-h360dp-land-xhdpi") fun landscape() = screens("landscape")
-
-    @Test @Config(qualifiers = "w320dp-h520dp-xhdpi") fun smallPhone() = screens("small")
+    private fun state(words: String) =
+        rule.onNode(hasContentDescription(words)).fetchSemanticsNode().config.getOrElse(SemanticsProperties.StateDescription) { "" }
 
     @Test fun keysAndStickyReachTheComputer() {
-        val activity = desktop()
-        assertTrue(FakeNative.sent.any { it.startsWith("resize ") && it.endsWith(" 150") })
-        FakeNative.sent.clear()
-        press(activity, "Keyboard")
-        press(activity, "Ctrl")
-        press(activity, "Esc")
-        assertEquals(listOf("3 29 1", "3 1 1", "3 1 0", "3 29 0"), FakeNative.sent)
-        FakeNative.sent.clear()
-        press(activity, "Alt+F4")
-        assertEquals(listOf("3 56 1", "3 62 1", "3 62 0", "3 56 0"), FakeNative.sent)
+        val activity = stand.desktop()
+        assertTrue(sent.any { it.startsWith("resize ") && it.endsWith(" 150") })
+        activity.showKeyboard(true)
+        stand.idle()
+        sent.clear()
+        key("Ctrl")
+        assertEquals("For the next key", state("Ctrl"))
+        key("Esc")
+        assertEquals("", state("Ctrl"))
+        assertEquals(listOf("3 29 1", "3 1 1", "3 1 0", "3 29 0"), sent)
+        key("Alt"); key("Alt")
+        assertEquals("Locked", state("Alt"))
+        key("Alt")
+        key("Function keys and combinations")
+        sent.clear()
+        key("Alt+F4")
+        assertEquals(listOf("3 56 1", "3 62 1", "3 62 0", "3 56 0"), sent)
         // Back closes the keyboard first, then it is Esc; it never disconnects.
-        FakeNative.sent.clear()
-        activity.onBackPressed()
-        activity.onBackPressed()
-        assertEquals(listOf("3 1 1", "3 1 0"), FakeNative.sent)
-        assertTrue(!activity.isFinishing)
+        sent.clear()
+        repeat(2) { activity.onBackPressedDispatcher.onBackPressed() }
+        assertEquals(listOf("3 1 1", "3 1 0"), sent)
+        assertFalse(activity.isFinishing)
         activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A))
-        assertEquals("3 30 1", FakeNative.sent.last())
+        assertEquals("3 30 1", sent.last())
     }
 
     @Test fun typingIsReplayedOnce() {
-        val activity = desktop()
-        press(activity, "Keyboard")
+        val activity = stand.desktop()
+        activity.showKeyboard(true)
         val field = all(activity.window.decorView).filterIsInstance<TypeField>().single()
-        FakeNative.sent.clear()
+        sent.clear()
         field.text.append("مرح")
         field.text.replace(field.text.length - 3, field.text.length, "مرحبا") // a suggestion taken
         field.text.delete(field.text.length - 1, field.text.length)
         field.text.append("\n")
-        assertEquals(listOf("type مرح false", "type با false", "3 14 1", "3 14 0", "3 28 1", "3 28 0"), FakeNative.sent)
+        assertEquals(listOf("type مرح false", "type با false", "3 14 1", "3 14 0", "3 28 1", "3 28 0"), sent)
+    }
+
+    @Test fun moreShowsTheLineAndChangesTheSizeAtOnce() {
+        val activity = stand.desktop()
+        activity.controls.more = true
+        stand.idle()
+        assertTrue(stand.shows("24 ms") && stand.shows("3.4 Mbit/s") && stand.shows("UDP") && stand.shows("H.264"))
+        sent.clear()
+        stand.press("1600 × 900")
+        stand.press("125")
+        assertEquals(listOf("resize 1600 900 150", "resize 1600 900 125"), sent.filter { it.startsWith("resize") })
+        assertEquals(2 to 125, Computers(stand.app).all().single().run { size to scale })
+        activity.disconnect()
+        assertTrue("close" in sent && activity.isFinishing)
+    }
+
+    @Test fun aTapConnectsAndDeleteCanBeTakenBack() {
+        val activity = stand.list(stand.office.copy(used = 5), stand.office.copy(id = "b", name = "Studio"))
+        assertFalse("search is for long lists", stand.shows("Search"))
+        stand.press("Options for Studio")
+        stand.press("Delete")
+        assertEquals(listOf("Office"), Computers(stand.app).all().map { it.title })
+        stand.press("Undo")
+        assertEquals(listOf("Office", "Studio"), Computers(stand.app).all().map { it.title }.sorted())
+        stand.press("Studio")
+        assertEquals("b", shadowOf(activity).nextStartedActivity.getStringExtra(DesktopActivity.COMPUTER))
+    }
+
+    @Test fun searchComesWithManyComputers() {
+        stand.list(*Array(MANY) { stand.office.copy(id = "$it", name = "Room $it", used = 100L - it) })
+        rule.onNode(hasSetTextAction() and hasText("Search")).performTextReplacement("room 6")
+        stand.idle()
+        assertTrue(stand.shows("Room 6") && !stand.shows("Room 5"))
+    }
+
+    @Test fun addingNeedsOnlyTheAddress() {
+        stand.list()
+        stand.press("Add computer")
+        stand.press("Save")
+        assertTrue(stand.shows("Enter the name or address of the computer."))
+        rule.onNode(hasSetTextAction() and hasText("Address")).performTextReplacement("192.0.2.7:3390")
+        stand.press("Save")
+        val saved = Computers(stand.app).all().single()
+        assertEquals("192.0.2.7" to 3390, saved.host to saved.port)
+        assertTrue(stand.shows("192.0.2.7"))
+    }
+
+    @Test fun aDraftGuardsThePortAndTheKeptPassword() {
+        val computer = stand.office.copy(port = 3390, sealed = "x")
+        Draft(computer, false).run { port = "70000"; assertFalse(finish()); assertTrue(noPort && !noAddress) }
+        Draft(computer, false).run { name = "Other"; assertTrue(finish()); assertEquals("x", computer.sealed) }
+        // A port in the address wins over a field left as it was; another computer gets no old password.
+        Draft(computer, false).run { address = "pc.example:3391"; assertTrue(finish()); assertEquals(3391 to "", computer.port to computer.sealed) }
     }
 
     @Test fun crashReportHasNoMessages() {
         val text = crashText(RuntimeException("alex at pc.example", IllegalStateException("secret")))
         assertTrue("IllegalStateException" in text && "ScreensTest" in text)
         assertTrue("pc.example" !in text && "secret" !in text)
+        File(stand.app.filesDir, "crash.txt").writeText(text)
+        stand.list()
+        assertTrue(stand.shows("BreezeRDP stopped last time") && stand.shows("IllegalStateException"))
+        assertFalse(File(stand.app.filesDir, "crash.txt").exists())
     }
 
     @Test fun anAddressSavedWithItsPortIsRepaired() {
-        val app = RuntimeEnvironment.getApplication()
-        Computers(app).save(Computer(host = "pc.example:3390", user = "alex"))
-        val saved = Computers(app).all().single()
+        Computers(stand.app).save(Computer(host = "pc.example:3390", user = "alex"))
+        val saved = Computers(stand.app).all().single()
         assertEquals("pc.example" to 3390, saved.host to saved.port)
-    }
-
-    @Test fun passwordIsNotKeptUnlessTicked() {
-        val app = RuntimeEnvironment.getApplication()
-        Computers(app).save(Computer(host = "pc.example", user = "alex"))
-        val list = Robolectric.buildActivity(ComputersActivity::class.java).setup().get()
-        idle()
-        all(list.window.decorView).filterIsInstance<TextView>().first { it.text == "pc.example" }.let { (it.parent as View).performClick() }
-        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
-        all(dialog.window!!.decorView).filterIsInstance<android.widget.EditText>().single().setText("hunter2")
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
-        idle()
-        assertEquals("", Computers(app).all().single().sealed)
     }
 
     // Android 9: files go into the app's own folder, which Robolectric has.
     @Test @Config(sdk = [28]) fun copiedFilesAreShownAndNothingHalfSavedStays() {
-        val activity = desktop()
-        synchronized(FakeNative.sent) { FakeNative.events.add("files") }
-        idle()
-        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
-        assertTrue(all(dialog.window!!.decorView).filterIsInstance<TextView>().any { "report.pdf" in it.text })
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
-        idle()
+        val activity = stand.desktop()
+        FakeNative.say("files")
+        stand.until("the note") { activity.controls.notice != null }
+        stand.idle()
+        stand.press("report.pdf and 1 more were copied on the computer. Save them?")
+        assertTrue(stand.shows("On the computer (2)") && stand.shows("photo.jpg"))
+        stand.press("Save to phone")
         // The fake refuses the save: the file that was begun is removed.
-        assertTrue("save 0" in FakeNative.sent)
-        assertEquals(0, activity.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)!!.list()!!.size)
+        assertTrue("save 0" in sent)
+        assertEquals(0, activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)!!.list()!!.size)
     }
 
     @Test fun sharedFilesGoToTheSession() {
         val file = File.createTempFile("share", null).apply { deleteOnExit() }
+        // Handed over before anybody signed in: they wait for the desktop.
         Shared.keep(listOf(Picked("a.txt", ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY))))
-        desktop()
-        assertTrue("send a.txt" in FakeNative.sent)
-    }
-
-    // No keystore here, as after a fingerprint was added: the key is void.
-    @Test fun aLockedPasswordWithoutItsKeyIsAskedAgain() {
-        val app = RuntimeEnvironment.getApplication()
-        Computers(app).save(Computer(host = "pc.example", user = "alex", sealed = "b:AAAA"))
-        val list = Robolectric.buildActivity(ComputersActivity::class.java).setup().get()
-        idle()
-        all(list.window.decorView).filterIsInstance<TextView>().first { it.text == "pc.example" }.let { (it.parent as View).performClick() }
-        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
-        assertEquals(1, all(dialog.window!!.decorView).filterIsInstance<android.widget.EditText>().size)
+        stand.desktop()
+        assertTrue("send a.txt" in sent)
+        assertTrue(DesktopActivity.isOpen)
     }
 
     @Test @Config(sdk = [28]) fun copiedFoldersKeepTheirPlace() {
-        val app = RuntimeEnvironment.getApplication()
-        Incoming(app, "Folder/sub/a.txt").apply { file.close(); finish(true) }
-        assertTrue(File(app.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS), "Folder/sub/a.txt").isFile)
+        Incoming(stand.app, "Folder/sub/a.txt").apply { file.close(); finish(true) }
+        assertTrue(File(stand.app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Folder/sub/a.txt").isFile)
     }
 }
