@@ -1,7 +1,7 @@
 //! What the other computer plays. The backend decodes Opus, AAC, ADPCM and PCM,
 //! plays from 65 ms on, and what piles up beyond need is left out, so sound that
 //! came late once does not stay late.
-// shortcut: only on Windows, other systems would need their sound headers for
+// shortcut: only Windows and Android (speaker.rs), other systems would need their sound headers for
 // the build; widen the dependency when a viewer for them is wanted.
 use ironrdp_connector::ClientConnector;
 use ironrdp_dvc::DrdynvcClient;
@@ -28,7 +28,9 @@ fn speaker() -> Option<Box<dyn RdpsndClientHandler>> {
     }
     #[cfg(test)]
     return Some(Box::new(tests::Ear::default()));
-    #[cfg(not(any(windows, test)))]
+    #[cfg(all(target_os = "android", not(test)))]
+    return Some(Box::new(crate::speaker::Speaker::default()));
+    #[cfg(not(any(windows, target_os = "android", test)))]
     None
 }
 
@@ -150,7 +152,7 @@ fn clock() -> Clock {
 }
 
 /// Whether this viewer can play anything.
-pub const HERE: bool = cfg!(any(windows, test));
+pub const HERE: bool = cfg!(any(windows, target_os = "android", test));
 
 /// The way of xrdp, of our host and of old Windows.
 pub fn attach(machine: &mut ClientConnector) {

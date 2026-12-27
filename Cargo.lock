@@ -620,6 +620,7 @@ dependencies = [
  "ironrdp-svc",
  "ironrdp-tls",
  "ironrdp-tokio",
+ "jni 0.21.1",
  "libc",
  "md4",
  "minifb",

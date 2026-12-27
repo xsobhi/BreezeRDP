@@ -64,6 +64,7 @@ pub struct Options {
     /// Offer the computer to send the desktop over UDP.
     pub udp: bool,
     pub clipboard: bool,
+    /// Play the computer's sound here.
     pub sound: bool,
     /// Keep the server's picture cache on this computer for the next session.
     pub pictures: bool,
@@ -89,7 +90,7 @@ fn first_size(profile: Profile, window: Option<(usize, usize)>) -> conn::Desktop
     #[cfg(windows)]
     let window = window.or_else(crate::native::work_area);
     if let Some((width, height)) =
-        window.and_then(|area| crate::viewer::requested_size(area, profile))
+        window.and_then(|area| crate::profile::requested_size(area, profile))
     {
         return conn::DesktopSize {
             width: width as u16,
@@ -120,8 +121,8 @@ fn experience(profile: Profile) -> (ConnectionType, PerformanceFlags) {
     }
 }
 
-/// H.264 is offered only with the decoder that Windows or macOS brings along. Without
-/// one the server uses its other codecs, which IronRDP decodes itself.
+/// H.264 is offered only with the decoder that Windows, macOS or the phone brings
+/// along. Without one the server uses its other codecs, which IronRDP decodes itself.
 pub fn h264() -> Option<Box<dyn H264Decoder>> {
     #[cfg(windows)]
     {
@@ -131,6 +132,10 @@ pub fn h264() -> Option<Box<dyn H264Decoder>> {
             Ok(decoder) => return Some(Box::new(decoder)),
             Err(e) => eprintln!("No H.264: {e}"),
         }
+    }
+    #[cfg(all(target_os = "android", not(test)))]
+    if let Some(decoder) = crate::mediacodec::Decoder::new() {
+        return Some(Box::new(decoder));
     }
     #[cfg(target_os = "macos")]
     return Some(Box::new(crate::mac::decode::Decoder::new()));
@@ -263,7 +268,8 @@ fn config(opts: Options) -> Result<conn::Config> {
         request_data: None,
         // Servers without NLA open the session directly instead of asking again.
         autologon: true,
-        enable_audio_playback: false,
+        // The phone's sound needs it; the viewers are as before.
+        enable_audio_playback: cfg!(target_os = "android") && opts.sound,
         enable_audio_capture: false,
         redirect_multiple_audio_devices: false,
         audio_playback_mode: (opts.sound && sound::HERE).then_some(conn::AudioPlaybackMode::Client),
@@ -303,6 +309,34 @@ impl std::fmt::Display for SocketOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// The line dropped, as opposed to the computer or the sign-in saying no.
+pub fn interrupted(error: &anyhow::Error) -> bool {
+    use std::io::{Error, ErrorKind::*};
+    error.downcast_ref::<Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            UnexpectedEof
+                | ConnectionAborted
+                | ConnectionReset
+                | BrokenPipe
+                | TimedOut
+                | NotConnected
+        )
+        // Between two networks, as when a phone leaves Wi-Fi.
+        || cfg!(target_os = "android")
+            && matches!(
+                e.kind(),
+                NetworkDown | NetworkUnreachable | HostUnreachable | AddrNotAvailable
+            )
+    })
+}
+
+/// UDP died under the desktop. Either end can notice first, and a server that
+/// does closes TCP as well.
+pub fn lost_udp(over_udp: bool, error: &anyhow::Error) -> bool {
+    error.is::<crate::udp::Lost>() || over_udp && interrupted(error)
 }
 
 pub struct Session {
@@ -1092,6 +1126,24 @@ impl Session {
         Ok(notice)
     }
 
+    /// Parts of a large paste or of a file still wait to be written.
+    pub fn clipboard_waits(&mut self) -> bool {
+        self.clipboard
+            .as_mut()
+            .is_some_and(|c| c.queue().part().is_some())
+    }
+
+    /// The phone's way: a size enlarged by `scale` percent, for servers that
+    /// enlarge their desktop themselves. False: too early, try again.
+    pub async fn resize_scaled(&mut self, width: u32, height: u32, scale: u32) -> Result<bool> {
+        let Some(batch) = self.stage.prepare_resize(width, height, Some(scale), None) else {
+            return Ok(false);
+        };
+        self.send_channel(batch?).await?;
+        self.late.take();
+        Ok(true)
+    }
+
     /// How many monitors its desktop may have, 0 if the server has not said.
     pub fn monitors(&self) -> u32 {
         let told = self.stage.display_control_capabilities();
@@ -1223,6 +1275,17 @@ mod tests {
             config(options).unwrap().multitransport_flags
         };
         assert!(offer(false).is_none() && offer(true).is_some());
+    }
+
+    #[test]
+    fn retry_only_on_transport_loss() {
+        assert!(interrupted(
+            &std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()
+        ));
+        assert!(!interrupted(&anyhow::anyhow!("Server closed the session")));
+        assert!(!interrupted(
+            &std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()
+        ));
     }
 
     #[test]

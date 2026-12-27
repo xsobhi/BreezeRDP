@@ -205,6 +205,16 @@ Automatic redirects to another server are disabled.
 
 The viewer and host have been tested together, and the viewer signed in to a private xrdp 0.9.24 and to FreeRDP's shadow server 3.33 (TLS) with drawing and input checked. H.264 was tested only against IronRDP's own server, with a single small picture. On Windows 10 Pro the viewer (run under Wine) signed in with NLA and showed an exact picture over UDP; typing, the mouse, text, pictures and files on the clipboard and sound worked. The UDP connection broke once there, when the first sound played, and the session went on over TCP. The reason is not proven, and this version has not been tried on Windows 10 again. On Windows 11, over TCP, the released program (under Wine) showed an exact picture and passed the same checks. A large window of moving noise with sound ran for 15 minutes, and after a cut line the viewer signed in again by itself. When the viewer has too little processor time the picture falls 3 to 7 seconds behind and catches up afterwards. A sound that starts after silence is heard there about 0.4 seconds after the key, because Windows itself needs about 0.3 seconds until the first piece arrives. H.264, several monitors and longer sessions with Windows are untested.
 
+## Android
+
+The app in `android/` (Android 8 or newer, arm64) uses the same connection core. It signs in, shows the desktop, and offers touch and trackpad pointers, zoom, the phone keyboard and a key row. Text is shared with the phone's clipboard, sound plays unless the line is Slow, and in the background the connection stays open for 10 minutes with a notification. xrdp older than 0.10.2 ignores Unicode input, so only Latin characters can be typed there.
+
+```sh
+cargo rustc --release --lib --crate-type cdylib --target aarch64-linux-android  # with the NDK as linker
+cp target/aarch64-linux-android/release/libbreezecore.so android/app/src/main/jniLibs/arm64-v8a/
+cd android && gradle testDebugUnitTest assembleRelease -Pbreeze.keystore=/path/to/release.jks
+```
+
 ## Getting a build
 
 Get a packaged build from [Releases](https://github.com/xsobhi/BreezeRDP/releases). For a specific commit, open [Desktop builds](https://github.com/xsobhi/BreezeRDP/actions/workflows/desktop.yml), select a successful run and download the artifact for your operating system. Extract the archive before running it. The installers are unsigned. The Windows ZIP includes a portable build and the MSI.

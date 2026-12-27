@@ -1,6 +1,7 @@
 use crate::{
     Profile,
-    client::{self, Options, Session},
+    profile::requested_size,
+    client::{self, Options, Session, interrupted, lost_udp},
     flow::{self, Order},
     link::{dial::State, known},
     monitors::Want,
@@ -52,17 +53,6 @@ pub fn pointer(
         x: ((x as usize * w) / dw).min(w - 1) as u16,
         y: ((y as usize * h) / dh).min(h - 1) as u16,
     })
-}
-
-pub fn requested_size((ww, wh): (usize, usize), profile: Profile) -> Option<(u32, u32)> {
-    if ww < 200 || wh < 200 {
-        return None;
-    }
-    let edge = ww.max(wh);
-    let limit = edge.min(profile.width() as usize);
-    let w = (ww * limit / edge) as u32 & !3;
-    let h = (wh * limit / edge) as u32 & !1;
-    (w >= 200 && h >= 200).then_some((w, h))
 }
 
 /// Local input in the order it happened. Positions are window pixels.
@@ -192,27 +182,6 @@ impl Input {
         }
         list
     }
-}
-
-fn interrupted(error: &anyhow::Error) -> bool {
-    use std::io::{Error, ErrorKind::*};
-    error.downcast_ref::<Error>().is_some_and(|e| {
-        matches!(
-            e.kind(),
-            UnexpectedEof
-                | ConnectionAborted
-                | ConnectionReset
-                | BrokenPipe
-                | TimedOut
-                | NotConnected
-        )
-    })
-}
-
-/// UDP died under the desktop. Either end can notice first, and a server that
-/// does closes TCP as well.
-pub fn lost_udp(over_udp: bool, error: &anyhow::Error) -> bool {
-    error.is::<udp::Lost>() || over_udp && interrupted(error)
 }
 
 #[cfg(windows)]
@@ -651,17 +620,6 @@ async fn look(
         }
     }
     Ok(())
-}
-
-#[test]
-fn retry_only_on_transport_loss() {
-    assert!(interrupted(
-        &std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()
-    ));
-    assert!(!interrupted(&anyhow::anyhow!("Server closed the session")));
-    assert!(!interrupted(
-        &std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()
-    ));
 }
 
 #[test]

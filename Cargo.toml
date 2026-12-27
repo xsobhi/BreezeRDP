@@ -22,10 +22,6 @@ lab = []
 anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4.5", features = ["derive"] }
-enigo = "0.6"
-egui = { version = "0.34", default-features = false, features = ["default_fonts"] }
-egui-winit = { version = "0.34", default-features = false, features = ["clipboard"] }
-egui_software_backend = "0.0.3"
 zeroize = "1.9"
 ironrdp-server = { version = "0.15", default-features = false, features = ["rayon", "nscodec", "rustls-ring", "egfx"] }
 ironrdp-cliprdr = "0.10"
@@ -37,18 +33,16 @@ ironrdp-graphics = "0.12"
 ironrdp-displaycontrol = "0.12"
 ironrdp-pdu = "0.12"
 ironrdp-rdpdr = "0.10"
-ironrdp-rdpeudp = "0.1"
 ironrdp-rdpsnd = "0.12"
+ironrdp-rdpeudp = "0.1"
 ironrdp-rdpeudp-tokio = { version = "0.4", features = ["rustls-ring"] }
 ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-verifier"] }
 ironrdp-svc = "0.11"
 ironrdp-tokio = "0.14"
 ironrdp-session = "0.15"
 ironrdp-input = "0.10"
-minifb = "0.28"
 rcgen = "0.14"
 ring = "0.17"
-rpassword = "7"
 rustls-native-certs = "0.8"
 sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
@@ -57,10 +51,27 @@ hmac = "0.13"
 x509-cert = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-xcap = "0.11"
 
 rand = "0.9"
 
+# The library is the connection core alone; the Android app loads it
+# (`cargo rustc --lib --crate-type cdylib`).
+[lib]
+name = "breezecore"
+path = "src/lib.rs"
+# The shared tests belong to the program, which has every module they use.
+test = false
+doctest = false
+
+# Windows, sharing and capture: not part of the Android library.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+enigo = "0.6"
+egui = { version = "0.34", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.34", default-features = false, features = ["clipboard"] }
+egui_software_backend = "0.0.3"
+minifb = "0.28"
+rpassword = "7"
+xcap = "0.11"
 # Link. Pinned: noq is iroh's own copy of quinn, and they change together.
 data-encoding = "2"
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
@@ -69,6 +80,9 @@ iroh-relay = { version = "=1.7.0", default-features = false, features = ["tls-ri
 n0-error = "1"
 qrcode = { version = "0.14", default-features = false }
 noq-proto = { version = "=1.7.0", default-features = false }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
 
 [target.'cfg(windows)'.dependencies]
 ironrdp-egfx-native = "0.3"

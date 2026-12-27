@@ -35,6 +35,8 @@ mod host;
 #[cfg(target_os = "linux")]
 mod host_sound;
 // The viewer on Windows gets scancodes from the system instead of `scan`.
+#[cfg(test)]
+mod adpcm;
 #[cfg_attr(windows, allow(dead_code))]
 mod input;
 mod late;
@@ -42,6 +44,8 @@ mod layout;
 mod link;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(test)]
+mod mediacodec;
 mod meter;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod monitors;
@@ -55,10 +59,13 @@ mod page;
 mod paint;
 #[cfg(target_os = "linux")]
 mod pasted;
+#[allow(dead_code)]
+mod phone;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pictures;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod pointers;
+mod profile;
 mod scene;
 #[cfg(target_os = "linux")]
 mod seat;
@@ -68,8 +75,14 @@ mod session;
 mod shell;
 mod silence;
 mod sound;
+#[cfg(test)]
+mod speaker;
 #[cfg(windows)]
 mod surface;
+// The library's session API, here for its tests.
+#[cfg(test)]
+#[allow(dead_code)]
+mod phone_session;
 #[cfg(test)]
 mod tests;
 mod tiles;
@@ -89,7 +102,8 @@ mod x11;
 mod zgfx;
 
 use anyhow::{Result, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
+use profile::Profile;
 use std::{net::SocketAddr, sync::atomic::Ordering::Relaxed};
 
 #[derive(Parser)]
@@ -210,30 +224,6 @@ enum Command {
         #[arg(long)]
         roundtrip: bool,
     },
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum, Default)]
-enum Profile {
-    Slow,
-    #[default]
-    Balanced,
-    Native,
-}
-impl Profile {
-    fn width(self) -> u32 {
-        match self {
-            Self::Slow => 1024,
-            Self::Balanced => 1600,
-            Self::Native => 4096,
-        }
-    }
-    fn fps(self) -> u32 {
-        match self {
-            Self::Slow => 12,
-            Self::Balanced => 25,
-            Self::Native => 45,
-        }
-    }
 }
 
 fn main() -> Result<()> {

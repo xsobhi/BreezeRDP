@@ -1,3 +1,7 @@
 # The Windows program runs without the Visual C++ runtime being installed.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Android phones with 16 KB memory pages refuse libraries laid out for 4 KB.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
