@@ -58,13 +58,80 @@ fn options(port: u16, pin: [u8; 32], password: &str) -> client::Options {
 }
 
 async fn visit(password: &str) -> Result<()> {
-    visit_at(super::user::tests::guard(), password).await
+    visit_at(super::user::tests::guard(), password, None).await
 }
 
-async fn visit_at(guard: Arc<super::user::Guard>, password: &str) -> Result<()> {
+/// A line that takes `delay` each way and loses one datagram in `lost`, and all of
+/// them for five seconds. Returns the port to connect to.
+async fn bad_line(to: u16, delay: Duration, lost: u64) -> Result<u16> {
+    use std::sync::Mutex;
+    use tokio::net::{TcpStream, UdpSocket};
+    let near = TcpListener::bind("127.0.0.1:0").await?;
+    let port = near.local_addr()?.port();
+    let near_udp = Arc::new(UdpSocket::bind(("127.0.0.1", port)).await?);
+    let far_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    far_udp.connect(("127.0.0.1", to)).await?;
+    tokio::spawn(async move {
+        let (mut a, _) = near.accept().await?;
+        let mut b = TcpStream::connect(("127.0.0.1", to)).await?;
+        tokio::io::copy_bidirectional(&mut a, &mut b).await
+    });
+    // Nothing at all gets through for a while, as in a lift.
+    let (begun, gap) = (Instant::now(), 3..8);
+    let viewer = Arc::new(Mutex::new(None));
+    for up in [true, false] {
+        let (near, far, viewer) = (near_udp.clone(), far_udp.clone(), viewer.clone());
+        let gap = gap.clone();
+        tokio::spawn(async move {
+            let (mut data, mut n) = ([0; 2048], 0_u64);
+            loop {
+                let got = if up {
+                    near.recv_from(&mut data).await.map(|(len, from)| {
+                        *viewer.lock().unwrap() = Some(from);
+                        len
+                    })
+                } else {
+                    far.recv(&mut data).await
+                };
+                // Refused until the host listens.
+                let Ok(len) = got else { continue };
+                if gap.contains(&begun.elapsed().as_secs()) {
+                    continue;
+                }
+                n += 1;
+                // Spread, and the same in every run.
+                if n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32 < (1 << 32) / lost {
+                    continue;
+                }
+                let (near, far, data) = (near.clone(), far.clone(), data[..len].to_vec());
+                let viewer = *viewer.lock().unwrap();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    if up {
+                        far.send(&data).await
+                    } else {
+                        near.send_to(&data, viewer.unwrap()).await
+                    }
+                });
+            }
+        });
+    }
+    Ok(port)
+}
+
+async fn visit_at(
+    guard: Arc<super::user::Guard>,
+    password: &str,
+    udp: Option<(Duration, u64)>,
+) -> Result<()> {
     let identity = auth::identity()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let options = options(listener.local_addr()?.port(), identity.pin, password);
+    let mut port = listener.local_addr()?.port();
+    if let Some((delay, lost)) = udp {
+        port = bad_line(port, delay, lost).await?;
+    }
+    let mut options = options(port, identity.pin, password);
+    options.udp = udp.is_some();
     let (frames, rx) = watch::channel(page(0));
     let layout = Layout::new(DesktopSize {
         width: W as u16,
@@ -87,7 +154,13 @@ async fn visit_at(guard: Arc<super::user::Guard>, password: &str) -> Result<()> 
         let door = SignIn::Account(guard);
         let input = Controller::new(false, layout)?;
         Box::pin(host::connection(
-            tcp, &identity, door, input, display, &control,
+            tcp,
+            &identity,
+            door,
+            input,
+            display,
+            &control,
+            udp.is_some(),
         ))
         .await
     };
@@ -122,11 +195,14 @@ async fn visit_at(guard: Arc<super::user::Guard>, password: &str) -> Result<()> 
         ensure!(made >= 20, "only {made} of {n} pictures came as video");
         // It stands still now, so every pixel has to become right.
         let last = &pages[n % 30];
-        let near = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1);
+        // Nobody sees the last bit of a photo, and a thin line leaves it out.
+        let off = if udp.is_some() { 8 } else { 1 };
+        let near = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= off);
         while !near(session.image.data(), last) {
             let outputs = session.read().await?;
             session.outputs(outputs).await?;
         }
+        ensure!(session.over_udp() == udp.is_some(), "not the way it should");
         session.close().await
     };
     let both = async {
@@ -143,6 +219,17 @@ async fn visit_at(guard: Arc<super::user::Guard>, password: &str) -> Result<()> 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mac_user_signs_in_and_sees_a_film() {
     Box::pin(visit("right one")).await.unwrap();
+}
+
+/// The phone of somebody far away: every packet late, some never there, and once
+/// nothing at all for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn udp_shows_every_pixel_on_a_line_that_loses_packets() {
+    let line = (Duration::from_millis(110), 50);
+    let guard = super::user::tests::guard();
+    Box::pin(visit_at(guard, "right one", Some(line)))
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -171,6 +258,7 @@ async fn nla_from_the_second_sign_in_on() {
             max_kbps: None,
             outside: None,
             scale: None,
+            udp: false,
         };
         let control = host::Control::default();
         let source = Source::Test(rx, (W as u16, H as u16));
@@ -220,6 +308,7 @@ async fn the_silent_block_nobody_and_the_last_to_sign_in_stays() {
         max_kbps: None,
         outside: None,
         scale: None,
+        udp: false,
     };
     let pin = identity.pin;
     let guard = super::user::tests::guard();

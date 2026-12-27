@@ -181,6 +181,8 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
             Recorder(keys),
             display,
             &control,
+            #[cfg(target_os = "macos")]
+            false,
         ))
         .await
     };

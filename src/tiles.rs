@@ -1495,6 +1495,15 @@ impl Canvas {
                 if tile.quality >= goal || tile.quality == Quality::Unknown || tile.touched {
                     continue;
                 }
+                // The last bit of a photo is most of its bytes, and can hardly
+                // be seen. A thin line has better things to do, or costs money.
+                if !quick
+                    && goal == Quality::Exact
+                    && (tile.kind, tile.quality) == (Kind::Photo, Quality::Fine)
+                    && speed.is_some_and(|s| s < THIN)
+                {
+                    continue;
+                }
                 let quiet = at.saturating_duration_since(tile.changed);
                 let need = if quick {
                     // Between two steps of scrolling it would be for nothing.
@@ -1733,6 +1742,16 @@ mod tests {
         }
         /// Let time pass until there is nothing left to improve.
         fn idle(&mut self, speed: f64) -> Vec<&'static str> {
+            self.rest_at(speed);
+            // A thin line leaves photos a bit short of exact.
+            if speed < THIN {
+                self.rest_at(THIN);
+            }
+            assert!(self.client.screen == self.canvas.now, "The client differs");
+            std::mem::take(&mut self.client.log)
+        }
+
+        fn rest_at(&mut self, speed: f64) {
             loop {
                 // As in life: what waited for the end of a scene is next.
                 for op in self.canvas.settle(self.at, Some(speed)) {
@@ -1746,8 +1765,6 @@ mod tests {
                     break;
                 }
             }
-            assert!(self.client.screen == self.canvas.now, "The client differs");
-            std::mem::take(&mut self.client.log)
         }
     }
 
@@ -1806,6 +1823,26 @@ mod tests {
         assert_eq!(rig.show(&typed, SLOW), ["text"]);
         assert_eq!(rig.client.screen, typed);
         assert!(rig.show(&typed, SLOW).is_empty(), "Nothing changed");
+    }
+
+    #[test]
+    fn a_thin_line_is_not_kept_busy_with_the_last_bit_of_a_photo() {
+        // Larger than what comes at once anyway.
+        const THREAD: f64 = 25_000.;
+        let mut rig = Rig::new(W, H, 100);
+        rig.show(&photo(5), THREAD);
+        rig.rest_at(THREAD);
+        let used = &rig.client.log;
+        assert!(
+            used.contains(&"fine") && !used.contains(&"exact"),
+            "{used:?}"
+        );
+        // Exact after all as soon as the line has room for it.
+        assert!(rig.idle(4. * THIN).contains(&"exact"));
+        // Text is exact there as well.
+        rig.show(&page(0), THREAD);
+        rig.rest_at(THREAD);
+        assert_eq!(rig.client.screen, page(0));
     }
 
     #[test]

@@ -333,6 +333,8 @@ struct Desktop {
     scale: Option<u16>,
     /// Remote Desktop asks for the password before it connects.
     nla: bool,
+    /// UDP on the same port as well.
+    udp_too: bool,
     /// Whoever signs in here uses the name and password of this Mac's user.
     account: bool,
     /// The quality of the desktop shared here.
@@ -389,6 +391,7 @@ impl Default for Desktop {
             outside_port: OUTSIDE_PORT.to_string(),
             scale: None,
             nla: false,
+            udp_too: false,
             account: cfg!(target_os = "macos"),
             profile: Profile::Balanced,
             page: Page::Main,
@@ -743,6 +746,13 @@ impl Desktop {
             &trust::config_file("nla.txt")?,
             if self.nla { "yes" } else { "" },
         )?;
+        #[cfg(target_os = "macos")]
+        let udp = self.udp_too;
+        #[cfg(target_os = "macos")]
+        trust::write(
+            &trust::config_file("udp.txt")?,
+            if udp { "yes" } else { "" },
+        )?;
         let secret = std::mem::take(&mut self.secret);
         #[cfg(target_os = "macos")]
         let sign_in = if self.account {
@@ -772,6 +782,8 @@ impl Desktop {
                         outside,
                         #[cfg(target_os = "macos")]
                         scale,
+                        #[cfg(target_os = "macos")]
+                        udp,
                     };
                     rt.block_on(Box::pin(host::serve(bind, sign_in, offer, lifecycle)))
                 };
@@ -1006,6 +1018,10 @@ pub fn run(link: Option<String>) -> Result<()> {
         if let Ok(last) = trust::config_file("scale.txt").and_then(|path| trust::read(&path)) {
             let last = last.trim().parse().ok();
             app.scale = last.filter(|s| (100..=300).contains(s));
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(last) = trust::config_file("udp.txt").and_then(|path| trust::read(&path)) {
+            app.udp_too = last.trim() == "yes";
         }
         #[cfg(target_os = "macos")]
         if let Ok(last) = trust::config_file("nla.txt").and_then(|path| trust::read(&path)) {

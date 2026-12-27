@@ -84,7 +84,25 @@
          if let WireFormat::V1 { .. } = params.wire {
              self.v1_next_coded = params.local_isn.wrapping_add(1);
              self.v1_ack_floor = remote_initial_data_seq;
-@@ -2132,9 +2163,9 @@
+@@ -1634,6 +1665,8 @@
+         // Congestion window growth
+         if newly_acked_bytes > 0 {
+             self.congestion.on_ack(newly_acked_bytes);
++            // BreezeRDP
++            self.rtt.on_progress();
+         }
+ 
+         // Run loss detection after processing the ACK
+@@ -1744,6 +1777,8 @@
+ 
+         if newly_acked_bytes > 0 {
+             self.congestion.on_ack(newly_acked_bytes);
++            // BreezeRDP
++            self.rtt.on_progress();
+         }
+ 
+         self.run_loss_detection(now);
+@@ -2132,9 +2167,9 @@
          // any of this before the encode drops an acknowledgment that was
          // never sent, and the peer has no way to learn it was owed one.
          if acknowledged {
@@ -95,7 +113,7 @@
          }
  
          Some(transmit)
-@@ -2182,10 +2213,15 @@
+@@ -2182,10 +2217,15 @@
          // Same ordering as the data path: the window only moves past packets
          // whose acknowledgment actually made it into a packet.
          self.commit_acknowledgement();
@@ -111,7 +129,7 @@
      /// Build the cumulative ACK payload from the recv window state.
      /// Build the acknowledgment to attach to an outgoing packet.
      ///
-@@ -2197,7 +2233,10 @@
+@@ -2197,7 +2237,10 @@
      fn build_acknowledgement(&self, now: MonotonicInstant) -> Option<Acknowledgement> {
          let recv_window = self.recv_window.as_ref()?;
  
@@ -123,7 +141,7 @@
              Acknowledgement {
                  flag: V2Flags::ACKVEC,
                  ack: None,
-@@ -2241,7 +2280,11 @@
+@@ -2241,7 +2284,11 @@
          // but recv_window.highest_seq() gives us the overall highest.
          // For a true cumulative ACK without gaps, highest_seq is correct.
          // When gaps exist, we use ACKVEC instead.
@@ -136,7 +154,25 @@
          let received_at = self.ack_delay_started_at.unwrap_or(now);
  
          AckPayload {
-@@ -3708,4 +3751,204 @@
+@@ -2348,6 +2395,8 @@
+ 
+         // Apply exponential backoff
+         self.rtt.on_timeout();
++        // BreezeRDP
++        self.rtt.limit_backoff();
+ 
+         // Reset the timer if there is still unfinished business
+         self.update_retransmit_timer(now);
+@@ -2517,6 +2566,8 @@
+ 
+         if newly_acked_bytes > 0 {
+             self.congestion.on_ack(newly_acked_bytes);
++            // BreezeRDP
++            self.rtt.on_progress();
+         }
+ 
+         self.run_loss_detection(now);
+@@ -3708,4 +3759,204 @@
          conn.handle_datagram(&mut wire, at(20)).unwrap();
          assert_eq!(conn.params.as_ref().unwrap().wire, WireFormat::V2);
      }
@@ -419,16 +455,79 @@
              let received = entry.state == RecvEntryState::Received;
              if received == current_state {
                  current_count += 1;
-@@ -358,6 +360,12 @@
+@@ -356,6 +358,12 @@
+     /// exist between base and highest).
+     pub(crate) fn has_gaps(&self) -> bool {
          self.entries.iter().any(|e| e.state == RecvEntryState::Pending)
-     }
- 
++    }
++
 +    /// BreezeRDP: how many packets from the base on are there without a gap.
 +    pub(crate) fn leading_received(&self) -> u64 {
 +        let received = self.entries.iter().take_while(|e| e.state == RecvEntryState::Received);
 +        u64::try_from(received.count()).expect("run length fits in u64")
+     }
+ 
+     /// Number of entries in the reorder buffer waiting to be delivered.
+--- a/src/rtt.rs
++++ b/src/rtt.rs
+@@ -34,6 +34,11 @@
+ /// timeouts would degrade user experience beyond recovery.
+ const MAX_RTO: Duration = Duration::from_secs(16);
+ 
++/// BreezeRDP: the most that waiting in vain adds up to once data flows. On a
++/// phone nothing gets through for seconds at a time, and with [`MAX_RTO`] the
++/// picture then stood still for as long again, or the other side gave up.
++const MAX_BACKOFF: Duration = Duration::from_secs(2);
++
+ /// Initial RTO before any RTT measurement is available.
+ ///
+ /// RFC 6298 Section 2.1 recommends 1 second as the initial value.
+@@ -169,6 +174,21 @@
+             rto_ms = self.rto.as_millis(),
+             "Backed off RTO after retransmission timeout"
+         );
 +    }
 +
-     /// Number of entries in the reorder buffer waiting to be delivered.
-     pub(crate) fn reorder_buf_len(&self) -> usize {
-         self.reorder_buf.len()
++    /// BreezeRDP: something new was acknowledged, so the way is open again. A
++    /// repeated packet gives no RTT sample, and without one the RTO stayed as
++    /// long as the last wait, for each of the lost packets in turn.
++    pub(crate) fn on_progress(&mut self) {
++        self.recompute_rto();
++    }
++
++    /// BreezeRDP: see [`MAX_BACKOFF`]. A line that is slower than that keeps its
++    /// own RTO.
++    pub(crate) fn limit_backoff(&mut self) {
++        let waited = self.rto;
++        self.recompute_rto();
++        self.rto = waited.min(MAX_BACKOFF.max(self.rto));
+     }
+ 
+     /// Recompute RTO from SRTT and RTTVAR, applying floor and ceiling.
+@@ -347,6 +367,26 @@
+     }
+ 
+     #[test]
++    fn the_wait_is_short_after_a_gap() {
++        let mut est = RttEstimator::new();
++        est.update(Duration::from_millis(200));
++        let usual = est.rto();
++        for _ in 0..10 {
++            est.on_timeout();
++            est.limit_backoff();
++        }
++        assert_eq!(est.rto(), MAX_BACKOFF);
++        est.on_progress();
++        assert_eq!(est.rto(), usual);
++        // Three seconds there and back: asking earlier is for nothing.
++        let mut slow = RttEstimator::new();
++        slow.update(Duration::from_secs(3));
++        slow.on_timeout();
++        slow.limit_backoff();
++        assert_eq!(slow.rto(), Duration::from_secs(9));
++    }
++
++    #[test]
+     fn timeout_backoff_then_sample_resets() {
+         let mut est = RttEstimator::new();
+         est.update(Duration::from_millis(100));

@@ -132,6 +132,11 @@ enum Command {
         #[cfg(target_os = "macos")]
         #[arg(long, requires = "system_password")]
         nla: bool,
+        /// Offer UDP on the same port as well. The picture and typing gain on a line
+        /// that loses packets
+        #[cfg(target_os = "macos")]
+        #[arg(long)]
+        udp: bool,
         /// Ask the router over UPnP to lead here from this port of its own, such as
         /// 53390. Who may come in that way is in allowed.txt
         #[cfg(target_os = "macos")]
@@ -277,6 +282,8 @@ fn main() -> Result<()> {
             #[cfg(target_os = "macos")]
             nla,
             #[cfg(target_os = "macos")]
+            udp,
+            #[cfg(target_os = "macos")]
             open_port,
             #[cfg(target_os = "macos")]
             scale,
@@ -311,6 +318,8 @@ fn main() -> Result<()> {
                 outside: open_port,
                 #[cfg(target_os = "macos")]
                 scale,
+                #[cfg(target_os = "macos")]
+                udp,
             };
             let lifecycle = host::Control::default();
             rt.block_on(Box::pin(host::serve(bind, sign_in, offer, lifecycle)))

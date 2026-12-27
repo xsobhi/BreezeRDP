@@ -333,6 +333,13 @@ impl Desktop {
                 );
             }
         }
+        if cfg!(target_os = "macos") {
+            look::check(
+                ui,
+                &mut self.udp_too,
+                "Offer UDP too, for lines that lose packets",
+            );
+        }
         look::check(ui, &mut self.control, "Allow mouse and keyboard control");
         look::note(
             ui,

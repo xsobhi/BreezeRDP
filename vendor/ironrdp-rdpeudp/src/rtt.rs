@@ -34,6 +34,11 @@ const MIN_RTO: Duration = Duration::from_millis(300);
 /// timeouts would degrade user experience beyond recovery.
 const MAX_RTO: Duration = Duration::from_secs(16);
 
+/// BreezeRDP: the most that waiting in vain adds up to once data flows. On a
+/// phone nothing gets through for seconds at a time, and with [`MAX_RTO`] the
+/// picture then stood still for as long again, or the other side gave up.
+const MAX_BACKOFF: Duration = Duration::from_secs(2);
+
 /// Initial RTO before any RTT measurement is available.
 ///
 /// RFC 6298 Section 2.1 recommends 1 second as the initial value.
@@ -169,6 +174,21 @@ impl RttEstimator {
             rto_ms = self.rto.as_millis(),
             "Backed off RTO after retransmission timeout"
         );
+    }
+
+    /// BreezeRDP: something new was acknowledged, so the way is open again. A
+    /// repeated packet gives no RTT sample, and without one the RTO stayed as
+    /// long as the last wait, for each of the lost packets in turn.
+    pub(crate) fn on_progress(&mut self) {
+        self.recompute_rto();
+    }
+
+    /// BreezeRDP: see [`MAX_BACKOFF`]. A line that is slower than that keeps its
+    /// own RTO.
+    pub(crate) fn limit_backoff(&mut self) {
+        let waited = self.rto;
+        self.recompute_rto();
+        self.rto = waited.min(MAX_BACKOFF.max(self.rto));
     }
 
     /// Recompute RTO from SRTT and RTTVAR, applying floor and ceiling.
@@ -344,6 +364,26 @@ mod tests {
         }
 
         assert_eq!(est.rto(), MAX_RTO);
+    }
+
+    #[test]
+    fn the_wait_is_short_after_a_gap() {
+        let mut est = RttEstimator::new();
+        est.update(Duration::from_millis(200));
+        let usual = est.rto();
+        for _ in 0..10 {
+            est.on_timeout();
+            est.limit_backoff();
+        }
+        assert_eq!(est.rto(), MAX_BACKOFF);
+        est.on_progress();
+        assert_eq!(est.rto(), usual);
+        // Three seconds there and back: asking earlier is for nothing.
+        let mut slow = RttEstimator::new();
+        slow.update(Duration::from_secs(3));
+        slow.on_timeout();
+        slow.limit_backoff();
+        assert_eq!(slow.rto(), Duration::from_secs(9));
     }
 
     #[test]

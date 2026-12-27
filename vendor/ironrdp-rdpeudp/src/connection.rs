@@ -1665,6 +1665,8 @@ impl RdpeudpConnection {
         // Congestion window growth
         if newly_acked_bytes > 0 {
             self.congestion.on_ack(newly_acked_bytes);
+            // BreezeRDP
+            self.rtt.on_progress();
         }
 
         // Run loss detection after processing the ACK
@@ -1775,6 +1777,8 @@ impl RdpeudpConnection {
 
         if newly_acked_bytes > 0 {
             self.congestion.on_ack(newly_acked_bytes);
+            // BreezeRDP
+            self.rtt.on_progress();
         }
 
         self.run_loss_detection(now);
@@ -2391,6 +2395,8 @@ impl RdpeudpConnection {
 
         // Apply exponential backoff
         self.rtt.on_timeout();
+        // BreezeRDP
+        self.rtt.limit_backoff();
 
         // Reset the timer if there is still unfinished business
         self.update_retransmit_timer(now);
@@ -2560,6 +2566,8 @@ impl RdpeudpConnection {
 
         if newly_acked_bytes > 0 {
             self.congestion.on_ack(newly_acked_bytes);
+            // BreezeRDP
+            self.rtt.on_progress();
         }
 
         self.run_loss_detection(now);

@@ -94,6 +94,12 @@ async fn ask(at: SocketAddr, request: String) -> Result<(u16, String)> {
     Ok((status.context("No status")?, body.to_string()))
 }
 
+#[derive(Clone, Copy)]
+enum Over {
+    Tcp,
+    Udp,
+}
+
 impl Router {
     async fn find(me: Ipv4Addr) -> Result<Self> {
         let routers = allow::gateways()?;
@@ -174,17 +180,23 @@ impl Router {
         Ok(Err(code.chars().take(20).collect()))
     }
 
-    fn port(outside: u16) -> [(&'static str, String); 3] {
+    fn port(outside: u16, over: Over) -> [(&'static str, String); 3] {
         [
             ("NewRemoteHost", String::new()),
             ("NewExternalPort", outside.to_string()),
-            ("NewProtocol", "TCP".into()),
+            (
+                "NewProtocol",
+                match over {
+                    Over::Tcp => "TCP".into(),
+                    Over::Udp => "UDP".into(),
+                },
+            ),
         ]
     }
 
     /// The computer the port leads to now.
-    async fn holder(&self, outside: u16) -> Result<Option<String>> {
-        let port = Self::port(outside);
+    async fn holder(&self, outside: u16, over: Over) -> Result<Option<String>> {
+        let port = Self::port(outside, over);
         match self.order("GetSpecificPortMappingEntry", &port).await? {
             Ok(entry) => {
                 let holder = tag(&entry, "NewInternalClient").unwrap_or("another computer");
@@ -196,7 +208,7 @@ impl Router {
     }
 
     /// Where the Mac is reached now.
-    async fn open(&self, outside: u16, inside: u16) -> Result<SocketAddr> {
+    async fn open(&self, outside: u16, inside: u16, over: Over) -> Result<SocketAddr> {
         // First, so that nothing is open when this fails.
         let address = self.order("GetExternalIPAddress", &[]).await?;
         let address = address.ok().and_then(|a| {
@@ -208,13 +220,13 @@ impl Router {
             !local_address(address),
             "The router has no public address, only {address}. Another router or the provider is in between"
         );
-        if let Some(holder) = self.holder(outside).await? {
+        if let Some(holder) = self.holder(outside, over).await? {
             ensure!(
                 holder == self.me.to_string(),
                 "Port {outside} of the router belongs to {holder}. Choose another one"
             );
         }
-        let mut values = Self::port(outside).to_vec();
+        let mut values = Self::port(outside, over).to_vec();
         values.extend([
             ("NewInternalPort", inside.to_string()),
             ("NewInternalClient", self.me.to_string()),
@@ -228,10 +240,10 @@ impl Router {
         Ok(SocketAddr::new(address, outside))
     }
 
-    async fn close(&self, outside: u16) -> Result<()> {
-        if self.holder(outside).await?.as_ref() == Some(&self.me.to_string()) {
+    async fn close(&self, outside: u16, over: Over) -> Result<()> {
+        if self.holder(outside, over).await?.as_ref() == Some(&self.me.to_string()) {
             let gone = self
-                .order("DeletePortMapping", &Self::port(outside))
+                .order("DeletePortMapping", &Self::port(outside, over))
                 .await?;
             ensure!(gone.is_ok(), "The router keeps port {outside} open");
         }
@@ -241,14 +253,27 @@ impl Router {
 
 /// Keeps `outside` open until this is dropped, and tells how it went whenever
 /// that changes. `close` gives it back at once.
-pub async fn keep(outside: u16, inside: SocketAddr, tell: impl Fn(Result<SocketAddr, String>)) {
+///
+/// With `udp` the same port is open for that too. The desktop works without it.
+pub async fn keep(
+    outside: u16,
+    inside: SocketAddr,
+    udp: bool,
+    tell: impl Fn(Result<SocketAddr, String>),
+) {
     let mut last = None;
+    let mut told = false;
     loop {
         let open = async {
-            Router::find(own(inside)?)
-                .await?
-                .open(outside, inside.port())
-                .await
+            let router = Router::find(own(inside)?).await?;
+            let open = router.open(outside, inside.port(), Over::Tcp).await?;
+            if udp
+                && let Err(e) = router.open(outside, inside.port(), Over::Udp).await
+                && !std::mem::replace(&mut told, true)
+            {
+                eprintln!("No UDP from outside: {e:#}");
+            }
+            anyhow::Ok(open)
         };
         let now = open.await.map_err(|e| format!("{e:#}"));
         let pause = if now.is_ok() { RENEW } else { AGAIN };
@@ -260,8 +285,14 @@ pub async fn keep(outside: u16, inside: SocketAddr, tell: impl Fn(Result<SocketA
     }
 }
 
-pub async fn close(outside: u16, inside: SocketAddr) -> Result<()> {
-    Router::find(own(inside)?).await?.close(outside).await
+pub async fn close(outside: u16, inside: SocketAddr, udp: bool) -> Result<()> {
+    let router = Router::find(own(inside)?).await?;
+    let more = if udp {
+        router.close(outside, Over::Udp).await
+    } else {
+        Ok(())
+    };
+    router.close(outside, Over::Tcp).await.and(more)
 }
 
 /// UPnP knows only IPv4, and leads only to the network of the router.
@@ -353,27 +384,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_port_is_for_one_of_both() {
+        let of = |over| Router::port(53390, over)[2].1.clone();
+        assert_eq!((of(Over::Tcp), of(Over::Udp)), ("TCP".into(), "UDP".into()));
+    }
+
     #[tokio::test]
     async fn only_a_free_port_is_taken_and_only_the_own_one_given_back() {
         let holder = Arc::new(Mutex::new(None));
         let box_ = router(holder.clone(), "203.0.113.4").await;
         for _ in 0..2 {
-            let open = box_.open(53390, 3390).await.unwrap();
+            let open = box_.open(53390, 3390, Over::Tcp).await.unwrap();
             assert_eq!(open.to_string(), "203.0.113.4:53390");
         }
         assert_eq!(holder.lock().unwrap().as_deref(), Some("192.168.1.5"));
-        box_.close(53390).await.unwrap();
+        box_.close(53390, Over::Tcp).await.unwrap();
         assert!(holder.lock().unwrap().is_none());
 
         *holder.lock().unwrap() = Some("192.168.1.9".into());
-        let taken = box_.open(53390, 3390).await.unwrap_err();
+        let taken = box_.open(53390, 3390, Over::Tcp).await.unwrap_err();
         assert!(taken.to_string().contains("belongs to 192.168.1.9"));
-        box_.close(53390).await.unwrap();
+        box_.close(53390, Over::Tcp).await.unwrap();
         assert_eq!(holder.lock().unwrap().as_deref(), Some("192.168.1.9"));
 
         let nobody = Arc::new(Mutex::new(None));
         let hidden = router(nobody.clone(), "100.70.1.1").await;
-        let end = hidden.open(53390, 3390).await.unwrap_err();
+        let end = hidden.open(53390, 3390, Over::Tcp).await.unwrap_err();
         assert!(end.to_string().contains("no public address"));
         assert!(nobody.lock().unwrap().is_none(), "nothing was opened");
     }

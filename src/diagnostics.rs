@@ -63,6 +63,8 @@ async fn run() -> Result<()> {
             Controller::new(false, display.layout.clone())?,
             display,
             &host::Control::default(),
+            #[cfg(target_os = "macos")]
+            false,
         )
         .await
     };

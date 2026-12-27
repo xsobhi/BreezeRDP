@@ -169,6 +169,7 @@ pub async fn connection(
     input: impl RdpServerInputHandler + 'static,
     display: Display,
     control: &Control,
+    #[cfg(target_os = "macos")] udp: bool,
 ) -> Result<()> {
     let peer = stream.peer_addr()?;
     let addr = stream.local_addr()?;
@@ -207,11 +208,18 @@ pub async fn connection(
         #[cfg(target_os = "macos")]
         SignIn::Account(_) => server.with_tls(identity.tls.clone()),
     };
-    let mut server = server
+    let server = server
         .with_input_handler(input)
         .with_display_handler(display)
-        .with_gfx_factory(Some(graphics))
-        .build();
+        .with_gfx_factory(Some(graphics));
+    // Bound after the sign-in. If that fails, everything stays on TCP.
+    #[cfg(target_os = "macos")]
+    let server = if udp {
+        server.with_udp_transport(addr)
+    } else {
+        server
+    };
+    let mut server = server.build();
     match sign_in {
         SignIn::Password(password) => server.set_credentials(Some(Credentials {
             username: "breeze".to_string(),
@@ -340,6 +348,9 @@ pub struct Offer {
     /// A screen of our own, larger by this many percent.
     #[cfg(target_os = "macos")]
     pub scale: Option<u16>,
+    /// UDP on the same port as well, for lines that lose packets.
+    #[cfg(target_os = "macos")]
+    pub udp: bool,
 }
 
 impl Offer {
@@ -382,7 +393,14 @@ impl Offer {
             graphics: Default::default(),
         };
         Box::pin(connection(
-            stream, identity, sign_in, input, display, lifecycle,
+            stream,
+            identity,
+            sign_in,
+            input,
+            display,
+            lifecycle,
+            #[cfg(target_os = "macos")]
+            self.udp,
         ))
         .await
     }
@@ -540,7 +558,7 @@ pub async fn serve(
             SignIn::Account(guard) => {
                 let router = async {
                     if let Some(port) = offer.outside {
-                        crate::mac::open::keep(port, addr, |how| {
+                        crate::mac::open::keep(port, addr, offer.udp, |how| {
                             match &how {
                                 Ok(at) => println!("From outside at {at}"),
                                 Err(e) => eprintln!("Not open from outside: {e}"),
@@ -557,7 +575,7 @@ pub async fn serve(
                 }
                 drop(listener);
                 if let Some(port) = offer.outside
-                    && let Err(e) = crate::mac::open::close(port, addr).await
+                    && let Err(e) = crate::mac::open::close(port, addr, offer.udp).await
                 {
                     eprintln!("The router forgets port {port} within the hour: {e:#}");
                 }

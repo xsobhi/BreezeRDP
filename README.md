@@ -65,6 +65,7 @@ On a Mac, sign-in uses the name and password of the Mac user who runs BreezeRDP.
 - After five wrong passwords in a row, sign-in closes for that address for a minute, then for longer each time. Addresses from which nobody has signed in yet share one check at a time, so many of them guess no faster than one.
 - Everybody signs in separately, so nobody has to wait for a connection that says nothing. Whoever signs in takes the place of the one before.
 - Only your own network gets that far. To come in from outside through a port of the router, list your addresses in `~/Library/Application Support/BreezeRDP/allowed.txt`, one address or range such as `203.0.113.0/24` on each line. `!` in front refuses one. Everybody else is hung up on before sign-in begins. The router itself does not count as your network, because some routers put their own address in place of the visitor's. If the log then says that the router was hung up on, do not list it: that would let everybody in. Never forward the port without such a list.
+- **Offer UDP too, for lines that lose packets** lets clients that ask for it, such as Microsoft's, take the picture over UDP on the same port number. If UDP does not get through, everything stays on TCP. With **Open a port at the router** that port is opened for UDP as well. On the command line it is `--udp`. If the picture stops for good, leave it out.
 - **Open a port at the router, for outside** asks the router over UPnP to lead a port of its own, 53390 unless you change it, to this Mac. The window then shows the address for outside. The port is asked for again while you share, closes when you stop, and is forgotten by the router within the hour after a crash. Without UPnP add the port in the router yourself. On the command line it is `--open-port 53390`.
 - From outside the password needs 8 characters or more, unless you put a file named `short-password-outside.txt` next to `allowed.txt`, which is not a good idea for long. It is the only thing in the way of whoever comes from an address in `allowed.txt`, so take a long one. A second step with a code exists only for [Linux](#a-linux-desktop-that-stays).
 - If a relay or router makes everybody look like one address, their wrong passwords count together and can close sign-in for you as well. Do not put such a relay in front of it.
@@ -125,7 +126,7 @@ loginctl enable-linger   # start with the computer, without anyone signed in
 - `--udp` offers UDP on the same port to clients that support it, and needs that port open for UDP too. On a line that loses packets typing gets faster, but the first picture does not.
 - Two user services do the work: `breezerdp-desktop` holds the desktop, `breezerdp-host` lets you in. `systemctl --user restart breezerdp-host` leaves the desktop alone. `systemctl --user disable --now breezerdp-host breezerdp-desktop` ends both. Save your work first.
 
-Clients that open the RDP graphics pipeline get only what changed: fills, moved areas, tiles they already have and exact text. Tiles a client kept from an earlier session are not sent again. Photos arrive as a rough picture first and become exact when the line is free. A video goes to clients with H.264 as H.264, if this computer has the OpenH264 library (`libopenh264-7` on Ubuntu 24.04, or [Cisco's](https://github.com/cisco/openh264/releases)); it is not part of BreezeRDP. Without it a video is sent as pictures. Other clients get compressed bitmaps.
+Clients that open the RDP graphics pipeline get only what changed: fills, moved areas, tiles they already have and exact text. Tiles a client kept from an earlier session are not sent again. Photos arrive as a rough picture first and become exact when the line is free. Below 1 Mbit/s they stay a last step short of that, which can hardly be seen and saves most of their bytes; text is always exact. A video goes to clients with H.264 as H.264, if this computer has the OpenH264 library (`libopenh264-7` on Ubuntu 24.04, or [Cisco's](https://github.com/cisco/openh264/releases)); it is not part of BreezeRDP. Without it a video is sent as pictures. Other clients get compressed bitmaps.
 
 ## Running a temporary desktop on Linux
 
@@ -249,7 +250,7 @@ Windows capture requires a connected desktop. If `check` reports a solid-color f
 
 One primary display and one viewer are supported. Restart the host after changing display topology. Common physical keys use the host keyboard layout. International input, shortcuts reserved by the OS, several monitors and high-DPI scaling need more testing.
 
-Files on the clipboard work in the Windows viewer only. Microphone, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard, sound or UDP, and H.264 only from a Mac. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
+Files on the clipboard work in the Windows viewer only. Microphone, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard or sound, and UDP and H.264 only from a Mac. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
 
 ## Project components
 
