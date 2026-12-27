@@ -5,7 +5,7 @@
 //! server of its own and leaves the others alone until its password was right.
 use crate::{
     guests::{Guests, Place, Visitor, home},
-    host::local_address,
+    mac::allow,
     trust,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -146,9 +146,13 @@ struct Session {
     gone: oneshot::Receiver<()>,
 }
 
+/// Short passwords open from outside too.
+pub fn short_too() -> bool {
+    trust::config_file(SHORT_TOO).is_ok_and(|path| path.exists())
+}
+
 impl Guard {
     pub fn new() -> Result<Self> {
-        let short_too = || trust::config_file(SHORT_TOO).is_ok_and(|path| path.exists());
         Ok(Self::with(name()?, check, short_too))
     }
 
@@ -185,7 +189,7 @@ impl Guard {
         let (tell, answer) = oneshot::channel();
         // On its own, so that a client that hangs up is counted all the same.
         tokio::spawn(async move {
-            let near = usize::from(local_address(from.to_canonical()));
+            let near = usize::from(allow::near(from));
             let visitor = Visitor::Address(home(from));
             let friend = guard.guests.lock().unwrap().friend(visitor);
             let _turn = guard.turns[if friend { 2 } else { near }].lock().await;

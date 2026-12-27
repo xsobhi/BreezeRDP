@@ -1,7 +1,7 @@
 //! A port at the router, so that somebody outside reaches this Mac. The router
 //! is asked over UPnP, as games do. It forgets the port within the hour unless
 //! it is asked again, so nothing stays open after a crash.
-use crate::host::local_address;
+use crate::{host::local_address, mac::allow};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -96,6 +96,7 @@ async fn ask(at: SocketAddr, request: String) -> Result<(u16, String)> {
 
 impl Router {
     async fn find(me: Ipv4Addr) -> Result<Self> {
+        let routers = allow::gateways()?;
         let socket = UdpSocket::bind((me, 0)).await?;
         for kind in ["InternetGatewayDevice:1", "InternetGatewayDevice:2"] {
             let search = format!(
@@ -114,9 +115,11 @@ impl Router {
                 name.eq_ignore_ascii_case("location")
                     .then(|| place(value.trim()))?
             });
-            // Only what speaks for itself, and only on the own network.
+            // Only the router itself: any device can answer, and it would tell
+            // where to type the password.
             if let Some((at, path)) = location
                 && at.ip() == from.ip()
+                && routers.contains(&at.ip())
                 && local_address(at.ip())
                 && let Ok(router) = Self::at(at, &path, me).await
             {
@@ -194,6 +197,17 @@ impl Router {
 
     /// Where the Mac is reached now.
     async fn open(&self, outside: u16, inside: u16) -> Result<SocketAddr> {
+        // First, so that nothing is open when this fails.
+        let address = self.order("GetExternalIPAddress", &[]).await?;
+        let address = address.ok().and_then(|a| {
+            let address = tag(&a, "NewExternalIPAddress")?;
+            address.parse::<IpAddr>().ok()
+        });
+        let address = address.context("The router does not know its own address")?;
+        ensure!(
+            !local_address(address),
+            "The router has no public address, only {address}. Another router or the provider is in between"
+        );
         if let Some(holder) = self.holder(outside).await? {
             ensure!(
                 holder == self.me.to_string(),
@@ -211,16 +225,6 @@ impl Router {
         if let Err(code) = self.order("AddPortMapping", &values).await? {
             bail!("The router did not open port {outside} (error {code})");
         }
-        let address = self.order("GetExternalIPAddress", &[]).await?;
-        let address = address.ok().and_then(|a| {
-            let address = tag(&a, "NewExternalIPAddress")?;
-            address.parse::<IpAddr>().ok()
-        });
-        let address = address.context("The router does not know its own address")?;
-        ensure!(
-            !local_address(address),
-            "The router has no public address, only {address}. Another router or the provider is in between"
-        );
         Ok(SocketAddr::new(address, outside))
     }
 
@@ -367,8 +371,10 @@ mod tests {
         box_.close(53390).await.unwrap();
         assert_eq!(holder.lock().unwrap().as_deref(), Some("192.168.1.9"));
 
-        let hidden = router(Arc::default(), "100.70.1.1").await;
+        let nobody = Arc::new(Mutex::new(None));
+        let hidden = router(nobody.clone(), "100.70.1.1").await;
         let end = hidden.open(53390, 3390).await.unwrap_err();
         assert!(end.to_string().contains("no public address"));
+        assert!(nobody.lock().unwrap().is_none(), "nothing was opened");
     }
 }

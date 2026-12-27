@@ -3,7 +3,60 @@
 //! on before the first byte. The file is read for each visitor, so changes count
 //! at once.
 use crate::{host::local_address, trust};
-use std::net::IpAddr;
+use anyhow::{Context, Result, ensure};
+use std::{
+    net::IpAddr,
+    process::Command,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// The table of routes is read again after this.
+const FRESH: Duration = Duration::from_secs(10);
+
+/// The routers in "netstat -rn". A line without an address is a VPN.
+fn routers(table: &str) -> Vec<IpAddr> {
+    let router = |line: &str| {
+        line.strip_prefix("default")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    table.lines().filter_map(router).collect()
+}
+
+/// The routers this Mac uses now.
+pub fn gateways() -> Result<Vec<IpAddr>> {
+    static LAST: Mutex<Option<(Instant, Vec<IpAddr>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((at, found)) = &*last
+        && at.elapsed() < FRESH
+    {
+        return Ok(found.clone());
+    }
+    let table = Command::new("/usr/sbin/netstat")
+        .args(["-rn", "-f", "inet"])
+        .output()
+        .context("Could not read the routes")?;
+    ensure!(table.status.success(), "Could not read the routes");
+    let found = routers(&String::from_utf8_lossy(&table.stdout));
+    *last = Some((Instant::now(), found.clone()));
+    Ok(found)
+}
+
+/// Some routers put their own address in place of a stranger's, so the router
+/// itself is not the own network.
+fn own(address: IpAddr, routers: &[IpAddr]) -> bool {
+    local_address(address) && !routers.contains(&address)
+}
+
+/// On the own network, and surely not from outside.
+pub fn near(address: IpAddr) -> bool {
+    let address = address.to_canonical();
+    // No table is needed for a stranger, and without one nobody is near.
+    local_address(address) && gateways().is_ok_and(|routers| own(address, &routers))
+}
 
 /// Addresses that start with these bits.
 struct Range(IpAddr, u32);
@@ -32,9 +85,9 @@ impl Range {
 }
 
 /// One address or range on a line, `!` in front refuses it, `#` starts a note.
-fn admits(list: &str, address: IpAddr) -> bool {
+fn admits(list: &str, address: IpAddr, near: bool) -> bool {
     let address = address.to_canonical();
-    let mut listed = local_address(address);
+    let mut listed = near;
     for line in list.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         let (refused, text) = match line.strip_prefix('!') {
@@ -64,10 +117,10 @@ fn admits(list: &str, address: IpAddr) -> bool {
 pub fn admitted(address: IpAddr) -> bool {
     let list = trust::config_file("allowed.txt").and_then(|path| trust::read(&path));
     match list {
-        Ok(list) => admits(&list, address),
+        Ok(list) => admits(&list, address, near(address)),
         Err(e) => {
             eprintln!("{e:#}");
-            local_address(address.to_canonical())
+            near(address)
         }
     }
 }
@@ -75,7 +128,11 @@ pub fn admitted(address: IpAddr) -> bool {
 #[test]
 fn only_listed_strangers_may_knock() {
     let list = "# home\n203.0.113.7\n198.51.100.0/25 # mobile\n!192.168.1.1\n\nnonsense\n2001:db8::/32\n0.0.0.0/0\n";
-    let may = |a: &str| admits(list, a.parse().unwrap());
+    let router = "192.168.1.254".parse().unwrap();
+    let may = |a: &str| {
+        let a: IpAddr = a.parse().unwrap();
+        admits(list, a, own(a.to_canonical(), &[router]))
+    };
     for a in [
         "203.0.113.7",
         "::ffff:203.0.113.7",
@@ -94,10 +151,28 @@ fn only_listed_strangers_may_knock() {
         "2001:db9::1",
         "192.168.1.1",
         "::ffff:192.168.1.1",
+        "192.168.1.254",
+        "::ffff:192.168.1.254",
     ] {
         assert!(!may(a), "{a}");
     }
-    assert!(!admits("", "203.0.113.7".parse().unwrap()));
-    assert!(admits("", "10.1.2.3".parse().unwrap()));
-    assert!(!admits("!oops", "10.1.2.3".parse().unwrap()));
+    assert!(admits("192.168.1.254", router, false));
+    assert!(!admits("", "203.0.113.7".parse().unwrap(), false));
+    assert!(admits("", "10.1.2.3".parse().unwrap(), true));
+    assert!(!admits("!oops", "10.1.2.3".parse().unwrap(), true));
+}
+
+#[test]
+fn the_routers_are_found_in_the_table() {
+    let table = "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n\
+        default            192.168.1.1        UGScg                 en0\n\
+        default            link#22            UCSIg               utun4\n\
+        default            10.0.0.1           UGScIg                en1\n\
+        127                127.0.0.1          UCS                   lo0\n\
+        192.168.1.9        0:1:2:3:4:5        UHLWI                 en0\n";
+    let expected: [IpAddr; 2] = ["192.168.1.1", "10.0.0.1"].map(|a| a.parse().unwrap());
+    assert_eq!(routers(table), expected);
+    // The real one can be read as well.
+    assert!(gateways().is_ok());
+    assert!(near("127.0.0.1".parse().unwrap()));
 }

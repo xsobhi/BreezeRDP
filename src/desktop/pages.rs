@@ -285,9 +285,17 @@ impl Desktop {
                     look::edit(ui, "outside", port, "53390", false)
                 });
                 self.left |= edit.lost_focus();
+                #[cfg(target_os = "macos")]
+                let short = crate::mac::user::short_too();
+                #[cfg(not(target_os = "macos"))]
+                let short = false;
                 look::note(
                     ui,
-                    "The router needs UPnP. The port closes when sharing stops. From outside your password needs 8 characters or more.",
+                    if short {
+                        "The router needs UPnP. The port closes when sharing stops. Careful: short passwords work from outside too, because of the file short-password-outside.txt."
+                    } else {
+                        "The router needs UPnP. The port closes when sharing stops. From outside your password needs 8 characters or more."
+                    },
                 );
             }
         }
