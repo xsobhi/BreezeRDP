@@ -3,6 +3,7 @@
 pub mod allow;
 pub mod decode;
 pub mod first;
+pub mod keys;
 pub mod open;
 pub mod pointer;
 pub mod screen;

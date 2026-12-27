@@ -159,8 +159,15 @@ const MORE: &[(u16, u16)] = &[
     (PAUSE, 119),
 ];
 const PAUSE: u16 = 0xe11d;
+/// The key next to the left Shift, and the one for menus.
+#[cfg(target_os = "macos")]
+const MORE: &[(u16, u16)] = &[(0x56, 10), (0xe05d, 110)];
 
-fn native(scan: u16) -> Option<u16> {
+pub fn native(scan: u16) -> Option<u16> {
+    #[cfg(target_os = "macos")]
+    if let Some((_, key)) = MORE.iter().find(|row| row.0 == scan) {
+        return Some(*key);
+    }
     #[cfg(target_os = "linux")]
     if let Some((_, key)) = MORE.iter().find(|row| row.0 == scan) {
         return Some(key + 8);
@@ -184,6 +191,8 @@ pub struct Controller {
     /// Pause arrives as two keys, the second of which looks like Num Lock.
     pause: bool,
     wheel: [i32; 2],
+    #[cfg(target_os = "macos")]
+    board: crate::mac::keys::Board,
     /// The display and, if it is not ours, how it takes keys.
     #[cfg(target_os = "linux")]
     at: Option<(String, Option<crate::x11::Keys>)>,
@@ -229,6 +238,8 @@ impl Controller {
             keys: Vec::new(),
             pause: false,
             wheel: [0; 2],
+            #[cfg(target_os = "macos")]
+            board: Default::default(),
             #[cfg(target_os = "linux")]
             at: None,
         })
@@ -238,6 +249,24 @@ impl Controller {
             return;
         }
         self.pause = scan == PAUSE;
+        #[cfg(target_os = "macos")]
+        {
+            use enigo::Key::{VolumeDown, VolumeMute, VolumeUp};
+            let loud = [
+                (0xe020, VolumeMute),
+                (0xe02e, VolumeDown),
+                (0xe030, VolumeUp),
+            ];
+            if let Some((_, key)) = loud.into_iter().find(|row| row.0 == scan) {
+                if let Some(d) = self.device.as_mut().filter(|_| direction == Press) {
+                    let _ = d.key(key, Direction::Click);
+                }
+            } else if let Some(key) = native(scan) {
+                let acts = self.board.key(scan, key, direction == Press);
+                self.act(acts);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         if let (Some(d), Some(k)) = (&mut self.device, native(scan)) {
             #[cfg(target_os = "linux")]
             let k = if let Some((_, Some(keys))) = &self.at {
@@ -262,9 +291,30 @@ impl Controller {
             let _ = d.raw(k, direction);
         }
     }
+    #[cfg(target_os = "macos")]
+    fn act(&mut self, acts: Vec<crate::mac::keys::Act>) {
+        use crate::mac::keys::{Act, press};
+        let Some(d) = &mut self.device else {
+            return;
+        };
+        for act in acts {
+            match act {
+                Act::Key(key, down) => {
+                    self.keys.retain(|k| *k != key);
+                    if down {
+                        self.keys.push(key);
+                    }
+                    let _ = d.raw(key, if down { Press } else { Release });
+                }
+                Act::Text(text) => press(0, &text.encode_utf16().collect::<Vec<_>>()),
+            }
+        }
+    }
     /// The client is gone or starts afresh: nothing may stay pressed.
     pub fn release(&mut self) {
         self.pause = false;
+        #[cfg(target_os = "macos")]
+        self.board.clear();
         self.wheel = [0; 2];
         if let Some(d) = &mut self.device {
             for key in self.keys.drain(..) {
@@ -350,7 +400,21 @@ impl RdpServerInputHandler for Controller {
                 self.release();
                 #[cfg(target_os = "linux")]
                 self.lock(_flags);
+                #[cfg(target_os = "macos")]
+                {
+                    use ironrdp_pdu::input::fast_path::SynchronizeFlags as Flags;
+                    if self.board.caps(_flags.contains(Flags::CAPS_LOCK)) {
+                        self.key(58, Press);
+                        self.key(58, Release);
+                    }
+                }
             }
+            #[cfg(target_os = "macos")]
+            KeyboardEvent::UnicodePressed(unit) => {
+                let acts = self.board.text(unit, native);
+                self.act(acts);
+            }
+            #[cfg(not(target_os = "macos"))]
             KeyboardEvent::UnicodePressed(unit) => {
                 if let (Some(d), Some(c)) = (&mut self.device, char::from_u32(u32::from(unit))) {
                     let _ = d.key(enigo::Key::Unicode(c), Direction::Click);
@@ -380,6 +444,11 @@ impl RdpServerInputHandler for Controller {
                     MouseButton::X2 => Button::Forward,
                     _ => return,
                 };
+                #[cfg(target_os = "macos")]
+                if pressed {
+                    let acts = self.board.settle();
+                    self.act(acts);
+                }
                 if pressed && !self.held.contains(&b) {
                     self.held.push(b);
                 }

@@ -1,9 +1,8 @@
 //! The lock screen in front of the desktop. Whoever signs in has given the
 //! password it asks for, so it is typed there, and never anywhere else.
+use super::keys::press;
 use objc2::{msg_send, rc::Retained, runtime::AnyObject};
 use std::{
-    ffi::c_void,
-    ptr::null,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -20,15 +19,6 @@ const PATIENCE: Duration = Duration::from_secs(4);
 unsafe extern "C" {
     fn CGSessionCopyCurrentDictionary() -> *mut AnyObject;
     fn CGPreflightPostEventAccess() -> bool;
-    fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *const c_void;
-    fn CGEventKeyboardSetUnicodeString(event: *const c_void, len: usize, text: *const u16);
-    fn CGEventSetFlags(event: *const c_void, flags: u64);
-    fn CGEventPost(to: u32, event: *const c_void);
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(it: *const c_void);
 }
 
 /// This user's lock screen is what the display shows.
@@ -46,24 +36,6 @@ fn locked() -> bool {
             value.is_some_and(|value| msg_send![&*value, boolValue])
         };
         yes(c"kCGSSessionOnConsoleKey") && yes(c"CGSSessionScreenIsLocked")
-    }
-}
-
-fn press(key: u16, text: &[u16]) {
-    for down in [true, false] {
-        // SAFETY: the event is ours, and the text is copied into it.
-        unsafe {
-            let event = CGEventCreateKeyboardEvent(null(), key, down);
-            if event.is_null() {
-                return;
-            }
-            CGEventSetFlags(event, 0);
-            if !text.is_empty() {
-                CGEventKeyboardSetUnicodeString(event, text.len(), text.as_ptr());
-            }
-            CGEventPost(0, event);
-            CFRelease(event);
-        }
     }
 }
 
