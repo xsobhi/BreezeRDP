@@ -264,7 +264,12 @@ enum Feed {
 
 impl Feed {
     /// Bring the canvas up to date. False if the screen has another size now.
-    fn read(&mut self, canvas: &mut Canvas, at: Instant) -> Result<bool> {
+    fn read(
+        &mut self,
+        canvas: &mut Canvas,
+        at: Instant,
+        #[cfg_attr(not(test), allow(unused_variables))] display: &Display,
+    ) -> Result<bool> {
         let whole = Rect {
             x: 0,
             y: 0,
@@ -300,6 +305,8 @@ impl Feed {
             Self::Frames(frames) => {
                 if frames.has_changed().context("The desktop capture ended")? {
                     let frame = frames.borrow_and_update().clone();
+                    #[cfg(test)]
+                    let frame = display.fit(frame);
                     if frame.len() == whole.w * whole.h * 4 {
                         let pixel = |p: &[u8; 4]| u32::from_be_bytes([255, p[0], p[1], p[2]]);
                         let pixels: Vec<u32> = frame.as_chunks::<4>().0.iter().map(pixel).collect();
@@ -733,7 +740,7 @@ impl Work {
             // What is waiting goes out between two looks.
             if now >= next {
                 looked = Some(now);
-                if !feed.read(&mut canvas, now)? {
+                if !feed.read(&mut canvas, now, &self.display)? {
                     #[cfg(target_os = "linux")]
                     if let Feed::View(view, _) = &feed {
                         layout.moved(view.size())?;

@@ -221,6 +221,20 @@ impl Display {
         }
     }
 
+    /// A test picture keeps its size. Scale it to the one the client asked for,
+    /// as the capture of a real desktop does.
+    #[cfg(test)]
+    pub fn fit(&self, frame: Snapshot) -> Snapshot {
+        let size = self.layout.current();
+        match self.source {
+            Source::Test(_, (w, h)) if (w, h) != (size.width, size.height) => {
+                let raw = RgbaImage::from_raw(w.into(), h.into(), (*frame).clone()).unwrap();
+                Arc::new(sample(raw, size))
+            }
+            _ => frame,
+        }
+    }
+
     /// The same for a client without the graphics pipeline, with the pointer.
     fn pictures(
         &self,
@@ -627,18 +641,7 @@ impl RdpServerDisplayUpdates for Updates {
                 let frame = self.frames.borrow_and_update().clone();
                 if !frame.is_empty() {
                     #[cfg(test)]
-                    let frame = if let Source::Test(_, (w, h)) = self.display.source {
-                        let size = self.display.layout.current();
-                        if (w, h) != (size.width, size.height) {
-                            let raw =
-                                RgbaImage::from_raw(w.into(), h.into(), (*frame).clone()).unwrap();
-                            Arc::new(sample(raw, size))
-                        } else {
-                            frame
-                        }
-                    } else {
-                        frame
-                    };
+                    let frame = self.display.fit(frame);
                     self.damage.replace(frame, cap.tiles);
                 }
             }
