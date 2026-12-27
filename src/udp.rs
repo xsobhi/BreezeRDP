@@ -121,7 +121,9 @@ impl Channel {
                 }
                 State::Open(transport) if self.held.is_none() => {
                     if let Some(message) = transport.recv_message().await {
-                        crate::meter::USED.fetch_add(message.data.len() as u64, Ordering::Relaxed);
+                        let came = message.data.len() as u64;
+                        crate::meter::USED.fetch_add(came, Ordering::Relaxed);
+                        crate::meter::RECEIVED.fetch_add(came, Ordering::Relaxed);
                         return Event::Data(message.data);
                     }
                     if let State::Open(transport) = std::mem::replace(&mut self.state, State::Off) {

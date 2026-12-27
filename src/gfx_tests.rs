@@ -287,7 +287,7 @@ pub fn options(port: u16, own: &auth::Identity, udp: bool) -> client::Options {
 }
 
 /// Passes TCP and UDP on to `to`, UDP only until `cut`.
-async fn relay(listener: TcpListener, to: SocketAddr, cut: Arc<AtomicBool>) -> Result<()> {
+pub async fn relay(listener: TcpListener, to: SocketAddr, cut: Arc<AtomicBool>) -> Result<()> {
     let front = tokio::net::UdpSocket::bind(listener.local_addr()?).await?;
     let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     back.connect(to).await?;

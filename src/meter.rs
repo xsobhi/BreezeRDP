@@ -4,7 +4,7 @@
 use std::{
     io,
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
     task::{Context, Poll},
 };
 use tokio::{
@@ -14,6 +14,11 @@ use tokio::{
 
 /// Of all connections of this process: a new one after an interruption goes on.
 pub static USED: AtomicU64 = AtomicU64::new(0);
+
+/// What came in alone, for the phone's line figures.
+pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
+/// The video the phone's decoder showed last: 0 none, 1 H.264, 2 HEVC.
+pub static VIDEO: AtomicU8 = AtomicU8::new(0);
 
 pub struct Line(pub TcpStream);
 
@@ -25,7 +30,9 @@ impl AsyncRead for Line {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.0).poll_read(cx, buf);
-        USED.fetch_add((buf.filled().len() - before) as u64, Relaxed);
+        let came = (buf.filled().len() - before) as u64;
+        USED.fetch_add(came, Relaxed);
+        RECEIVED.fetch_add(came, Relaxed);
         result
     }
 }

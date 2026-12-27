@@ -53,6 +53,6 @@ mod link {
 pub use auth::Certificate;
 pub use client::Options;
 pub use phone::News;
+pub use phone_session::{Desktop, Event, Frame, Input, Line, accept, known, probe};
 pub use profile::Profile;
-pub use phone_session::{Desktop, Event, Frame, Input, accept, probe};
 pub use trust::{Doubt, Question, readable};

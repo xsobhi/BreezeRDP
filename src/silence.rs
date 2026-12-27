@@ -146,6 +146,34 @@ fn unconfirmed(_: &tokio::net::TcpStream) -> Option<u32> {
     None
 }
 
+/// TCP's round trip in milliseconds, for the phone's line figures.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn round_trip(socket: &tokio::net::TcpStream) -> Option<u32> {
+    use std::{ffi::c_int, os::fd::AsRawFd};
+    unsafe extern "C" {
+        fn getsockopt(
+            fd: c_int,
+            level: c_int,
+            name: c_int,
+            value: *mut u32,
+            len: *mut u32,
+        ) -> c_int;
+    }
+    // struct tcp_info: eight bytes, then numbers; tcpi_rtt, in microseconds, is
+    // the sixteenth of them. IPPROTO_TCP and TCP_INFO.
+    let (mut info, mut len) = ([0u32; 18], 72u32);
+    // SAFETY: the socket is open, `info` has `len` bytes.
+    let result = unsafe { getsockopt(socket.as_raw_fd(), 6, 11, info.as_mut_ptr(), &mut len) };
+    (result == 0 && len >= 72 && info[17] > 0).then(|| info[17].div_ceil(1000))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[allow(dead_code)]
+pub fn round_trip(_: &tokio::net::TcpStream) -> Option<u32> {
+    None
+}
+
 pub fn clear(socket: &tokio::net::TcpStream) -> bool {
     unconfirmed(socket) == Some(0)
 }
@@ -184,6 +212,26 @@ mod tests {
             }
         }
         (None, asks)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tcp_tells_its_round_trip() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut far = listener.accept().unwrap().0;
+        near.write_all(b"x").unwrap();
+        far.read_exact(&mut [0]).unwrap();
+        near.set_nonblocking(true).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _in = rt.enter();
+        let near = tokio::net::TcpStream::from_std(near).unwrap();
+        // Loopback: well under a tenth of a second, and never nothing.
+        assert!((1..100).contains(&round_trip(&near).unwrap()));
     }
 
     #[test]

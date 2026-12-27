@@ -1,4 +1,4 @@
-//! H.264 through the phone's own decoder (the NDK's MediaCodec), giving the
+//! H.264 and HEVC through the phone's own decoder (the NDK's MediaCodec), giving the
 //! planes to the graphics channel. It is offered to a computer only after
 //! `client::tested_h264` has seen a known picture come out right.
 use ironrdp_egfx::decode::{DecoderError, DecoderResult, Yuv420Frame};
@@ -66,8 +66,35 @@ fn planes(buffer: &[u8], at: Layout) -> DecoderResult<Yuv420Frame> {
     Yuv420Frame::new(size(width)?, size(height)?, y, width, u, v, half)
 }
 
+/// Whether a stream is HEVC from here on. Only HEVC has settings for the whole
+/// video (they start 40 01), and only H.264 a unit of kind 7. Without either,
+/// as between key pictures, it stays what it was.
+fn is_hevc(data: &[u8], was: bool) -> bool {
+    let starts = || {
+        data.windows(3)
+            .enumerate()
+            .filter(|(_, w)| *w == [0, 0, 1])
+            .map(|(i, _)| &data[i + 3..])
+    };
+    if starts().any(|unit| unit.starts_with(&[0x40, 1])) {
+        true
+    } else {
+        was && !starts().any(|unit| unit.first().is_some_and(|b| b & 0x9f == 7))
+    }
+}
+
+/// Android's own decoders in software have these names.
+fn in_hardware(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    !(name.starts_with("omx.google.")
+        || name.starts_with("c2.android.")
+        || name.starts_with("omx.ffmpeg.")
+        || name.ends_with(".sw")
+        || name.contains(".sw."))
+}
+
 #[cfg(all(target_os = "android", not(test)))]
-pub use ndk::Decoder;
+pub use ndk::{Decoder, hardware_hevc};
 
 #[cfg(all(target_os = "android", not(test)))]
 mod ndk {
@@ -130,6 +157,42 @@ mod ndk {
         fn AMediaFormat_getInt32(format: *mut c_void, key: *const c_char, value: *mut i32) -> bool;
     }
 
+    const AVC: &CStr = c"video/avc";
+    const HEVC: &CStr = c"video/hevc";
+
+    /// Whether the phone's HEVC decoder is a chip. Its name tells, which the
+    /// system gives from Android 9 on; before that: no.
+    pub fn hardware_hevc() -> bool {
+        type Get = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> i32;
+        type Release = unsafe extern "C" fn(*mut c_void, *mut c_char);
+        unsafe extern "C" {
+            fn dlsym(from: *mut c_void, name: *const c_char) -> *mut c_void;
+        }
+        // SAFETY: looked up by name in what is loaded (RTLD_DEFAULT is 0 here),
+        // so that the library still loads on Android 8; signatures of the NDK.
+        unsafe {
+            let get = dlsym(std::ptr::null_mut(), c"AMediaCodec_getName".as_ptr());
+            let release = dlsym(std::ptr::null_mut(), c"AMediaCodec_releaseName".as_ptr());
+            if get.is_null() || release.is_null() {
+                return false;
+            }
+            let get = std::mem::transmute::<*mut c_void, Get>(get);
+            let release = std::mem::transmute::<*mut c_void, Release>(release);
+            let codec = AMediaCodec_createDecoderByType(HEVC.as_ptr());
+            if codec.is_null() {
+                return false;
+            }
+            let mut name = std::ptr::null_mut();
+            let mut hardware = false;
+            if get(codec, &mut name) == 0 && !name.is_null() {
+                hardware = in_hardware(&CStr::from_ptr(name).to_string_lossy());
+                release(codec, name);
+            }
+            AMediaCodec_delete(codec);
+            hardware
+        }
+    }
+
     struct Codec(*mut c_void, Layout, u64);
     // SAFETY: a MediaCodec may be used from any thread, one at a time.
     unsafe impl Send for Codec {}
@@ -144,18 +207,18 @@ mod ndk {
         }
     }
 
-    fn start() -> Option<Codec> {
-        const MIME: &CStr = c"video/avc";
+    fn start(hevc: bool) -> Option<Codec> {
+        let mime = if hevc { HEVC } else { AVC };
         // SAFETY: the calls in their documented order; the format is deleted,
         // the codec by `Codec`.
         unsafe {
-            let codec = AMediaCodec_createDecoderByType(MIME.as_ptr());
+            let codec = AMediaCodec_createDecoderByType(mime.as_ptr());
             if codec.is_null() {
                 return None;
             }
             let codec = Codec(codec, Layout::default(), 0);
             let format = AMediaFormat_new();
-            AMediaFormat_setString(format, c"mime".as_ptr(), MIME.as_ptr());
+            AMediaFormat_setString(format, c"mime".as_ptr(), mime.as_ptr());
             for (key, value) in [
                 (c"width", 1920),
                 (c"height", 1080),
@@ -256,11 +319,12 @@ mod ndk {
         }
     }
 
-    pub struct Decoder(Option<Codec>);
+    /// The codec and whether the stream is HEVC.
+    pub struct Decoder(Option<Codec>, bool);
 
     impl Decoder {
         pub fn new() -> Option<Self> {
-            start().map(|codec| Self(Some(codec)))
+            start(false).map(|codec| Self(Some(codec), false))
         }
     }
 
@@ -270,14 +334,20 @@ mod ndk {
         }
 
         fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+            let hevc = is_hevc(data, self.1);
+            if hevc != std::mem::replace(&mut self.1, hevc) {
+                self.0 = None;
+            }
             if self.0.is_none() {
-                self.0 = start();
+                self.0 = start(hevc);
             }
             let codec = self
                 .0
                 .as_mut()
                 .ok_or_else(|| DecoderError::msg("no decoder"))?;
-            codec.decode(data)
+            let picture = codec.decode(data)?;
+            crate::meter::VIDEO.store(1 + u8::from(hevc), std::sync::atomic::Ordering::Relaxed);
+            Ok(picture)
         }
 
         fn supports_yuv420(&self) -> bool {
@@ -294,6 +364,32 @@ mod ndk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stream_says_which_codec_it_is() {
+        let (avc, hevc) = (include_bytes!("probe.h264"), include_bytes!("probe.hevc"));
+        assert!(is_hevc(hevc, false) && !is_hevc(avc, true) && !is_hevc(avc, false));
+        // A picture between key pictures has no settings.
+        assert!(is_hevc(&[0, 0, 1, 2, 1], true) && !is_hevc(&[0, 0, 1, 0x41], false));
+    }
+
+    #[test]
+    fn software_decoders_are_known_by_name() {
+        for name in [
+            "c2.android.hevc.decoder",
+            "OMX.google.hevc.decoder",
+            "c2.sec.hevc.sw.decoder",
+        ] {
+            assert!(!in_hardware(name), "{name}");
+        }
+        for name in [
+            "c2.qti.hevc.decoder",
+            "OMX.MTK.VIDEO.DECODER.HEVC",
+            "c2.exynos.hevc.decoder",
+        ] {
+            assert!(in_hardware(name), "{name}");
+        }
+    }
 
     #[test]
     fn both_layouts_give_the_same_planes_without_padding() {

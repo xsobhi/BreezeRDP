@@ -1,7 +1,7 @@
-//! JNI for `io.github.xsobhi.breezerdp.Native`: thin calls into `session.rs`.
+//! JNI for `io.github.xsobhi.breezerdp.Native`: thin calls into `phone_session.rs`.
 //! A handle is a boxed value that Kotlin frees once.
 use crate::{Desktop, Event, Input, News, Options, Profile, Question, readable};
-use crate::{Doubt, accept, probe};
+use crate::{Doubt, accept, known, probe};
 use jni::{
     JNIEnv,
     objects::{JClass, JIntArray, JObject, JObjectArray, JString},
@@ -143,44 +143,66 @@ export!(Java_io_github_xsobhi_breezerdp_Native_event(env, handle: jlong, wait: j
         Some(Event::Files(News::Percent(n))) => format!("saving {n}"),
         Some(Event::Files(News::Saved(whole))) => format!("saved {}", u8::from(whole)),
         Some(Event::Closed(why)) => format!("closed {why}"),
+        Some(Event::Untrusted) => "untrusted".into(),
     };
     java(&mut env, &words)
 });
 
-// Copy what changed into an ARGB_8888 bitmap of the desktop's size.
-export!(Java_io_github_xsobhi_breezerdp_Native_draw(env, handle: jlong, bitmap: JObject<'a>, whole: jboolean) -> jboolean {
+fn ints<'a>(env: &mut JNIEnv<'a>, values: Option<[i32; 4]>) -> JIntArray<'a> {
+    let Some(values) = values else {
+        return JIntArray::default();
+    };
+    let Ok(array) = env.new_int_array(4) else {
+        return JIntArray::default();
+    };
+    let _ = env.set_int_array_region(&array, 0, &values);
+    array
+}
+
+export!(Java_io_github_xsobhi_breezerdp_Native_dirty(env, handle: jlong) -> JIntArray<'a> {
+    let taken = unsafe { desktop(handle) }.frame(|frame| frame.dirty.take());
+    ints(&mut env, taken.map(|r| r.map(|v| v as i32)))
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_copy(env, handle: jlong, tile: JObject<'a>, x: jint, y: jint, l: jint, t: jint, r: jint, b: jint) -> jboolean {
     let raw = env.get_raw();
-    let target = bitmap.as_raw();
+    let target = tile.as_raw();
     let mut info = BitmapInfo::default();
-    // SAFETY: `bitmap` is a live Bitmap for the length of this call.
+    // SAFETY: `tile` is a live Bitmap for the length of this call.
     if unsafe { AndroidBitmap_getInfo(raw, target, &mut info) } != 0 || info.format != RGBA_8888 {
         return 0;
     }
-    unsafe { desktop(handle) }.frame(|frame| {
-        if (info.width as usize, info.height as usize) != (frame.width, frame.height) {
-            return 0;
-        }
-        let Some([mut l, mut t, mut r, mut b]) = frame.dirty.take().or((whole != 0).then_some([0; 4])) else {
-            return 0;
-        };
-        if whole != 0 {
-            [l, t, r, b] = [0, 0, frame.width, frame.height];
-        }
-        let mut pixels = std::ptr::null_mut();
-        if unsafe { AndroidBitmap_lockPixels(raw, target, &mut pixels) } != 0 {
-            return 0;
-        }
-        for y in t..b {
-            let from = &frame.pixels[(y * frame.width + l) * 4..(y * frame.width + r) * 4];
-            // SAFETY: the sizes match, and `stride` is the length of a bitmap row.
-            unsafe {
-                let to = pixels.cast::<u8>().add(y * info.stride as usize + l * 4);
-                std::ptr::copy_nonoverlapping(from.as_ptr(), to, from.len());
-            }
-        }
-        unsafe { AndroidBitmap_unlockPixels(raw, target) };
-        1
-    })
+    let size = (info.width as usize, info.height as usize, info.stride as usize);
+    let mut pixels = std::ptr::null_mut();
+    // SAFETY: as above.
+    if unsafe { AndroidBitmap_lockPixels(raw, target, &mut pixels) } != 0 {
+        return 0;
+    }
+    // SAFETY: a locked bitmap has `height` rows of `stride` bytes, and only this
+    // thread touches it until it is unlocked.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(pixels.cast::<u8>(), size.1 * size.2) };
+    let copied = unsafe { desktop(handle) }
+        .frame(|frame| frame.copy(bytes, size, (x, y), [l, t, r, b]));
+    unsafe { AndroidBitmap_unlockPixels(raw, target) };
+    u8::from(copied)
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_known(env, host: JString<'a>, port: jint, trusted: JString<'a>) -> jboolean {
+    let host = text(&mut env, &host);
+    let trusted = PathBuf::from(text(&mut env, &trusted));
+    u8::from(known(&host, port as u16, &trusted))
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_line(env, handle: jlong) -> JIntArray<'a> {
+    let line = unsafe { desktop(handle) }.line().map(|line| {
+        [
+            line.round_trip.map_or(-1, |ms| ms as i32),
+            line.received_kbits as i32,
+            i32::from(line.udp),
+            i32::from(line.video),
+        ]
+    });
+    ints(&mut env, line)
 });
 
 // kind: 0 pointer to (a, b), 1 button a down b, 2 wheel vertical a units b,

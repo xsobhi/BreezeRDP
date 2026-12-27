@@ -147,17 +147,34 @@ pub fn h264() -> Option<Box<dyn H264Decoder>> {
 fn hevc() -> bool {
     #[cfg(target_os = "macos")]
     return crate::mac::decode::hevc();
-    #[cfg(not(target_os = "macos"))]
+    // Only with a chip for it, and after the same test as H.264, once.
+    #[cfg(all(target_os = "android", not(test)))]
+    {
+        static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *WORKS.get_or_init(|| {
+            crate::mediacodec::hardware_hevc()
+                && h264().is_some_and(|d| red_above_blue(d, include_bytes!("probe.hevc")))
+        });
+    }
+    #[cfg(not(any(target_os = "macos", all(target_os = "android", not(test)))))]
     false
 }
 
 /// The decoder, once it has turned a small known picture (64x64, red above blue)
 /// into the right colors. Some Windows editions have none, or one that only starts.
 pub fn tested_h264() -> Option<Box<dyn H264Decoder>> {
-    let picture = h264()?.decode(include_bytes!("probe.h264")).ok()?;
-    let (red, blue) = (picture.data().get(..4)?, picture.data().last_chunk::<4>()?);
-    let right = red[0] > 200 && red[2] < 60 && blue[0] < 60 && blue[2] > 200;
-    right.then(h264)?
+    red_above_blue(h264()?, include_bytes!("probe.h264")).then(h264)?
+}
+
+fn red_above_blue(mut decoder: Box<dyn H264Decoder>, stream: &[u8]) -> bool {
+    let Ok(picture) = decoder.decode(stream) else {
+        return false;
+    };
+    let (Some(red), Some(blue)) = (picture.data().get(..4), picture.data().last_chunk::<4>())
+    else {
+        return false;
+    };
+    red[0] > 200 && red[2] < 60 && blue[0] < 60 && blue[2] > 200
 }
 
 struct Graphics {
@@ -308,6 +325,16 @@ pub struct SocketOpen(String);
 impl std::fmt::Display for SocketOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// The computer showed another certificate than the trusted one, or signs in
+/// more weakly than before. Nothing was sent; a person has to look.
+#[derive(Debug)]
+pub struct Untrusted(&'static str);
+impl std::fmt::Display for Untrusted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
     }
 }
 
@@ -690,10 +717,11 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         })
     };
     let (tcp, mut machine, start, nla) = negotiate(options, channels, remote).await?;
-    ensure!(
-        nla || !known.is_some_and(|k| k.nla),
-        "This computer used NLA before and does not offer it now. The password was not sent. Connect again and decide in the question that appears."
-    );
+    if !nla && known.is_some_and(|k| k.nla) {
+        bail!(Untrusted(
+            "This computer used NLA before and does not offer it now. The password was not sent. Connect again and decide in the question that appears."
+        ));
+    }
     let tls = tls
         .connect(ServerName::try_from(name.clone())?, tcp)
         .await
@@ -709,9 +737,9 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
                 Some(Error::InvalidCertificate(_)) => {
                     "The certificate of this computer is not trusted yet. The password was not sent."
                 }
-                _ => NO_TLS,
+                _ => return anyhow::Error::new(e).context(NO_TLS),
             };
-            anyhow::Error::new(e).context(words)
+            anyhow::Error::new(e).context(Untrusted(words))
         })?;
     let certificate = leaf(&tls)?.to_vec();
     let mut socket = TokioFramed::new(tls);
@@ -1088,6 +1116,12 @@ impl Session {
             silence::Act::Lost => return Err(udp::Lost(udp::SILENT.into()).into()),
         }
         Ok(())
+    }
+
+    /// TCP's round trip in milliseconds, if the system tells.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn round_trip(&self) -> Option<u32> {
+        silence::round_trip(&self.socket.get_inner().0.get_ref().0.0)
     }
 
     pub fn over_udp(&self) -> bool {

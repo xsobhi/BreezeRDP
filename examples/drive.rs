@@ -44,6 +44,7 @@ fn main() -> anyhow::Result<()> {
                     println!("copied: {:?}", watched.take_clipboard().unwrap_or_default());
                 }
                 Some(Event::Closed(why)) => return println!("closed: {why}"),
+                Some(Event::Untrusted) => return println!("untrusted"),
                 Some(event) => println!("{event:?}"),
                 None => {}
             }
@@ -72,6 +73,7 @@ fn main() -> anyhow::Result<()> {
                 println!("offered: {}", desktop.send_files(files));
             }
             "cancel" => desktop.stop_saving(),
+            "line" => println!("line: {:?}", desktop.line()),
             "files" => println!("files: {:?}", desktop.remote_files()),
             "fetch" => {
                 let (index, path) = rest.split_once(' ').unwrap_or_default();

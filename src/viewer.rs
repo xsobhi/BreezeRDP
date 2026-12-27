@@ -1,10 +1,10 @@
 use crate::{
     Profile,
-    profile::requested_size,
     client::{self, Options, Session, interrupted, lost_udp},
     flow::{self, Order},
     link::{dial::State, known},
     monitors::Want,
+    profile::requested_size,
     scene::{Scene, Shared},
     udp,
 };
