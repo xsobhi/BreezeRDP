@@ -14,6 +14,7 @@ use crate::{
     host_sound::Sound,
     layout::Layout,
     seat::{Input, Left, Seat},
+    tries::Tries,
     x11,
 };
 use anyhow::{Context, Result, bail, ensure};
