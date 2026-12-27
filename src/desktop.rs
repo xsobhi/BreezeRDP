@@ -833,7 +833,8 @@ impl Desktop {
             }
             if closed {
                 self.sharing = None;
-                self.control = self.account;
+                // Never ticked again behind the owner's back.
+                self.control &= self.account;
             }
         }
         let mut ready = false;

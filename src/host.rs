@@ -340,7 +340,15 @@ pub async fn serve(
             let (stream, peer) = tokio::select! {
                 biased;
                 _=lifecycle.cancelled()=>return Ok(()),
-                incoming=listener.accept()=>incoming?,
+                incoming=listener.accept()=>match incoming {
+                    Ok(visitor)=>visitor,
+                    // Someone who hung up while waiting must not end the sharing.
+                    Err(e)=>{
+                        eprintln!("A visitor was lost: {e}");
+                        sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                },
             };
             #[cfg(target_os = "macos")]
             if !crate::mac::allow::admitted(peer.ip()) {

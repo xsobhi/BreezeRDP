@@ -227,7 +227,10 @@ impl Desktop {
         let first = std::mem::take(&mut self.focus);
         if cfg!(target_os = "macos") {
             let text = format!("Sign in as {} with this Mac's password", own_name());
+            let was_account = self.account;
             look::check(ui, &mut self.account, &text);
+            // A guest with a temporary password only watches, unless told otherwise.
+            self.control &= self.account || !was_account;
         }
         let account = self.account;
         for (n, (label, value, hint, secret)) in [
