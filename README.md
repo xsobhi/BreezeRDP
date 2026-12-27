@@ -70,7 +70,7 @@ On a Mac, sign-in uses the name and password of the Mac user who runs BreezeRDP.
 - **Scale** gives a Mac without a monitor a screen of its own while you share, where everything is larger by 25 to 100 percent and stays sharp. On the command line it is `--scale 150`. It uses a part of macOS that Apple does not document, so another version may not have it. With a monitor choose the size in **System Settings**, **Displays**.
 - The other device draws the pointer in its present shape. Apps on phones show it only when they work as a mouse, not when they pass on touches.
 - Untick **Sign in as … with this Mac's password**, or leave out `--system-password`, for a temporary password and an invitation as on other systems.
-- The Mac has to be signed in and unlocked. The display stays on while somebody is connected. Sharing ends with the window and does not start by itself.
+- Somebody has to be signed in to the Mac. If its screen sleeps or is locked, signing in wakes and unlocks it, with the password you sent. The display stays on while somebody is connected, and the Mac locks by itself again as usual afterwards. Sharing ends with the window and does not start by itself.
 - Video is made and shown by the media engine of the Mac (VideoToolbox, H.264).
 - Builds without an Apple certificate count as a new program after each update, so macOS asks for the permissions again.
 

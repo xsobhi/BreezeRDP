@@ -1,7 +1,7 @@
 //! Signing in with the name and password of the Mac user who runs this program.
 //!
 //! NLA needs the password itself on this side. Here the client sends it inside
-//! TLS, macOS checks it, and nothing of it is kept. Every connection has a
+//! TLS, macOS checks it, the lock screen gets it, and nothing of it is kept. Every connection has a
 //! server of its own and leaves the others alone until its password was right.
 use crate::{
     guests::{Guests, Place, Visitor, home},
@@ -130,6 +130,8 @@ pub struct Guard {
     check: fn(&str, &str) -> Result<bool>,
     /// A short password is enough from outside as well.
     short_too: fn() -> bool,
+    /// What to do with the right password before the desktop is shown.
+    unlock: fn(&str),
     guests: Arc<Mutex<Guests>>,
     /// One check at a time for strangers from outside, for those from the own
     /// network, and for addresses that somebody signed in from. A crowd makes
@@ -153,7 +155,9 @@ pub fn short_too() -> bool {
 
 impl Guard {
     pub fn new() -> Result<Self> {
-        Ok(Self::with(name()?, check, short_too))
+        let mut guard = Self::with(name()?, check, short_too);
+        guard.unlock = super::unlock::unlock;
+        Ok(guard)
     }
 
     fn with(user: String, check: fn(&str, &str) -> Result<bool>, short_too: fn() -> bool) -> Self {
@@ -161,6 +165,7 @@ impl Guard {
             user,
             check,
             short_too,
+            unlock: |_| {},
             guests: Arc::default(),
             turns: Default::default(),
             present: Queue::default(),
@@ -313,6 +318,9 @@ impl CredentialValidator for Entry {
     ) -> Result<CredentialDecision, CredentialValidationError> {
         let right = self.guard.admits(self.from, credentials, origin).await;
         Ok(if right && self.enter().await {
+            let password = Zeroizing::new(credentials.password.clone());
+            let unlock = self.guard.unlock;
+            let _ = tokio::task::spawn_blocking(move || unlock(&password)).await;
             CredentialDecision::Accept
         } else {
             CredentialDecision::Reject
@@ -388,6 +396,26 @@ pub mod tests {
         }
         assert!(!ask(3, "me", "right one", sent).await, "not closed");
         assert!(ask(1, "me", "right one", sent).await, "closed for others");
+    }
+
+    #[tokio::test]
+    async fn only_the_right_password_reaches_the_lock_screen() {
+        static TYPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut guard = Arc::into_inner(guard()).unwrap();
+        guard.unlock = |password| TYPED.lock().unwrap().push(password.into());
+        let guard = Arc::new(guard);
+        for password in ["wrong", "", "broken", "right one"] {
+            let from = [10, 0, 0, 1].into();
+            let (entry, _here) = Entry::new(guard.clone(), from, &Arc::default());
+            let credentials = Credentials {
+                username: "me".into(),
+                password: password.into(),
+                domain: None,
+            };
+            let sent = CredentialOrigin::ClientInfo;
+            let _ = entry.validate_received(&credentials, sent).await;
+        }
+        assert_eq!(*TYPED.lock().unwrap(), ["right one"]);
     }
 
     #[tokio::test]

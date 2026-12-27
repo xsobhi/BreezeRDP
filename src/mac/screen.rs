@@ -133,7 +133,14 @@ fn make((width, height): (u32, u32)) -> Result<Retained<AnyObject>> {
 /// The process that holds the screen, until nobody holds its input any more.
 pub fn hold(scale: u16) -> Result<()> {
     // SAFETY: only questions.
-    let now = unsafe { CGDisplayBounds(CGMainDisplayID()).size };
+    let size = || unsafe { CGDisplayBounds(CGMainDisplayID()).size };
+    let mut now = size();
+    let end = Instant::now() + PATIENCE / 2;
+    // The one there is may still be waking up.
+    while now[0] < 640. && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+        now = size();
+    }
     // SAFETY: a question.
     let other = unsafe { CGDisplayVendorNumber(CGMainDisplayID()) } == MAKER;
     ensure!(

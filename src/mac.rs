@@ -8,9 +8,14 @@ pub mod screen;
 #[cfg(test)]
 mod tests;
 pub mod toolbox;
+pub mod unlock;
 pub mod user;
 
-use std::ffi::c_void;
+use anyhow::Result;
+use std::{
+    ffi::c_void,
+    time::{Duration, Instant},
+};
 use toolbox::text;
 
 #[repr(C)]
@@ -95,6 +100,21 @@ impl Awake {
     }
 }
 
+/// Wake the screen, and wait until `look` finds it.
+pub async fn woken<T>(look: impl Fn() -> Result<T>) -> Result<Awake> {
+    let awake = Awake::new();
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match look() {
+            Ok(_) => return Ok(awake),
+            Err(e) if Instant::now() > end => {
+                return Err(e.context("The screen of this Mac does not wake up"));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
 impl Drop for Awake {
     fn drop(&mut self) {
         for id in &self.0 {
@@ -123,4 +143,16 @@ fn scaling_blends() {
 #[test]
 fn the_display_is_kept_awake() {
     assert_eq!(Awake::new().0.len(), 2);
+}
+
+#[tokio::test]
+async fn a_visitor_waits_for_the_screen_to_wake() {
+    let looks = std::cell::Cell::new(0);
+    let awake = woken(|| {
+        looks.set(looks.get() + 1);
+        anyhow::ensure!(looks.get() > 3, "No primary monitor");
+        Ok(())
+    });
+    assert_eq!(awake.await.unwrap().0.len(), 2);
+    assert_eq!(looks.get(), 4);
 }

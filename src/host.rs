@@ -232,8 +232,6 @@ pub async fn connection(
             result?
         }
         _=started.notified()=>{
-            #[cfg(target_os = "macos")]
-            let _awake = crate::mac::Awake::new();
             control.send(Status::Connected(peer));
             let _shown = Shown(control);
             let mut last=std::time::Instant::now();
@@ -315,6 +313,13 @@ impl Offer {
         source: Source,
         lifecycle: &Control,
     ) -> Result<()> {
+        // The screen may have gone to sleep since the last visitor.
+        #[cfg(target_os = "macos")]
+        let _awake = match &source {
+            Source::Desktop => Some(crate::mac::woken(|| capture::dimensions(self.profile)).await?),
+            #[cfg(test)]
+            Source::Test(..) => None,
+        };
         let size = match &source {
             #[cfg(test)]
             Source::Test(_, (width, height)) => ironrdp_server::DesktopSize {
@@ -435,7 +440,14 @@ pub async fn serve(
     // Before anything asks about screens: without a window, this process would
     // not hear of a new one.
     #[cfg(target_os = "macos")]
+    let awake = crate::mac::Awake::new();
+    #[cfg(target_os = "macos")]
     let _screen = offer.scale.map(crate::mac::screen::Own::open).transpose()?;
+    #[cfg(target_os = "macos")]
+    drop((
+        crate::mac::woken(|| capture::dimensions(profile)).await?,
+        awake,
+    ));
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let size = capture::dimensions(profile)?;
     // macOS asks for this permission now, not when somebody is waiting.
