@@ -6,9 +6,8 @@ import android.net.Network
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.view.View
+import android.util.DisplayMetrics
 import android.view.WindowInsets
-import android.view.WindowInsetsController
 
 /** Tells when the phone moved to another network, say from Wi-Fi to mobile. */
 class NetworkWatch(private val moved: () -> Unit) : ConnectivityManager.NetworkCallback() {
@@ -23,26 +22,23 @@ class NetworkWatch(private val moved: () -> Unit) : ConnectivityManager.NetworkC
     }
 }
 
-/** Hide the system bars and keep [root] above the keyboard. */
+/** "This screen" is its whole window the way it is turned now, keyboard or not, but for a camera in it. */
 @Suppress("DEPRECATION")
-fun Activity.fullScreen(root: View, keyboardGone: () -> Unit) {
-    if (Build.VERSION.SDK_INT < 30) {
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-        return
+fun desktopSize(activity: Activity, computer: Computer): Pair<Int, Int> {
+    if (computer.size != 0) return Computer.SIZES[computer.size]
+    var width: Int
+    var height: Int
+    if (Build.VERSION.SDK_INT >= 30) {
+        val window = activity.windowManager.currentWindowMetrics
+        val cut = window.windowInsets.getInsets(WindowInsets.Type.displayCutout())
+        width = window.bounds.width() - cut.left - cut.right
+        height = window.bounds.height() - cut.top - cut.bottom
+    } else {
+        val real = DisplayMetrics().also(activity.windowManager.defaultDisplay::getRealMetrics)
+        width = real.widthPixels; height = real.heightPixels
+        if (Build.VERSION.SDK_INT >= 28) activity.window.decorView.rootWindowInsets?.displayCutout?.let {
+            width -= it.safeInsetLeft + it.safeInsetRight; height -= it.safeInsetTop + it.safeInsetBottom
+        }
     }
-    window.setDecorFitsSystemWindows(false)
-    window.insetsController?.run {
-        hide(WindowInsets.Type.systemBars())
-        systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-    }
-    var typing = false
-    root.setOnApplyWindowInsetsListener { view, insets ->
-        val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-        val keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom
-        view.setPadding(safe.left, safe.top, safe.right, maxOf(safe.bottom, keyboard))
-        if (typing && keyboard == 0) keyboardGone()
-        typing = keyboard > 0
-        insets
-    }
+    return (width and 3.inv()) to (height and 1.inv())
 }

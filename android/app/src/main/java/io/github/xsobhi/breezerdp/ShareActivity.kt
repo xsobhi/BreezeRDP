@@ -27,7 +27,7 @@ class ShareActivity : Activity() {
             Toast.makeText(this, R.string.send_nothing, Toast.LENGTH_LONG).show()
         } else {
             Shared.keep(files)
-            val open = DesktopActivity.open
+            val open = DesktopActivity.isOpen
             if (!open) Toast.makeText(this, R.string.send_waits, Toast.LENGTH_LONG).show()
             val to = if (open) DesktopActivity::class.java else ComputersActivity::class.java
             startActivity(Intent(this, to).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))

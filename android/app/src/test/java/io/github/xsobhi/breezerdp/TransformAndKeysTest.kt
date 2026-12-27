@@ -31,17 +31,34 @@ class TransformAndKeysTest {
         val t = transform()
         t.view(800, 400)
         assertEquals(400f / 900, t.scale, 0.001f)
-        t.actual(800f, 450f)
+        t.closer(800f, 450f)
         t.view(400, 800)
         assertEquals(1f, t.scale, 0f)
     }
 
     @Test fun keyboardKeepsTheScaleAndThePointerVisible() {
-        val t = transform().apply { actual(800f, 850f) }
-        t.view(400, 300)
+        val t = transform().apply { closer(800f, 850f) }
+        t.visible(300)
         t.follow(800f, 850f, 40f)
         assertEquals(1f, t.scale, 0f)
         assertTrue(t.toViewY(850f) in 0f..300f)
+    }
+
+    @Test fun aDesktopMadeForThisScreenShowsPixelOnPixel() {
+        val t = ViewTransform().apply { view(1081, 2311); desktop(1080, 2310) }
+        assertEquals(1f, t.scale, 0f)
+        assertTrue(t.fitted)
+        // It is at 100 % already: closer goes on to 200 %, and back.
+        t.closer(500f, 500f)
+        assertEquals(2f, t.scale, 0f)
+        assertTrue(!t.fitted)
+        t.zoom(0.1f, 500f, 500f)
+        assertTrue(t.fitted)
+        // The keyboard over a fitted desktop: nothing shrinks, and all is back after it.
+        t.visible(1200)
+        assertEquals(1f, t.scale, 0f)
+        t.visible(2311)
+        assertEquals(0f, t.y, 0.5f)
     }
 
     @Test fun stickyOnceAndLocked() {

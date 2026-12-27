@@ -1,0 +1,8 @@
+<!-- The wind of the app's icon: the handle and the notice. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="176" android:viewportHeight="176">
+    <group android:translateX="-34" android:translateY="-18">
+        <path android:strokeColor="#fff" android:strokeWidth="14" android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M48,104H150a22,22 0,1 0,-22 -22M48,128H196M76,152H164" />
+    </group>
+</vector>

@@ -1,10 +1,18 @@
 package io.github.xsobhi.breezerdp
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Application
-import android.widget.ScrollView
-import android.widget.TextView
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextDirection
 import java.io.File
 
 private fun Application.crashFile() = File(filesDir, "crash.txt")
@@ -35,20 +43,20 @@ class App : Application() {
     }
 }
 
-/** Show the last failure once, to be photographed. */
-fun Activity.showLastCrash() {
+/** The last failure, once. */
+fun Activity.takeCrash(): String? {
     val file = application.crashFile()
-    if (!file.exists()) return
-    val text = TextView(this).apply {
-        this.text = file.readText().take(4000)
-        setTextIsSelectable(true)
-        textDirection = android.view.View.TEXT_DIRECTION_LTR
-        setPadding(dp(20), dp(8), dp(20), dp(8))
-    }
-    file.delete()
-    AlertDialog.Builder(this)
-        .setTitle(R.string.crashed)
-        .setView(ScrollView(this).apply { addView(text) })
-        .setPositiveButton(R.string.close, null)
-        .show()
+    if (!file.exists()) return null
+    return file.readText().take(4000).also { file.delete() }
 }
+
+/** To be photographed. */
+@Composable
+fun CrashNote(text: String, close: () -> Unit) = AlertDialog(
+    close, { TextButton(close) { Text(stringResource(R.string.close)) } }, title = { Text(stringResource(R.string.crashed)) },
+    text = {
+        SelectionContainer(Modifier.verticalScroll(rememberScrollState())) {
+            Text(text, style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr))
+        }
+    },
+)

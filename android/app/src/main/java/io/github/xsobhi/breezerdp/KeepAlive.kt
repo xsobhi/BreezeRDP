@@ -34,7 +34,7 @@ class KeepAlive : Service() {
         val stop = PendingIntent.getService(this, 1, Intent(this, KeepAlive::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
         // No address or user name: a notification shows on the lock screen.
         val notification = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+            .setSmallIcon(R.drawable.ic_breeze)
             .setContentTitle(getString(R.string.still_connected))
             .setContentText(getString(R.string.closes_later))
             .setContentIntent(back)

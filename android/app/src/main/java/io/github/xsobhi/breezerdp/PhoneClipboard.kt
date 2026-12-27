@@ -33,6 +33,12 @@ class PhoneClipboard(private val activity: Activity, private val send: (String) 
         seen = manager.primaryClipDescription?.timestamp ?: seen
     }
 
+    /** To be typed on the computer. */
+    fun text(): String? {
+        val clip = manager.primaryClip?.takeIf { it.itemCount > 0 } ?: return null
+        return clip.getItemAt(0).coerceToText(activity).toString().take(10_000)
+    }
+
     fun put(text: String) {
         // Too large for Android's clipboard throws: then nothing is copied.
         runCatching { manager.setPrimaryClip(ClipData.newPlainText("BreezeRDP", text)) }

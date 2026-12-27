@@ -1,70 +1,137 @@
 <resources>
     <string name="app_name">BreezeRDP</string>
+
+    <!-- Computers -->
+    <string name="computers">Computers</string>
     <string name="add">Add computer</string>
-    <string name="empty">No computers yet. Add the address of a computer that runs Remote Desktop.</string>
-    <string name="edit">Edit</string>
-    <string name="delete">Delete</string>
-    <string name="delete_question">Delete %1$s?</string>
+    <string name="empty">Your desktop, from here</string>
+    <string name="empty_help">Add a computer that allows Remote Desktop. Its name or IP address is all you need.</string>
+    <string name="search">Search</string>
+    <string name="none_found">Nothing found for “%1$s”.</string>
+    <string name="never">Not used yet</string>
+    <string name="just_now">Just now</string>
+    <string name="more_options">More options</string>
     <string name="options_for">Options for %1$s</string>
-    <string name="never">Never used</string>
-    <string name="last_used">Last used %1$s</string>
-    <string name="name">Name (optional)</string>
-    <string name="address">Computer name or IP address</string>
-    <string name="port">Port</string>
-    <string name="user">User name or DOMAIN\\user</string>
+    <string name="edit">Edit</string>
+    <string name="duplicate">Duplicate</string>
+    <string name="copy_of">%1$s copy</string>
+    <string name="delete">Delete</string>
+    <string name="deleted">%1$s deleted</string>
+    <string name="undo">Undo</string>
+
+    <!-- Add and edit -->
+    <string name="edit_computer">Edit computer</string>
+    <string name="address">Address</string>
+    <string name="address_help">Its name or IP address. A port can follow: pc.example:3390</string>
+    <string name="need_address">Enter the name or address of the computer.</string>
+    <string name="name">Name in this list (optional)</string>
+    <string name="user">User name (optional)</string>
+    <string name="user_name">User name</string>
+    <string name="domain_help">With a domain: DOMAIN\\user</string>
     <string name="profile">Line</string>
     <string-array name="profiles"><item>Slow</item><item>Balanced</item><item>Fast</item></string-array>
-    <string name="save">Save</string>
-    <string name="cancel">Cancel</string>
+    <string-array name="profile_help">
+        <item>Saves data: a simpler picture and no sound.</item>
+        <item>Right for most Wi-Fi and mobile lines.</item>
+        <item>The best picture, for a good line.</item>
+    </string-array>
+    <string name="pointer">Pointer</string>
+    <string name="touch">Touch</string>
+    <string name="trackpad">Trackpad</string>
+    <string name="touch_help">Touch: tap where you want to click.</string>
+    <string name="trackpad_help">Trackpad: slide to move the pointer, tap to click.</string>
+    <string name="more">More</string>
+    <string name="port">Port</string>
     <string name="need_port">Enter a port from 1 to 65535.</string>
-    <string name="need_address">Enter the computer and the user name.</string>
+    <string name="save">Save</string>
+    <string name="back">Back</string>
+    <string name="folded">Closed</string>
+    <string name="unfolded">Open</string>
+
+    <!-- Signing in -->
+    <string name="sign_in_to">Sign in to %1$s</string>
     <string name="password">Password</string>
     <string name="password_for">Password for %1$s</string>
+    <string name="need_user">Enter the user name.</string>
+    <string name="need_password">Enter the password.</string>
+    <string name="show_password">Show password</string>
+    <string name="hide_password">Hide password</string>
     <string name="keep_password">Keep the password on this phone</string>
+    <string name="type_password">Type the password</string>
     <string name="connect">Connect</string>
+    <string name="cancel">Cancel</string>
     <string name="looking">Looking at the computer…</string>
     <string name="connecting">Connecting…</string>
-    <string name="reconnecting">Reconnecting %1$d/3…</string>
+    <string name="connect_again">Connect again</string>
+    <string name="close">Close</string>
+    <string name="two_certificates">The computer showed two different certificates one after the other. Nothing was sent. Try again.</string>
+
+    <!-- Certificate: the words themselves come from the core -->
     <string name="trust">Trust this computer</string>
-    <string name="computer">Computer</string>
+    <string name="do_not_connect">Do not connect</string>
+    <string name="details">Fingerprint and details</string>
     <string name="cert_name">Name</string>
     <string name="issued_by">Issued by</string>
     <string name="valid">Valid</string>
     <string name="trusted_before">Trusted before</string>
-    <string name="ended">Connection closed</string>
-    <string name="close">Close</string>
-    <string name="keyboard">Keyboard</string>
-    <string name="touch">Touch</string>
-    <string name="trackpad">Trackpad</string>
-    <string name="pointer_way">Pointer way: %1$s. Tap to switch.</string>
-    <string name="fit">Fit</string>
-    <string name="actual">100 %</string>
-    <string name="keys">Keys</string>
-    <string name="paste">Paste</string>
-    <string name="size">Size</string>
-    <string name="size_title">Desktop size</string>
-    <string-array name="sizes"><item>This phone</item><item>1280 × 720</item><item>1600 × 900</item><item>1920 × 1080</item></string-array>
-    <string name="scale">Scale %1$d %%</string>
-    <string name="disconnect">Disconnect</string>
-    <string name="move_bar">Move the bar</string>
-    <string name="fold_bar">Fold the bar</string>
-    <string name="unfold_bar">Open the bar</string>
+
+    <!-- Over the desktop -->
     <string name="desktop">Remote desktop</string>
-    <string name="locked">%1$s locked</string>
-    <string name="connection">Connection</string>
-    <string name="still_connected">Still connected</string>
-    <string name="closes_later">The connection closes after 10 minutes in the background.</string>
-    <string name="crashed">BreezeRDP stopped last time</string>
+    <string name="reconnecting">Reconnecting, try %1$d of 3…</string>
+    <string name="open_controls">Open the controls</string>
+    <string name="close_controls">Close the controls</string>
+    <string name="hint">Keyboard, pointer, zoom and more are here. Drag this to any edge.</string>
+    <string name="keyboard">Keyboard</string>
+    <string name="now_touch">Pointer: touch. Switch to trackpad</string>
+    <string name="now_trackpad">Pointer: trackpad. Switch to touch</string>
+    <string name="keys">Keys</string>
+    <string name="closer">Zoom in</string>
+    <string name="fit">Show the whole desktop</string>
+    <string name="paste">Paste</string>
     <string name="files">Files</string>
+    <string name="size_title">Desktop size</string>
+    <string-array name="sizes"><item>This screen</item><item>1280 × 720</item><item>1600 × 900</item><item>1920 × 1080</item></string-array>
+    <string name="scale">Scale in percent</string>
+    <string name="round_trip">Round trip</string>
+    <string name="ms">%1$d ms</string>
+    <string name="speed">Receiving</string>
+    <string name="kbits">%1$d kbit/s</string>
+    <string name="mbits">%1$.1f Mbit/s</string>
+    <string name="way">Way</string>
+    <string name="video">Video</string>
+    <string name="off">Off</string>
+    <string name="disconnect">Disconnect</string>
+
+    <!-- Key row -->
+    <string name="first_page">Main keys</string>
+    <string name="second_page">Function keys and combinations</string>
+    <string name="show_keyboard">Show the keyboard</string>
+    <string name="hide_keyboard">Hide the keyboard</string>
+    <string name="once">For the next key</string>
+    <string name="locked">Locked</string>
+    <string name="left">Left arrow</string>
+    <string name="right">Right arrow</string>
+    <string name="up">Up arrow</string>
+    <string name="down">Down arrow</string>
+    <string name="backspace">Backspace</string>
+    <string name="enter">Enter</string>
+
+    <!-- Files -->
     <string name="files_there">On the computer (%1$d)</string>
+    <string name="copied_one">%1$s was copied on the computer. Save it?</string>
+    <string name="copied_more">%1$s and %2$d more were copied on the computer. Save them?</string>
     <string name="save_downloads">Save to phone</string>
-    <string name="not_now">Not now</string>
-    <string name="send_files">Send files</string>
+    <string name="send_files">Send files from this phone</string>
     <string name="saving">Saving %1$s… %2$d %%  ·  Stop</string>
     <string name="saved_files">Saved to Downloads: %1$d of %2$d</string>
     <string name="save_failed">Not saved. Copy the files on the computer again.</string>
     <string name="offered">Paste on the computer (Ctrl+V)</string>
     <string name="send_nothing">These files could not be opened.</string>
     <string name="send_waits">Connect to a computer, then paste there.</string>
-    <string name="type_password">Type the password</string>
+
+    <!-- In the background -->
+    <string name="connection">Connection</string>
+    <string name="still_connected">Still connected</string>
+    <string name="closes_later">The connection closes after 10 minutes in the background.</string>
+    <string name="crashed">BreezeRDP stopped last time</string>
 </resources>

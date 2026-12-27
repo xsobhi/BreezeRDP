@@ -6,15 +6,20 @@ import kotlin.math.min
 /** Where the desktop is drawn: view = desktop * scale + offset. */
 class ViewTransform {
     var viewW = 0f; private set
+    /** Without what the keyboard covers. */
     var viewH = 0f; private set
     var deskW = 0f; private set
     var deskH = 0f; private set
     var scale = 1f; private set
     var x = 0f; private set
     var y = 0f; private set
-    private var fitted = true
+    var fitted = true; private set
+    private var whole = 0f
 
-    private val fitScale get() = min(viewW / deskW, viewH / deskH)
+    // A desktop made for this screen, but for a rounded pixel or two, shows its pixels as they are.
+    private val fitScale get() = min(viewW / deskW, whole / deskH).let { if (it in 1f..1.01f) 1f else it }
+    /** [closer] leads to 100 %, or to 200 % where the whole desktop already shows at that. */
+    val near get() = if (ready && fitScale >= 1f) 2f else 1f
     private val ready get() = viewW > 0 && viewH > 0 && deskW > 0 && deskH > 0
 
     fun desktop(w: Int, h: Int) {
@@ -23,11 +28,15 @@ class ViewTransform {
         fit()
     }
 
-    /** A new width is a rotation and fits again; a new height alone is the keyboard. */
     fun view(w: Int, h: Int) {
-        val turned = w.toFloat() != viewW
-        viewW = w.toFloat(); viewH = h.toFloat()
-        if (turned && fitted) fit() else clamp()
+        viewW = w.toFloat(); whole = h.toFloat(); viewH = whole
+        if (fitted) fit() else clamp()
+    }
+
+    /** The keyboard came or went: the scale stays. */
+    fun visible(h: Int) {
+        viewH = min(h.toFloat(), whole)
+        clamp()
     }
 
     fun fit() {
@@ -37,19 +46,18 @@ class ViewTransform {
         clamp()
     }
 
-    /** One desktop pixel on one screen pixel. */
-    fun actual(px: Float, py: Float) {
+    fun closer(px: Float, py: Float) {
         if (!ready) return
         fitted = false
-        scale = 1f
+        scale = near
         x = viewW / 2 - px; y = viewH / 2 - py
         clamp()
     }
 
     fun zoom(factor: Float, focusX: Float, focusY: Float) {
         if (!ready) return
-        fitted = false
         val next = (scale * factor).coerceIn(min(fitScale, 1f), max(4f, fitScale * 6))
+        fitted = next == fitScale
         val ratio = next / scale
         x = focusX - (focusX - x) * ratio
         y = focusY - (focusY - y) * ratio

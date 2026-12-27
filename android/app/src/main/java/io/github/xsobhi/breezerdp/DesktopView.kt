@@ -1,36 +1,29 @@
 package io.github.xsobhi.breezerdp
 
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Path
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
+import kotlin.math.round
 
 /** The picture, the pointer, and everything fingers and a mouse do on it. */
 class DesktopView(context: Context, private val sticky: Sticky) : View(context), Gestures.Actions {
     var session: Session? = null
     override var trackpad = false
+    /** The whole desktop shows, or it was zoomed. */
+    var fitted: (Boolean) -> Unit = {}
     val transform = ViewTransform()
-    private var bitmap: Bitmap? = null
-    private val gestures = Gestures(resources.displayMetrics.density, this)
-    private val matrix = Matrix()
-    private val smooth = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-    private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.BLACK; style = Paint.Style.STROKE; strokeWidth = context.dp(1).toFloat()
-    }
-    private val arrow = Path().apply {
-        val u = context.dp(1).toFloat()
-        lineTo(0f, 17 * u); lineTo(4 * u, 13 * u); lineTo(7 * u, 19 * u)
-        lineTo(10 * u, 18 * u); lineTo(7 * u, 12 * u); lineTo(12 * u, 12 * u); close()
-    }
+    private var tiles: Tiles? = null
+    private val density = resources.displayMetrics.density
+    private val gestures = Gestures(density, this)
+    // Without antialiasing: two squares that share an edge then share it exactly.
+    private val picture = Paint().apply { isAntiAlias = false }
+    private val arrow = Arrow(density)
     private var pointerX = 0f
     private var pointerY = 0f
     private var mouseButtons = 0
@@ -46,33 +39,69 @@ class DesktopView(context: Context, private val sticky: Sticky) : View(context),
         contentDescription = context.getString(R.string.desktop)
     }
 
-    fun show(next: Bitmap) {
-        if (bitmap == null) {
-            pointerX = next.width / 2f; pointerY = next.height / 2f
+    /** Another desktop, or the same one after a reconnect. */
+    fun size(width: Int, height: Int) {
+        val old = tiles
+        if (old == null) {
+            pointerX = width / 2f; pointerY = height / 2f
         }
-        bitmap = next
-        transform.desktop(next.width, next.height)
-        pointerX = pointerX.coerceIn(0f, next.width - 1f)
-        pointerY = pointerY.coerceIn(0f, next.height - 1f)
+        if (old?.width != width || old.height != height) {
+            tiles = Tiles(width, height) { tile, x, y, l, t, r, b -> session?.copy(tile, x, y, l, t, r, b) }
+        }
+        tiles?.update(0, 0, width, height)
+        transform.desktop(width, height)
+        pointerX = pointerX.coerceIn(0f, width - 1f)
+        pointerY = pointerY.coerceIn(0f, height - 1f)
         invalidate()
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldW: Int, oldH: Int) {
-        transform.view(w, h)
-        if (w == oldW && h < oldH) transform.follow(pointerX, pointerY, context.dp(48).toFloat())
+    private var waiting = false
+    private val refresh = Runnable {
+        waiting = false
+        val (l, t, r, b) = session?.dirty() ?: return@Runnable
+        tiles?.update(l, t, r, b)
+        invalidate()
+    }
+
+    /** However many changes come, they are read once, with the next frame. Unseen, none come: [Session.visible]. */
+    fun changed() {
+        if (waiting) return
+        waiting = true
+        postOnAnimation(refresh)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldW: Int, oldH: Int) = transform.view(w, h)
+
+    /** The keyboard moves over the picture: what he types at stays in sight. */
+    fun visible(height: Int) {
+        if (height.toFloat() == transform.viewH) return
+        val less = height < transform.viewH
+        transform.visible(height)
+        if (less) transform.follow(pointerX, pointerY, 48 * density)
+        invalidate()
+    }
+
+    fun zoomed(closer: Boolean) {
+        if (closer) transform.closer(pointerX, pointerY) else transform.fit()
+        fitted(transform.fitted)
+        invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(Color.BLACK)
-        val picture = bitmap ?: return
-        matrix.setScale(transform.scale, transform.scale)
-        matrix.postTranslate(transform.x, transform.y)
-        canvas.drawBitmap(picture, matrix, smooth)
+        val tiles = tiles ?: return
+        // Pixel on pixel: nothing to smooth, and nothing between two pixels.
+        val exact = transform.scale == 1f
+        picture.isFilterBitmap = !exact
         canvas.save()
-        canvas.translate(transform.toViewX(pointerX), transform.toViewY(pointerY))
-        canvas.drawPath(arrow, fill)
-        canvas.drawPath(arrow, edge)
+        if (exact) canvas.translate(round(transform.x), round(transform.y))
+        else {
+            canvas.translate(transform.x, transform.y)
+            canvas.scale(transform.scale, transform.scale)
+        }
+        transform.run { tiles.draw(canvas, toDeskX(0f), toDeskY(0f), toDeskX(width.toFloat()), toDeskY(height.toFloat()), picture) }
         canvas.restore()
+        arrow.draw(canvas, transform.toViewX(pointerX), transform.toViewY(pointerY))
     }
 
     private fun moved() {
@@ -86,10 +115,10 @@ class DesktopView(context: Context, private val sticky: Sticky) : View(context),
     }
 
     override fun nudge(dx: Float, dy: Float) {
-        val picture = bitmap ?: return
-        pointerX = (pointerX + dx * 1.2f / transform.scale).coerceIn(0f, picture.width - 1f)
-        pointerY = (pointerY + dy * 1.2f / transform.scale).coerceIn(0f, picture.height - 1f)
-        transform.follow(pointerX, pointerY, context.dp(48).toFloat())
+        val tiles = tiles ?: return
+        pointerX = (pointerX + dx * 1.2f / transform.scale).coerceIn(0f, tiles.width - 1f)
+        pointerY = (pointerY + dy * 1.2f / transform.scale).coerceIn(0f, tiles.height - 1f)
+        transform.follow(pointerX, pointerY, 48 * density)
         moved()
     }
 
@@ -107,6 +136,7 @@ class DesktopView(context: Context, private val sticky: Sticky) : View(context),
 
     override fun zoom(factor: Float, x: Float, y: Float) {
         transform.zoom(factor, x, y)
+        fitted(transform.fitted)
         invalidate()
     }
 

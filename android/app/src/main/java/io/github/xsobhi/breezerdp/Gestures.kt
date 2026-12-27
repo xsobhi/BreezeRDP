@@ -30,22 +30,15 @@ class Gestures(private val density: Float, private val out: Actions) {
     private val slop = 8 * density
     private val step = 28 * density
     private var state = State.IDLE
-    private var startX = 0f
-    private var startY = 0f
-    private var lastX = 0f
-    private var lastY = 0f
+    private var startX = 0f; private var startY = 0f
+    private var lastX = 0f; private var lastY = 0f
     private var span = 0f
-    private var started = 0L
-    private var lastTime = 0L
+    private var started = 0L; private var lastTime = 0L
     private var tapTime = -1000L
-    private var tapX = 0f
-    private var tapY = 0f
+    private var tapX = 0f; private var tapY = 0f
     private var second = false
-    private var moved = false
-    private var scrollX = 0f
-    private var scrollY = 0f
-    private var speedX = 0f
-    private var speedY = 0f
+    private var scrollX = 0f; private var scrollY = 0f
+    private var speedX = 0f; private var speedY = 0f
     private var fling = false
 
     /** A long press or momentum is pending. */
@@ -58,7 +51,7 @@ class Gestures(private val density: Float, private val out: Actions) {
         when (fingers.size) {
             1 -> {
                 state = State.ONE
-                startX = cx; startY = cy; started = time; moved = false
+                startX = cx; startY = cy; started = time
                 second = time - tapTime < DOUBLE && hypot(cx - tapX, cy - tapY) < 40 * density
             }
             2 -> if (state == State.ONE || state == State.HELD || state == State.MOVE) {
@@ -78,8 +71,7 @@ class Gestures(private val density: Float, private val out: Actions) {
         if (fingers.isEmpty()) return
         val cx = fingers.map { it.x }.average().toFloat()
         val cy = fingers.map { it.y }.average().toFloat()
-        val dx = cx - lastX
-        val dy = cy - lastY
+        val dx = cx - lastX; val dy = cy - lastY
         val far = hypot(cx - startX, cy - startY) > slop
         when (state) {
             State.ONE -> if (far) {
@@ -131,8 +123,7 @@ class Gestures(private val density: Float, private val out: Actions) {
         when (state) {
             State.ONE -> {
                 // The second tap lands where the first did, so the computer sees a double click.
-                val x = if (second) tapX else startX
-                val y = if (second) tapY else startY
+                val x = if (second) tapX else startX; val y = if (second) tapY else startY
                 click(0, x, y)
                 tapTime = if (second) -1000L else time
                 tapX = x; tapY = y
@@ -205,8 +196,5 @@ class Gestures(private val density: Float, private val out: Actions) {
 
     private fun spread(f: List<Finger>) = hypot(f[0].x - f[1].x, f[0].y - f[1].y)
 
-    private companion object {
-        const val DOUBLE = 300L
-        const val HOLD = 500L
-    }
+    private companion object { const val DOUBLE = 300L; const val HOLD = 500L }
 }

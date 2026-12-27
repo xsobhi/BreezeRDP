@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 // The key lives outside the repository: -Pbreeze.keystore=<file> with its
@@ -14,8 +15,8 @@ android {
         applicationId = "io.github.xsobhi.breezerdp"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.2.1"
+        versionCode = 5
+        versionName = "0.3.0"
         ndk { abiFilters += "arm64-v8a" }
     }
     signingConfigs {
@@ -34,6 +35,7 @@ android {
             signingConfig = signingConfigs.findByName("release")
         }
     }
+    buildFeatures { compose = true }
     // The Rust library is stripped by cargo; there is no NDK strip tool for this machine.
     packaging { jniLibs { keepDebugSymbols += "**/*.so"; useLegacyPackaging = true } }
     compileOptions {
@@ -63,6 +65,11 @@ android {
 }
 
 dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.09.03"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.9.2")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation(platform("androidx.compose:compose-bom:2024.09.03"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
 }
