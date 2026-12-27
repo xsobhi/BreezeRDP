@@ -8,8 +8,11 @@ use ironrdp_rdpsnd::{
 };
 use std::{
     borrow::Cow,
-    sync::mpsc::{SyncSender, sync_channel},
+    sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel},
+    time::Duration,
 };
+
+const QUIET: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Default)]
 pub struct Speaker {
@@ -49,7 +52,17 @@ impl RdpsndClientHandler for Speaker {
             let (sender, pieces) = sync_channel::<Vec<i16>>(8);
             std::thread::spawn(move || {
                 let mut device = None;
-                for piece in pieces {
+                loop {
+                    // An open stream keeps the sound path awake: after a quiet
+                    // while it is closed, and opened for the next piece.
+                    let piece = match pieces.recv_timeout(QUIET) {
+                        Ok(piece) => piece,
+                        Err(RecvTimeoutError::Timeout) => {
+                            device = None;
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
                     device = device.or_else(|| system::Device::open(kind.0, kind.1));
                     // A device that went away, like pulled headphones, is opened again.
                     if device.as_mut().is_some_and(|d| !d.play(piece)) {
