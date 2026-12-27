@@ -133,16 +133,21 @@ fn make((width, height): (u32, u32)) -> Result<Retained<AnyObject>> {
 /// The process that holds the screen, until nobody holds its input any more.
 pub fn hold(scale: u16) -> Result<()> {
     // SAFETY: only questions.
-    let size = || unsafe { CGDisplayBounds(CGMainDisplayID()).size };
-    let mut now = size();
+    let look = || unsafe {
+        let main = CGMainDisplayID();
+        (
+            CGDisplayBounds(main).size,
+            CGDisplayVendorNumber(main) == MAKER,
+        )
+    };
+    let (mut now, mut other) = look();
     let end = Instant::now() + PATIENCE / 2;
-    // The one there is may still be waking up.
-    while now[0] < 640. && Instant::now() < end {
+    // The one there is may still be waking up, or ours of just before may
+    // still be going.
+    while (now[0] < 640. || other) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(100));
-        now = size();
+        (now, other) = look();
     }
-    // SAFETY: a question.
-    let other = unsafe { CGDisplayVendorNumber(CGMainDisplayID()) } == MAKER;
     ensure!(
         !other,
         "Another BreezeRDP shows a screen of its own already"
