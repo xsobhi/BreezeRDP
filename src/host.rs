@@ -342,6 +342,11 @@ pub async fn serve(
                 _=lifecycle.cancelled()=>return Ok(()),
                 incoming=listener.accept()=>incoming?,
             };
+            #[cfg(target_os = "macos")]
+            if !crate::mac::allow::admitted(peer.ip()) {
+                eprintln!("Hung up on {peer}, which is not in allowed.txt");
+                continue;
+            }
             eprintln!("Connection request from {peer}");
             let layout = crate::layout::Layout::new(size);
             let input = Controller::new(control, layout.clone())?;

@@ -62,6 +62,7 @@ On a Mac, sign-in uses the name and password of the Mac user who runs BreezeRDP.
 
 - The password goes to the Mac inside TLS, macOS checks it, and nothing of it is stored. NLA cannot do that, so clients that insist on NLA cannot sign in. The certificate stays the same: compare its fingerprint when a client first asks, because whoever you accept there gets this password.
 - After five wrong passwords in a row, sign-in closes for that address for a minute, then for longer each time.
+- Only your own network gets that far. To come in from outside through a port of the router, list your addresses in `~/Library/Application Support/BreezeRDP/allowed.txt`, one address or range such as `203.0.113.0/24` on each line. `!` in front refuses one. Everybody else is hung up on before sign-in begins. If the router puts its own address in place of the visitor's, refuse the router (`!192.168.1.1`), or everybody would count as your network. Never forward the port without such a list.
 - Untick **Sign in as … with this Mac's password**, or leave out `--system-password`, for a temporary password and an invitation as on other systems.
 - The Mac has to be signed in and unlocked. The display stays on while somebody is connected. Sharing ends with the window and does not start by itself.
 - Video is made and shown by the media engine of the Mac (VideoToolbox, H.264).

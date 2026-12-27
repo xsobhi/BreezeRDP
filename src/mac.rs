@@ -1,5 +1,6 @@
 //! What macOS brings along: its video chip, its scaler, its users and its
 //! rules for programs that must not wait.
+pub mod allow;
 pub mod decode;
 #[cfg(test)]
 mod tests;

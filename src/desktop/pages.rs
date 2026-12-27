@@ -219,7 +219,7 @@ impl Desktop {
             if self.local_only() {
                 "This address is for local use or an SSH tunnel. To connect from another device directly, use this computer's private LAN or VPN address."
             } else if self.account {
-                "Whoever knows your password on this Mac can sign in from your network. Your primary display will be visible until you stop sharing."
+                "Whoever knows your password on this Mac can sign in from your network, and from outside only at an address in allowed.txt. Your primary display will be visible until you stop sharing."
             } else {
                 "Share your invitation only with a trusted viewer. Your primary display will be visible until you stop sharing."
             },
