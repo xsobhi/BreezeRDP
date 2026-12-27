@@ -24,9 +24,6 @@ import org.robolectric.Robolectric
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
-import org.robolectric.shadows.ShadowWindowManagerGlobal
-import org.robolectric.util.ReflectionHelpers
-import org.robolectric.util.ReflectionHelpers.ClassParameter
 
 /** Drives the real activities over the pretended core. */
 class Stand(private val rule: ComposeTestRule) {
@@ -58,8 +55,6 @@ class Stand(private val rule: ComposeTestRule) {
     }
 
     private fun <A : Activity> start(activity: ActivityController<A>): A {
-        // A phone is touched: nothing has the focus before somebody gives it.
-        ReflectionHelpers.callStaticMethod<Unit>(ShadowWindowManagerGlobal::class.java, "setInTouchMode", ClassParameter.from(Boolean::class.java, true))
         opened += activity
         return activity.setup().get().also { idle() }
     }

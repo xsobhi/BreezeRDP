@@ -20,6 +20,7 @@ import java.io.File
 /** Pictures of every screen, for eyes. Only with -Pbreeze.shots=<folder>. */
 @RunWith(RobolectricTestRunner::class)
 @ConscryptMode(ConscryptMode.Mode.OFF)
+// Robolectric gives the first field the focus, as on a computer without a touch screen; a phone does not.
 @Config(sdk = [34], shadows = [FakeNative::class, FakeDescriptor::class], qualifiers = "w392dp-h850dp-xhdpi")
 class ShotsTest {
     @get:Rule val rule = createEmptyComposeRule()
@@ -36,7 +37,6 @@ class ShotsTest {
     @Before fun clear() {
         assumeTrue(System.getProperty("breeze.shots") != null)
         FakeNative.reset()
-        Picture.width = 1600; Picture.height = 900
     }
 
     private fun lists(name: String) {
@@ -84,6 +84,9 @@ class ShotsTest {
     }
 
     private fun desktop(name: String, keyboard: Int) {
+        // "This screen", as it is set at first.
+        stand.app.resources.displayMetrics.run { Picture.width = widthPixels; Picture.height = heightPixels }
+        FakeNative.events = ArrayDeque(listOf("size ${Picture.width} ${Picture.height}", "changed"))
         val activity = stand.desktop()
         stand.shot("$name-11-hint", activity)
         stand.press("Open the controls")
