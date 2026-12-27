@@ -31,6 +31,7 @@ fn main() -> anyhow::Result<()> {
         clipboard: true,
         sound: true,
         pictures: false,
+        pictures_in: None,
         saver: false,
         size: None,
     };
@@ -74,6 +75,7 @@ fn main() -> anyhow::Result<()> {
             }
             "cancel" => desktop.stop_saving(),
             "line" => println!("line: {:?}", desktop.line()),
+            "visible" => desktop.visible(n() != 0),
             "files" => println!("files: {:?}", desktop.remote_files()),
             "fetch" => {
                 let (index, path) = rest.split_once(' ').unwrap_or_default();

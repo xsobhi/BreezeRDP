@@ -1027,6 +1027,7 @@ mod tests {
                 clipboard: true,
                 sound: false,
                 pictures: false,
+                pictures_in: None,
                 saver: false,
                 udp: false,
             };

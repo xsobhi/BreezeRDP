@@ -124,7 +124,9 @@ export!(Java_io_github_xsobhi_breezerdp_Native_open(env, host: JString<'a>, port
         clipboard: true,
         // Sound costs about 180 kbit/s: not on a slow line.
         sound: profile != 0,
+        // The session keeps them beside the list of trusted computers.
         pictures: false,
+        pictures_in: None,
         saver: false,
         size: None,
     };
@@ -225,6 +227,10 @@ export!(Java_io_github_xsobhi_breezerdp_Native_type(env, handle: jlong, typed: J
 
 export!(Java_io_github_xsobhi_breezerdp_Native_resize(env, handle: jlong, width: jint, height: jint, scale: jint) {
     unsafe { desktop(handle) }.resize(width as u32, height as u32, scale as u32);
+});
+
+export!(Java_io_github_xsobhi_breezerdp_Native_visible(env, handle: jlong, yes: jboolean) {
+    unsafe { desktop(handle) }.visible(yes != 0);
 });
 
 export!(Java_io_github_xsobhi_breezerdp_Native_reconnect(env, handle: jlong) {

@@ -48,6 +48,7 @@ fn options(port: u16, pin: [u8; 32], password: &str) -> client::Options {
         clipboard: false,
         sound: false,
         pictures: false,
+        pictures_in: None,
         saver: false,
         pin: Some(pin),
         profile: Profile::Native,

@@ -103,6 +103,8 @@ struct Link {
     offered: Mutex<String>,
     /// A viewer of BreezeRDP that shows HEVC.
     hevc: AtomicBool,
+    /// Or AV1, which no host makes yet.
+    av1: AtomicBool,
 }
 
 struct Handler(Arc<Link>);
@@ -124,8 +126,11 @@ impl GraphicsPipelineHandler for Handler {
         let versions: Vec<String> = offer.0.iter().map(|c| version(c.version.0)).collect();
         let hevc = offer.1.iter().any(|c| c.version.0 == crate::paint::HEVC);
         self.0.hevc.store(hevc, Ordering::Release);
+        let av1 = offer.1.iter().any(|c| c.version.0 == crate::paint::AV1);
+        self.0.av1.store(av1, Ordering::Release);
         let more = if hevc { " and HEVC" } else { "" };
-        *self.0.offered.lock().unwrap() = format!("offered {}{more}", versions.join(" "));
+        let most = if av1 { " and AV1" } else { "" };
+        *self.0.offered.lock().unwrap() = format!("offered {}{more}{most}", versions.join(" "));
     }
     fn on_ready(&mut self, chosen: &CapabilitySet) {
         *self.0.offered.lock().unwrap() += &format!(", using {}", version(chosen.version().0));

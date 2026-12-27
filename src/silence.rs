@@ -61,6 +61,12 @@ impl Silence {
         self.input = true;
     }
 
+    /// The watch paused: open questions are over, what it learned stays.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn rest(&mut self, now: Instant) {
+        (self.heard, self.asked, self.input, self.arrived) = (now, None, false, false);
+    }
+
     fn deadline(&self) -> Duration {
         PATIENCE + 2 * self.usual.unwrap_or(PATIENCE)
     }

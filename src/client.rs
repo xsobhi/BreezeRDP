@@ -68,6 +68,8 @@ pub struct Options {
     pub sound: bool,
     /// Keep the server's picture cache on this computer for the next session.
     pub pictures: bool,
+    /// The phone's folder for it; None: the user's own, as the viewer has it.
+    pub pictures_in: Option<std::path::PathBuf>,
     /// Fewer pictures and effects.
     pub saver: bool,
 }
@@ -150,14 +152,33 @@ fn hevc() -> bool {
     // Only with a chip for it, and after the same test as H.264, once.
     #[cfg(all(target_os = "android", not(test)))]
     {
+        use crate::mediacodec::Video;
         static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        return *WORKS.get_or_init(|| {
-            crate::mediacodec::hardware_hevc()
-                && h264().is_some_and(|d| red_above_blue(d, include_bytes!("probe.hevc")))
-        });
+        return *WORKS
+            .get_or_init(|| chip_shows(Video::Hevc, include_bytes!("probe.hevc").to_vec()));
     }
     #[cfg(not(any(target_os = "macos", all(target_os = "android", not(test)))))]
     false
+}
+
+/// And AV1: only the phone, so far.
+fn av1() -> bool {
+    #[cfg(all(target_os = "android", not(test)))]
+    {
+        use crate::mediacodec::{AV1_MARK, Video};
+        static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *WORKS.get_or_init(|| {
+            let marked = [&AV1_MARK[..], include_bytes!("probe.av1")].concat();
+            chip_shows(Video::Av1, marked)
+        });
+    }
+    #[cfg(not(all(target_os = "android", not(test))))]
+    false
+}
+
+#[cfg(all(target_os = "android", not(test)))]
+fn chip_shows(video: crate::mediacodec::Video, picture: Vec<u8>) -> bool {
+    crate::mediacodec::hardware(video) && h264().is_some_and(|d| red_above_blue(d, &picture))
 }
 
 /// The decoder, once it has turned a small known picture (64x64, red above blue)
@@ -221,7 +242,7 @@ fn channels(
     let (painter, inlet): (_, Inlet) = Painter::new(graphics, pace);
     let channels = ironrdp_dvc::DrdynvcClient::new()
         .with_dynamic_channel(display)
-        .with_dynamic_channel(inlet.with_hevc(avc && hevc()));
+        .with_dynamic_channel(inlet.with_hevc(avc && hevc()).with_av1(avc && av1()));
     (channels, painter)
 }
 
@@ -514,6 +535,7 @@ pub async fn probe(host: &str, port: u16) -> Result<Seen> {
             clipboard: false,
             sound: false,
             pictures: false,
+            pictures_in: None,
             saver: false,
         };
         let none = async { Ok(ironrdp_dvc::DrdynvcClient::new()) };
@@ -705,7 +727,8 @@ async fn handshake(options: Options, store: Result<Store>) -> Result<Session> {
         Duration::ZERO
     };
     let entry = options.pictures.then(|| options.entry());
-    let pictures = entry.and_then(|entry| pictures::open(&entry).ok());
+    let folder = options.pictures_in.as_deref();
+    let pictures = entry.and_then(|entry| pictures::open(&entry, folder).ok());
     let mut painter = None;
     let channels = async {
         let (channels, drawing) = channels(decoder.await?, pictures, pace);
@@ -1124,6 +1147,20 @@ impl Session {
         silence::round_trip(&self.socket.get_inner().0.get_ref().0.0)
     }
 
+    /// Stop the computer's pictures while nobody looks, or ask for them again,
+    /// all of them. Nothing where the computer does not offer that.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub async fn show_picture(&mut self, yes: bool) -> Result<()> {
+        if !self.suppress {
+            return Ok(());
+        }
+        let size = (self.image.width(), self.image.height());
+        let packet = self.stage.encode_suppress_output(yes.then_some(size))?;
+        // What was asked about UDP before has no answer to wait for.
+        self.silence.rest(Instant::now());
+        Ok(self.socket.write_all(&packet).await?)
+    }
+
     pub fn over_udp(&self) -> bool {
         self.stage.reliable_udp_dvc_tunnel_in_use()
     }
@@ -1291,6 +1328,7 @@ mod tests {
             clipboard: false,
             sound: false,
             pictures: false,
+            pictures_in: None,
             saver: false,
         };
         let list = Store::load(store.path().into());

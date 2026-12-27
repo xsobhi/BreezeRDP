@@ -373,6 +373,7 @@ fn main() -> Result<()> {
                 pictures: keep_pictures,
                 #[cfg(not(windows))]
                 pictures: false,
+                pictures_in: None,
                 saver: data_saver,
             };
             let open = viewer::open(options, view);

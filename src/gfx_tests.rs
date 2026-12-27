@@ -282,6 +282,7 @@ pub fn options(port: u16, own: &auth::Identity, udp: bool) -> client::Options {
         clipboard: false,
         sound: false,
         pictures: false,
+        pictures_in: None,
         saver: false,
     }
 }

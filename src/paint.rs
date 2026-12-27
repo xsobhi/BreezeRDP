@@ -26,23 +26,35 @@ const MOST: usize = 64 << 20;
 /// "BR" 1 behind the counted ones, where Microsoft's clients have such too and
 /// other servers do not look. The video then comes where H.264 would.
 pub const HEVC: u32 = 0x4252_0001;
+/// The same for AV1, "BR" 2. No host makes it yet. One that does puts these four
+/// bytes in front of every picture: AV1 has no start codes to know it by, and
+/// neither of the others can begin so.
+pub const AV1: u32 = 0x4252_0002;
 
 enum Job {
-    /// Whether HEVC is offered.
-    Start(bool),
+    /// The sets of our own that are offered.
+    Start(Vec<u32>),
     Data(Vec<u8>),
     Close,
 }
 
 /// Stands for the graphics channel in the session and only passes on what comes.
-pub struct Inlet(UnboundedSender<(u32, Job)>, bool);
+pub struct Inlet(UnboundedSender<(u32, Job)>, Vec<u32>);
 
 ironrdp_core::impl_as_any!(Inlet);
 
 impl Inlet {
     /// Tell a host of BreezeRDP that HEVC can be shown here.
     pub fn with_hevc(self, yes: bool) -> Self {
-        Self(self.0, yes)
+        self.with(HEVC, yes)
+    }
+    /// And AV1.
+    pub fn with_av1(self, yes: bool) -> Self {
+        self.with(AV1, yes)
+    }
+    fn with(mut self, set: u32, yes: bool) -> Self {
+        self.1.extend(yes.then_some(set));
+        self
     }
     fn put(&self, id: u32, job: Job) {
         // Without a painter the session is over.
@@ -55,7 +67,7 @@ impl DvcProcessor for Inlet {
         ironrdp_egfx::CHANNEL_NAME
     }
     fn start(&mut self, id: u32) -> PduResult<Vec<DvcMessage>> {
-        self.put(id, Job::Start(self.1));
+        self.put(id, Job::Start(self.1.clone()));
         Ok(Vec::new())
     }
     fn process(&mut self, id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
@@ -110,7 +122,7 @@ impl Painter {
             held: VecDeque::new(),
             last: Instant::now(),
         };
-        (painter, Inlet(put, false))
+        (painter, Inlet(put, Vec::new()))
     }
 
     fn collect(&mut self) {
@@ -207,8 +219,8 @@ fn tell_depth(answer: &mut DvcMessage, waiting: usize) -> Result<bool> {
     Ok(false)
 }
 
-/// Put HEVC into the offer.
-fn offer(answers: Vec<DvcMessage>) -> Vec<DvcMessage> {
+/// Put our own sets into the offer.
+fn offer(answers: Vec<DvcMessage>, sets: &[u32]) -> Vec<DvcMessage> {
     let more = |answer: DvcMessage| -> DvcMessage {
         let Ok(bytes) = ironrdp_core::encode_vec(&*answer) else {
             return answer;
@@ -216,10 +228,10 @@ fn offer(answers: Vec<DvcMessage>) -> Vec<DvcMessage> {
         let Ok(GfxPdu::CapabilitiesAdvertise(mut offer)) = ironrdp_core::decode(&bytes) else {
             return answer;
         };
-        offer.1.push(RawCapabilitySet {
-            version: CapabilityVersion(HEVC),
+        offer.1.extend(sets.iter().map(|&set| RawCapabilitySet {
+            version: CapabilityVersion(set),
             data: Vec::new(),
-        });
+        }));
         Box::new(GfxPdu::CapabilitiesAdvertise(offer))
     };
     answers.into_iter().map(more).collect()
@@ -227,8 +239,8 @@ fn offer(answers: Vec<DvcMessage>) -> Vec<DvcMessage> {
 
 fn work(mut graphics: Box<GraphicsPipelineClient>, id: u32, job: Job) -> Done {
     let answers = match job {
-        Job::Start(false) => graphics.start(id),
-        Job::Start(true) => graphics.start(id).map(offer),
+        Job::Start(sets) if sets.is_empty() => graphics.start(id),
+        Job::Start(sets) => graphics.start(id).map(|answers| offer(answers, &sets)),
         Job::Data(data) => graphics.process(id, &data),
         Job::Close => {
             graphics.close(id);
@@ -254,6 +266,32 @@ mod tests {
             std::thread::sleep(Duration::from_millis(400));
             Vec::new()
         }
+    }
+
+    #[test]
+    fn our_own_sets_are_offered_only_when_asked() {
+        let offered = |hevc, av1| {
+            let graphics = GraphicsPipelineClient::new(Box::new(Slow), None);
+            let (mut painter, inlet) = Painter::new(graphics, Duration::ZERO);
+            let mut inlet = inlet.with_hevc(hevc).with_av1(av1);
+            inlet.start(7).unwrap();
+            painter.collect();
+            let (id, job) = painter.waiting.pop_front().unwrap();
+            let State::Idle(graphics) = std::mem::replace(&mut painter.state, State::Gone) else {
+                panic!("busy");
+            };
+            let answers = work(graphics, id, job).2.unwrap();
+            let bytes = ironrdp_core::encode_vec(answers[0].as_ref()).unwrap();
+            let Ok(GfxPdu::CapabilitiesAdvertise(offer)) = ironrdp_core::decode(&bytes) else {
+                panic!("no offer");
+            };
+            let sets: Vec<u32> = offer.1.iter().map(|set| set.version.0).collect();
+            sets
+        };
+        assert_eq!(offered(false, false), Vec::<u32>::new());
+        assert_eq!(offered(true, false), [HEVC]);
+        assert_eq!(offered(false, true), [AV1]);
+        assert_eq!(offered(true, true), [HEVC, AV1]);
     }
 
     #[test]

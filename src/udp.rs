@@ -11,6 +11,7 @@ use ironrdp_rdpeudp_tokio::{
 use ironrdp_tls::CertificateValidation;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -179,19 +180,25 @@ fn now() -> u64 {
     since.map_or(0, |d| d.as_secs())
 }
 
-const LIST: &str = "tcp-only.txt";
+pub const LIST: &str = "tcp-only.txt";
 
 /// Whether UDP broke under a desktop of this computer lately.
 pub fn avoided(address: &str) -> bool {
-    let list = trust::config_file(LIST).and_then(|path| trust::read(&path));
-    list.is_ok_and(|list| avoided_in(&list, address, now()))
+    trust::config_file(LIST).is_ok_and(|path| avoided_at(&path, address))
+}
+
+pub fn avoided_at(path: &Path, address: &str) -> bool {
+    trust::read(path).is_ok_and(|list| avoided_in(&list, address, now()))
 }
 
 pub fn avoid(address: &str, why: &anyhow::Error) -> Result<()> {
-    let path = trust::config_file(LIST)?;
+    avoid_at(&trust::config_file(LIST)?, address, why)
+}
+
+pub fn avoid_at(path: &Path, address: &str, why: &anyhow::Error) -> Result<()> {
     let at = written(now(), why);
-    let list = avoid_in(&trust::read(&path)?, address, at, &format!("{why:#}"));
-    trust::write(&path, list)
+    let list = avoid_in(&trust::read(path)?, address, at, &format!("{why:#}"));
+    trust::write(path, list)
 }
 
 /// The time to write down, so that the entry ends when it should.

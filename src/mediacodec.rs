@@ -1,4 +1,4 @@
-//! H.264 and HEVC through the phone's own decoder (the NDK's MediaCodec), giving the
+//! H.264, HEVC and AV1 through the phone's own decoder (the NDK's MediaCodec), giving the
 //! planes to the graphics channel. It is offered to a computer only after
 //! `client::tested_h264` has seen a known picture come out right.
 use ironrdp_egfx::decode::{DecoderError, DecoderResult, Yuv420Frame};
@@ -66,21 +66,34 @@ fn planes(buffer: &[u8], at: Layout) -> DecoderResult<Yuv420Frame> {
     Yuv420Frame::new(size(width)?, size(height)?, y, width, u, v, half)
 }
 
-/// Whether a stream is HEVC from here on. Only HEVC has settings for the whole
-/// video (they start 40 01), and only H.264 a unit of kind 7. Without either,
-/// as between key pictures, it stays what it was.
-fn is_hevc(data: &[u8], was: bool) -> bool {
+/// Numbered as the phone's line figures tell it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Video {
+    H264 = 1,
+    Hevc = 2,
+    Av1 = 3,
+}
+
+/// In front of every AV1 picture, see [`crate::paint::AV1`].
+pub const AV1_MARK: [u8; 4] = crate::paint::AV1.to_be_bytes();
+
+/// What a picture is, and it without the mark. AV1 says so itself. Of the other
+/// two only HEVC has settings for the whole video (they start 40 01), and only
+/// H.264 a unit of kind 7; without either, as between key pictures, it stays
+/// HEVC if it was.
+fn format(data: &[u8], was: Video) -> (Video, &[u8]) {
+    if let Some(picture) = data.strip_prefix(&AV1_MARK) {
+        return (Video::Av1, picture);
+    }
     let starts = || {
         data.windows(3)
             .enumerate()
             .filter(|(_, w)| *w == [0, 0, 1])
             .map(|(i, _)| &data[i + 3..])
     };
-    if starts().any(|unit| unit.starts_with(&[0x40, 1])) {
-        true
-    } else {
-        was && !starts().any(|unit| unit.first().is_some_and(|b| b & 0x9f == 7))
-    }
+    let hevc = starts().any(|unit| unit.starts_with(&[0x40, 1]))
+        || was == Video::Hevc && !starts().any(|unit| unit.first().is_some_and(|b| b & 0x9f == 7));
+    (if hevc { Video::Hevc } else { Video::H264 }, data)
 }
 
 /// Android's own decoders in software have these names.
@@ -94,7 +107,7 @@ fn in_hardware(name: &str) -> bool {
 }
 
 #[cfg(all(target_os = "android", not(test)))]
-pub use ndk::{Decoder, hardware_hevc};
+pub use ndk::{Decoder, hardware};
 
 #[cfg(all(target_os = "android", not(test)))]
 mod ndk {
@@ -157,12 +170,17 @@ mod ndk {
         fn AMediaFormat_getInt32(format: *mut c_void, key: *const c_char, value: *mut i32) -> bool;
     }
 
-    const AVC: &CStr = c"video/avc";
-    const HEVC: &CStr = c"video/hevc";
+    fn mime(video: Video) -> &'static CStr {
+        match video {
+            Video::H264 => c"video/avc",
+            Video::Hevc => c"video/hevc",
+            Video::Av1 => c"video/av01",
+        }
+    }
 
-    /// Whether the phone's HEVC decoder is a chip. Its name tells, which the
+    /// Whether the phone's decoder for this is a chip. Its name tells, which the
     /// system gives from Android 9 on; before that: no.
-    pub fn hardware_hevc() -> bool {
+    pub fn hardware(video: Video) -> bool {
         type Get = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> i32;
         type Release = unsafe extern "C" fn(*mut c_void, *mut c_char);
         unsafe extern "C" {
@@ -178,7 +196,7 @@ mod ndk {
             }
             let get = std::mem::transmute::<*mut c_void, Get>(get);
             let release = std::mem::transmute::<*mut c_void, Release>(release);
-            let codec = AMediaCodec_createDecoderByType(HEVC.as_ptr());
+            let codec = AMediaCodec_createDecoderByType(mime(video).as_ptr());
             if codec.is_null() {
                 return false;
             }
@@ -207,8 +225,8 @@ mod ndk {
         }
     }
 
-    fn start(hevc: bool) -> Option<Codec> {
-        let mime = if hevc { HEVC } else { AVC };
+    fn start(video: Video) -> Option<Codec> {
+        let mime = mime(video);
         // SAFETY: the calls in their documented order; the format is deleted,
         // the codec by `Codec`.
         unsafe {
@@ -319,12 +337,12 @@ mod ndk {
         }
     }
 
-    /// The codec and whether the stream is HEVC.
-    pub struct Decoder(Option<Codec>, bool);
+    /// The codec and what the stream is.
+    pub struct Decoder(Option<Codec>, Video);
 
     impl Decoder {
         pub fn new() -> Option<Self> {
-            start(false).map(|codec| Self(Some(codec), false))
+            start(Video::H264).map(|codec| Self(Some(codec), Video::H264))
         }
     }
 
@@ -334,19 +352,19 @@ mod ndk {
         }
 
         fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
-            let hevc = is_hevc(data, self.1);
-            if hevc != std::mem::replace(&mut self.1, hevc) {
+            let (video, data) = format(data, self.1);
+            if video != std::mem::replace(&mut self.1, video) {
                 self.0 = None;
             }
             if self.0.is_none() {
-                self.0 = start(hevc);
+                self.0 = start(video);
             }
             let codec = self
                 .0
                 .as_mut()
                 .ok_or_else(|| DecoderError::msg("no decoder"))?;
             let picture = codec.decode(data)?;
-            crate::meter::VIDEO.store(1 + u8::from(hevc), std::sync::atomic::Ordering::Relaxed);
+            crate::meter::VIDEO.store(video as u8, std::sync::atomic::Ordering::Relaxed);
             Ok(picture)
         }
 
@@ -367,10 +385,32 @@ mod tests {
 
     #[test]
     fn the_stream_says_which_codec_it_is() {
+        use Video::*;
         let (avc, hevc) = (include_bytes!("probe.h264"), include_bytes!("probe.hevc"));
-        assert!(is_hevc(hevc, false) && !is_hevc(avc, true) && !is_hevc(avc, false));
+        let av1 = include_bytes!("probe.av1");
+        let marked = [&AV1_MARK[..], av1].concat();
+        let after = |data: &[u8], was| format(data, was).0;
+        // H.264, AV1, H.264, HEVC, AV1, H.264 again.
+        let mut was = H264;
+        for (data, now) in [
+            (&avc[..], H264),
+            (&marked, Av1),
+            (&avc[..], H264),
+            (&hevc[..], Hevc),
+            (&marked, Av1),
+            (&avc[..], H264),
+        ] {
+            was = after(data, was);
+            assert_eq!(was, now);
+        }
+        assert_eq!(format(&marked, H264).1, av1);
         // A picture between key pictures has no settings.
-        assert!(is_hevc(&[0, 0, 1, 2, 1], true) && !is_hevc(&[0, 0, 1, 0x41], false));
+        let between = [0, 0, 1, 2, 1];
+        assert_eq!(after(&between, Hevc), Hevc);
+        assert_eq!(after(&[0, 0, 1, 0x41], Av1), H264);
+        assert_eq!(after(&[0, 0, 0, 1, 0x41], H264), H264);
+        // Unmarked AV1 is never taken for it.
+        assert_ne!(after(av1, H264), Av1);
     }
 
     #[test]

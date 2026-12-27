@@ -1,6 +1,8 @@
 //! The server's picture cache, kept on this computer between sessions, so that a
 //! desktop seen before is there without being sent again. One file for each
 //! user and computer, encrypted by Windows for the person signed in here.
+//! The phone keeps less, unencrypted, in the app's private folder, which no
+//! other app reads and no backup takes.
 use crate::trust;
 use anyhow::{Context, Result, ensure};
 use ironrdp_egfx::{
@@ -18,28 +20,40 @@ use std::{
 const LIMIT: usize = 32 << 20;
 /// Computers. The one not used for longest goes first.
 const FILES: usize = 8;
+/// The phone: 64 MB in all.
+const PHONE_LIMIT: usize = 16 << 20;
+const PHONE_FILES: usize = 4;
 const MARK: &[u8] = b"BreezeRDP pictures 1\n";
 
 pub struct Pictures {
     path: PathBuf,
+    /// In a folder of the phone's own: smaller, and as it is.
+    phone: bool,
     waiting: HashMap<u64, PersistentCacheEntry>,
 }
 
 /// `entry`: from `vault::entry`. The name of the file does not tell it.
-fn file(entry: &str) -> Result<PathBuf> {
+fn name(entry: &str) -> String {
     let name: String = Sha256::digest(entry)[..16]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    Ok(trust::local_folder()?
-        .join("pictures")
-        .join(name + ".cache"))
+    name + ".cache"
+}
+
+fn file(entry: &str) -> Result<PathBuf> {
+    Ok(trust::local_folder()?.join("pictures").join(name(entry)))
 }
 
 /// A new session's store. What an earlier one left is read when it is needed.
-pub fn open(entry: &str) -> Result<Pictures> {
+/// `phone`: the phone's folder for them, instead of the user's.
+pub fn open(entry: &str, phone: Option<&Path>) -> Result<Pictures> {
     Ok(Pictures {
-        path: file(entry)?,
+        path: match phone {
+            Some(folder) => folder.join(name(entry)),
+            None => file(entry)?,
+        },
+        phone: phone.is_some(),
         waiting: HashMap::new(),
     })
 }
@@ -59,10 +73,10 @@ pub fn forget(entry: &str) -> Result<()> {
 }
 
 /// The most recently used come first and stay when there are too many.
-fn pack(entries: &[CachedBitmap<'_>]) -> Vec<u8> {
+fn pack(entries: &[CachedBitmap<'_>], limit: usize) -> Vec<u8> {
     let mut all = MARK.to_vec();
     for entry in entries {
-        if all.len() + entry.data.len() > LIMIT {
+        if all.len() + entry.data.len() > limit {
             break;
         }
         all.extend(entry.cache_key.to_le_bytes());
@@ -96,14 +110,14 @@ fn unpack(all: &[u8]) -> Result<Vec<PersistentCacheEntry>> {
 }
 
 /// Delete the files that were not used for longest.
-fn tidy(folder: &Path) -> Result<()> {
+fn tidy(folder: &Path, keep: usize) -> Result<()> {
     let mut files = Vec::new();
     for file in fs::read_dir(folder)? {
         let file = file?;
         files.push((file.metadata()?.modified()?, file.path()));
     }
     files.sort();
-    let extra = files.len().saturating_sub(FILES);
+    let extra = files.len().saturating_sub(keep);
     for (_, path) in &files[..extra] {
         fs::remove_file(path)?;
     }
@@ -112,11 +126,15 @@ fn tidy(folder: &Path) -> Result<()> {
 
 impl PersistentCacheStore for Pictures {
     fn entries(&mut self) -> Result<Vec<CacheEntryMetadata>, PersistentCacheError> {
-        let sealed = match fs::read(&self.path) {
+        let kept = match fs::read(&self.path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             read => read?,
         };
-        let entries = unpack(&seal::open(&sealed)?)?;
+        let entries = if self.phone {
+            unpack(&kept)?
+        } else {
+            unpack(&seal::open(&kept)?)?
+        };
         let list = entries
             .iter()
             .map(|e| CacheEntryMetadata {
@@ -137,8 +155,14 @@ impl PersistentCacheStore for Pictures {
     }
 
     fn save(&mut self, entries: &[CachedBitmap<'_>]) -> Result<(), PersistentCacheError> {
-        trust::write(&self.path, seal::close(&pack(entries), false)?)?;
-        tidy(self.path.parent().unwrap_or(Path::new(".")))?;
+        let folder = self.path.parent().unwrap_or(Path::new("."));
+        if self.phone {
+            trust::write(&self.path, pack(entries, PHONE_LIMIT))?;
+            tidy(folder, PHONE_FILES)?;
+        } else {
+            trust::write(&self.path, seal::close(&pack(entries, LIMIT), false)?)?;
+            tidy(folder, FILES)?;
+        }
         Ok(())
     }
 }
@@ -245,7 +269,7 @@ mod tests {
     #[test]
     fn tiles_survive_and_damage_is_noticed() {
         let data: Vec<u8> = (0..64 * 32 * 4).map(|i| i as u8).collect();
-        let all = pack(&[tile(7, &data), tile(u64::MAX, &data[..256])]);
+        let all = pack(&[tile(7, &data), tile(u64::MAX, &data[..256])], LIMIT);
         let back = unpack(&all).unwrap();
         assert_eq!((back[0].cache_key, back[0].height), (7, 32));
         assert!(back[0].data == data && back[1].data == data[..256]);
@@ -254,7 +278,7 @@ mod tests {
         // Bounded, and the most recent ones stay.
         let large = vec![1; 64 * 64 * 4];
         let many: Vec<_> = (0..3000).map(|key| tile(key, &large)).collect();
-        let all = pack(&many);
+        let all = pack(&many, LIMIT);
         assert!(all.len() <= LIMIT + 12);
         let back = unpack(&all).unwrap();
         assert!(back.len() > 2000 && back[0].cache_key == 0);
@@ -269,11 +293,38 @@ mod tests {
             let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000 - i as u64);
             file.set_modified(at).unwrap();
         }
-        tidy(&folder).unwrap();
+        tidy(&folder, FILES).unwrap();
         let left = fs::read_dir(&folder).unwrap().count();
         let first = folder.join("0").exists();
         fs::remove_dir_all(&folder).unwrap();
         assert!(left == FILES && first);
+    }
+
+    #[test]
+    fn the_phone_keeps_less_and_damage_stops_nothing() {
+        let folder =
+            std::env::temp_dir().join(format!("breeze-phone-pictures-{}", std::process::id()));
+        let large = vec![1; 64 * 64 * 4];
+        let many: Vec<_> = (0..2000).map(|key| tile(key, &large)).collect();
+        let mut store = open("desk", Some(&folder)).unwrap();
+        assert!(store.entries().unwrap().is_empty());
+        store.save(&many).unwrap();
+        let mut store = open("desk", Some(&folder)).unwrap();
+        let listed = store.entries().unwrap();
+        assert!(listed.len() > 1000 && listed.len() * large.len() <= PHONE_LIMIT);
+        assert!(store.load(0).unwrap().is_some());
+        // Cut off and foreign files are errors the session only notes, and
+        // the next save replaces them.
+        for damage in [&b"BreezeRDP pictures 1\nshort"[..], b"something else"] {
+            fs::write(&store.path, damage).unwrap();
+            assert!(store.entries().is_err());
+        }
+        store.save(&many[..1]).unwrap();
+        assert_eq!(store.entries().unwrap().len(), 1);
+        // A folder that cannot be made: an error, nothing more.
+        let mut nowhere = open("desk", Some(&store.path)).unwrap();
+        assert!(nowhere.save(&many[..1]).is_err());
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[cfg(windows)]

@@ -50,6 +50,7 @@ async fn run() -> Result<()> {
         clipboard: false,
         sound: false,
         pictures: false,
+        pictures_in: None,
         saver: false,
     };
     let started = Instant::now();

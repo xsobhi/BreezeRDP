@@ -137,6 +137,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
         clipboard: false,
         sound: false,
         pictures: false,
+        pictures_in: None,
         saver: false,
         pin: Some(if case == Case::WrongPin { [0; 32] } else { pin }),
         profile,

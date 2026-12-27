@@ -5,6 +5,7 @@ use crate::{
     meter,
     phone::{News, Phone},
     trust::{self, Question, Store},
+    udp,
 };
 use anyhow::{Result, anyhow};
 use ironrdp_input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
@@ -113,6 +114,8 @@ enum Command {
     Resize(u32, u32, u32),
     /// The phone changed networks: the old socket is dead.
     Reconnect,
+    /// Whether somebody looks.
+    Visible(bool),
     Close,
 }
 
@@ -191,14 +194,18 @@ pub struct Line {
     pub round_trip: Option<u32>,
     pub received_kbits: u32,
     pub udp: bool,
-    /// 0 none, 1 H.264, 2 HEVC.
+    /// 0 none, 1 H.264, 2 HEVC, 3 AV1.
     pub video: u8,
 }
 
 impl Desktop {
     /// Returns at once. The password leaves only under a certificate that the
     /// list in `trusted` or the system accepts.
-    pub fn open(options: Options, trusted: PathBuf) -> Self {
+    /// What the computer's pictures left behind and where UDP failed are kept
+    /// beside that list.
+    pub fn open(mut options: Options, trusted: PathBuf) -> Self {
+        options.pictures_in = trusted.parent().map(|folder| folder.join("pictures"));
+        options.pictures = options.pictures_in.is_some();
         let (commands, inbox) = unbounded_channel();
         let (outbox, events) = mpsc::channel();
         let frame = Arc::new(Mutex::new(Frame::default()));
@@ -216,6 +223,7 @@ impl Desktop {
                 measured: (Instant::now(), 0),
                 size: None,
                 keys_only: false,
+                hidden: false,
                 phone: clipboard,
                 told: false,
             };
@@ -290,6 +298,11 @@ impl Desktop {
         let _ = self.commands.send(Command::Resize(width, height, scale));
     }
 
+    /// Whether the desktop is on a screen somebody sees.
+    pub fn visible(&self, yes: bool) {
+        let _ = self.commands.send(Command::Visible(yes));
+    }
+
     pub fn reconnect(&self) {
         let _ = self.commands.send(Command::Reconnect);
     }
@@ -320,6 +333,8 @@ struct Worker {
     size: Option<(u32, u32, u32)>,
     /// xrdp before 0.10.2 drops Unicode input. It is also the server without NLA.
     keys_only: bool,
+    /// Nobody looks: the computer is told to send no pictures.
+    hidden: bool,
     phone: Phone,
     /// The front end was told about text that waits for it.
     told: bool,
@@ -339,7 +354,12 @@ impl Worker {
         let secret = Zeroizing::new(std::mem::take(&mut template.password));
         let address = trust::address(&template.host, template.port);
         let mut attempts = 0u32;
+        // As the viewer remembers where UDP failed. A network change tries it
+        // again all the same.
         let udp = template.udp;
+        let tcp_only = trusted.with_file_name(udp::LIST);
+        template.udp &= !udp::avoided_at(&tcp_only, &address);
+        let mut lost: Option<anyhow::Error> = None;
         loop {
             let mut target = template.clone();
             target.password = secret.to_string();
@@ -361,6 +381,7 @@ impl Worker {
                         Some(Command::Resize(w, h, s)) => self.size = Some((w, h, s)),
                         // Another network may carry UDP again.
                         Some(Command::Reconnect) => template.udp = udp,
+                        Some(Command::Visible(yes)) => self.hidden = !yes,
                         _ => {}
                     }
                 }
@@ -370,10 +391,17 @@ impl Worker {
                 // As in the viewer: only a socket that did not open is retried.
                 Err(e) if attempts > 0 && attempts < 3 && e.is::<client::SocketOpen>() => {
                     attempts += 1;
+                    // The whole line was gone: that says nothing about UDP.
+                    lost = None;
                     continue;
                 }
                 Err(e) => return Err(e),
             };
+            if let Some(why) = lost.take()
+                && let Err(e) = udp::avoid_at(&tcp_only, &address, &why)
+            {
+                eprintln!("{e:#}");
+            }
             meter::VIDEO.store(0, Relaxed);
             self.measured = (Instant::now(), meter::RECEIVED.load(Relaxed));
             self.measure(&session);
@@ -382,11 +410,13 @@ impl Worker {
             let began = Instant::now();
             let end = self.show(&mut session, &mut inbox).await;
             *self.line.lock().unwrap() = None;
+            if matches!(end, Ok(End::Asked)) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+            }
+            // However it ended: the next sign-in need not get it all again.
+            session.keep_pictures().await;
             match end {
-                Ok(End::Asked) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
-                    return Ok(());
-                }
+                Ok(End::Asked) => return Ok(()),
                 Ok(End::Retry) => {
                     attempts = 1;
                     template.udp = udp;
@@ -404,6 +434,11 @@ impl Worker {
                     // A line that loses UDP once gets TCP alone from here on.
                     template.udp &= !lost_udp;
                     attempts += 1;
+                    // Only what UDP itself reported: a change of network ends
+                    // a session over UDP too.
+                    if e.is::<udp::Lost>() {
+                        lost = Some(e);
+                    }
                 }
             }
         }
@@ -451,6 +486,9 @@ impl Worker {
         inbox: &mut UnboundedReceiver<Command>,
     ) -> Result<End> {
         self.paint(&session.image, None);
+        if self.hidden {
+            session.show_picture(false).await?;
+        }
         // The server offers resizing a moment after sign-in, or never.
         let mut retry = self.size.map(|_| (Instant::now(), 0));
         // The clipboard channel, the watch over UDP and the line's figures go by
@@ -478,12 +516,21 @@ impl Worker {
                         self.paint(&session.image, Some(part));
                     }
                     if again {
+                        if self.hidden {
+                            session.show_picture(false).await?;
+                        }
                         self.paint(&session.image, None);
                     }
                 }
                 command = inbox.recv() => match command {
                     None | Some(Command::Close) => return Ok(End::Asked),
                     Some(Command::Reconnect) => return Ok(End::Retry),
+                    Some(Command::Visible(yes)) => {
+                        if self.hidden == yes {
+                            self.hidden = !yes;
+                            session.show_picture(yes).await?;
+                        }
+                    }
                     Some(Command::Resize(w, h, s)) => {
                         self.size = Some((w, h, s));
                         retry = Some((Instant::now(), 0));
@@ -506,7 +553,10 @@ impl Worker {
                     // reconnect command included.
                     let served = async {
                         // Fails when UDP went silent: then TCP alone.
-                        session.watch().await?;
+                        // No pictures come while hidden: silence says nothing.
+                        if !self.hidden {
+                            session.watch().await?;
+                        }
                         session.clipboard().await
                     };
                     tokio::time::timeout(Duration::from_secs(20), served)
@@ -716,16 +766,34 @@ mod tests {
                 let _ = server.run_connection(tcp).await;
             }
         };
-        let trusted = std::env::temp_dir().join(format!("breezerdp-phone-{}.txt", at.port()));
+        let folder = std::env::temp_dir().join(format!("breezerdp-phone-{}", at.port()));
+        let trusted = folder.join("trusted.txt");
         let view = tokio::task::spawn_blocking(move || -> Result<()> {
-            let desktop = Desktop::open(options, trusted);
+            let desktop = Desktop::open(options.clone(), trusted.clone());
             let udp = |wanted| desktop.line().is_some_and(|line| line.udp == wanted);
             wait(&desktop, "UDP", |_| udp(true))?;
             cut.store(true, Relaxed);
             wait(&desktop, "new sign-in", |e| {
                 e == Some(&Event::Reconnecting(1))
             })?;
-            wait(&desktop, "desktop on TCP", |_| udp(false))
+            wait(&desktop, "desktop on TCP", |_| udp(false))?;
+            let list = trusted.with_file_name(crate::udp::LIST);
+            let address = trust::address("127.0.0.1", options.port);
+            anyhow::ensure!(crate::udp::avoided_at(&list, &address), "not remembered");
+            drop(desktop);
+            // The line is fine again, the next session starts on TCP all the same.
+            cut.store(false, Relaxed);
+            let desktop = Desktop::open(options, trusted);
+            wait(&desktop, "second desktop", |_| desktop.line().is_some())?;
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < until {
+                anyhow::ensure!(
+                    !desktop.line().is_some_and(|line| line.udp),
+                    "UDP was tried"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
         });
         let result = tokio::select! {
             result = view => result?,
@@ -735,6 +803,7 @@ mod tests {
             }
         };
         passing.abort();
+        let _ = std::fs::remove_dir_all(folder);
         result
     }
 
@@ -744,7 +813,9 @@ mod tests {
         let own = auth::identity()?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let at = listener.local_addr()?;
-        let trusted = std::env::temp_dir().join(format!("breezerdp-other-{}.txt", at.port()));
+        let folder = std::env::temp_dir().join(format!("breezerdp-other-{}", at.port()));
+        std::fs::create_dir_all(&folder)?;
+        let trusted = folder.join("trusted.txt");
         assert!(!known("127.0.0.1", at.port(), &trusted));
         std::fs::write(&trusted, format!("{at} {} nla\n", "0".repeat(64)))?;
         assert!(known("127.0.0.1", at.port(), &trusted));
@@ -764,7 +835,7 @@ mod tests {
             event = view => event?,
             result = Box::pin(serve) => return result,
         };
-        let _ = std::fs::remove_file(trusted);
+        let _ = std::fs::remove_dir_all(folder);
         assert_eq!(event, Some(Event::Untrusted));
         Ok(())
     }
