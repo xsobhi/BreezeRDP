@@ -10,7 +10,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
-import org.robolectric.annotation.GraphicsMode
 
 /** Needs real drawing: only with -Pbreeze.shots. */
 @RunWith(RobolectricTestRunner::class)
@@ -25,7 +24,7 @@ class PointerTest {
 
     private fun covered(picture: Bitmap) = (0 until 1600).count { picture.getPixel(it % 40, it / 40) != 0 }
 
-    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) fun theComputersShapeSitsWithItsHotSpotOnThePlace() {
+    @Test fun theComputersShapeSitsWithItsHotSpotOnThePlace() {
         assumeTrue(System.getProperty("breeze.shots") != null)
         // Three by two, red, blue at the hot spot in the lower right corner.
         val red = Color.RED; val blue = Color.BLUE
