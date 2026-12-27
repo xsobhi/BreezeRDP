@@ -436,6 +436,7 @@ pub async fn serve(
     // not hear of a new one.
     #[cfg(target_os = "macos")]
     let _screen = offer.scale.map(crate::mac::screen::Own::open).transpose()?;
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let size = capture::dimensions(profile)?;
     // macOS asks for this permission now, not when somebody is waiting.
     #[cfg(target_os = "macos")]
