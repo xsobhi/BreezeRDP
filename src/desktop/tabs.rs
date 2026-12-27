@@ -318,8 +318,11 @@ impl Desktop {
                     chosen.mute = chosen.saver;
                 }
             });
-            let label = "Reconnect if the connection is dropped";
-            look::check(ui, &mut chosen.reconnect, label);
+            // Link always does.
+            if !known::is(&self.target.host) {
+                let label = "Reconnect if the connection is dropped";
+                look::check(ui, &mut chosen.reconnect, label);
+            }
             if vault::HERE && !shared {
                 self.password_saved();
                 ui.horizontal(|ui| {
@@ -374,7 +377,10 @@ impl Desktop {
         });
         #[cfg(windows)]
         look::group(ui, "Windows' own program", |ui| {
-            if look::button(ui, "Open in Remote Desktop Connection", 0.).clicked() {
+            // It cannot find a paired computer.
+            let can = !known::is(&self.target.host);
+            let button = |ui: &mut Ui| look::button(ui, "Open in Remote Desktop Connection", 0.);
+            if ui.add_enabled_ui(can, button).inner.clicked() {
                 self.error.clear();
                 self.info = "Remote Desktop Connection opened. It asks for the password.".into();
                 if let Err(e) = self.microsoft() {

@@ -2,6 +2,7 @@ use crate::{
     Profile,
     client::{self, Options, Session},
     flow::{self, Order},
+    link::{dial::State, known},
     monitors::Want,
     scene::{Scene, Shared},
     udp,
@@ -18,6 +19,11 @@ use tokio::{
     task::JoinHandle,
 };
 use zeroize::Zeroizing;
+
+/// The words in the title bar while nothing special happens: with Link also how the line is.
+fn titled(title: &str) -> String {
+    known::state().map_or(title.into(), |s| format!("{title}    {}", s.words()))
+}
 
 const TICK: Duration = Duration::from_millis(12);
 
@@ -296,23 +302,27 @@ pub async fn open(mut options: Options, view: View) -> Result<()> {
     }
     let profile = options.profile;
     let address = crate::trust::address(&options.host, options.port);
-    options.udp &= !udp::avoided(&address);
+    // Link carries TCP, and brings the desktop back whatever was ticked.
+    let far = known::is(&options.host);
+    let reconnect = reconnect || far;
+    options.udp &= !far && !udp::avoided(&address);
     // Kept for the whole session: a lost UDP channel means signing in again.
     let secret = Zeroizing::new(std::mem::take(&mut options.password));
     let mut template = options.clone();
     options.password = secret.to_string();
+    let name = known::called(&options.host);
     #[cfg(windows)]
     let mut screen = Screen::new(
-        options.host.clone(),
+        name.clone(),
         view.all_monitors.then(|| profile.width()),
         view.windows_keys,
     );
-    let title = format!("{} - BreezeRDP", options.host);
+    let title = format!("{name} - BreezeRDP");
     #[cfg(not(windows))]
     let mut screen = Screen;
     let mut session = client::connect(options).await?;
     let mut window = Window::new(
-        &title,
+        &titled(&title),
         session.image.width() as usize,
         session.image.height() as usize,
         WindowOptions {
@@ -379,8 +389,13 @@ pub async fn open(mut options: Options, view: View) -> Result<()> {
         loop {
             attempts += 1;
             let wait = if quick { 0 } else { 1 << attempts };
-            window.set_title(&format!("{title}    Reconnecting {attempts}/3"));
-            eprintln!("Reconnecting {attempts}/3");
+            let words = if far {
+                State::Away.words().into()
+            } else {
+                format!("Reconnecting {attempts}/3")
+            };
+            window.set_title(&format!("{title}    {words}"));
+            eprintln!("{words}");
             let mut target = template.clone();
             target.password = secret.to_string();
             // On its own, because dragging the window stops this loop.
@@ -413,7 +428,7 @@ pub async fn open(mut options: Options, view: View) -> Result<()> {
             };
             match result {
                 Ok(new_session) => {
-                    window.set_title(&title);
+                    window.set_title(&titled(&title));
                     session = new_session;
                     // Not where the whole line was gone.
                     if quick && let Err(e) = udp::avoid(&address, &failure) {
@@ -430,6 +445,10 @@ pub async fn open(mut options: Options, view: View) -> Result<()> {
                 Err(e) if attempts < 3 && e.is::<client::SocketOpen>() => {
                     if std::mem::take(&mut quick) {
                         was_full = screen.clear(&window);
+                    }
+                    // A network may be gone for an hour. Closing the window ends this.
+                    if far {
+                        attempts = 0;
                     }
                 }
                 Err(e) => return Err(e),
@@ -456,6 +475,9 @@ async fn show(
     how: How<'_>,
 ) -> (Result<()>, bool) {
     eprintln!("Desktop ready");
+    if let Some(state) = known::state() {
+        eprintln!("{}", state.words());
+    }
     let shared = Arc::new(Shared::default());
     shared.update(&session.image, &[]);
     let scene = Scene::new(shared.clone());
@@ -520,7 +542,7 @@ async fn look(
     let mut pending = resumed.then(Instant::now);
     let mut focused = false;
     let _ = orders.send(Order::Focus(false));
-    let mut told = None;
+    let (mut told, mut line) = (None, known::state());
     let mut events = Vec::new();
     let mut sent = Instant::now();
     while window.is_open() && !connection.is_finished() {
@@ -613,8 +635,19 @@ async fn look(
             screen.tell(notice);
         }
         if told.is_some_and(|at: Instant| at.elapsed() > Duration::from_secs(8)) {
-            window.set_title(title);
+            window.set_title(&titled(title));
             told = None;
+        }
+        let now = known::state();
+        if now != line {
+            line = now;
+            told = None;
+            window.set_title(&titled(title));
+            if let Some(state) = now {
+                eprintln!("{}", state.words());
+                #[cfg(windows)]
+                screen.tell(state.words().into());
+            }
         }
     }
     Ok(())

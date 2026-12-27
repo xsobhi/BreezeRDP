@@ -21,6 +21,7 @@ mod host;
 mod input;
 mod late;
 mod layout;
+mod link;
 mod meter;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod monitors;
@@ -62,7 +63,10 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Open the desktop connection and sharing window
-    Gui,
+    Gui {
+        /// A pairing link. The window asks before it is used
+        link: Option<String>,
+    },
     /// Open Microsoft's built-in Remote Desktop Connection on Windows
     #[cfg(windows)]
     Mstsc(native::WindowsClient),
@@ -122,6 +126,9 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         profile: Profile,
     },
+    /// Reach this computer from paired devices without open ports
+    #[command(subcommand)]
+    Link(link::command::Command),
     /// Check local display capture once without saving or transmitting pixels
     Check {
         /// Send one desktop over an authenticated loopback connection and verify decoding
@@ -155,11 +162,11 @@ impl Profile {
 }
 
 fn main() -> Result<()> {
-    let command = Args::parse().command.unwrap_or(Command::Gui);
+    let command = Args::parse().command.unwrap_or(Command::Gui { link: None });
     #[cfg(windows)]
     shell::identify();
-    if matches!(command, Command::Gui) {
-        return desktop::run();
+    if let Command::Gui { link } = command {
+        return desktop::run(link);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -167,7 +174,8 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     match command {
-        Command::Gui => unreachable!(),
+        Command::Gui { .. } => unreachable!(),
+        Command::Link(command) => link::command::run(command),
         #[cfg(windows)]
         Command::Mstsc(client) => client.launch(),
         Command::Check { roundtrip: false } => {

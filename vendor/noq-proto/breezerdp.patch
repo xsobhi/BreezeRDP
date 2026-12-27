@@ -1,0 +1,64 @@
+--- a/src/connection/packet_builder.rs
++++ b/src/connection/packet_builder.rs
+@@ -7,7 +7,7 @@
+     ConnectionId, FrameStats, Instant, MIN_INITIAL_SIZE, TransportError,
+     coding::Encodable,
+     connection::{ConnectionSide, EncryptionLevel, qlog::QlogSentPacket, spaces::Retransmits},
+-    frame::EncodableFrame,
++    frame::{self, EncodableFrame, FrameStruct},
+     packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
+ };
+ 
+@@ -155,7 +155,26 @@
+             buffer.len() + (sample_size + 4).saturating_sub(number.len() + tag_len),
+             partial_encode.start + dst_cid.len() + 6,
+         );
+-        let max_size = buffer.datagram_max_offset() - tag_len;
++        // BreezeRDP: RUSTSEC-2026-0524, as in quinn-proto 0.11.19. A peer-provided Initial
++        // token can consume the space needed after the header. Leave room for both a
++        // CONNECTION_CLOSE and a CRYPTO frame with data.
++        let max_size = buffer.datagram_max_offset().saturating_sub(tag_len);
++        let required_frame_space = Ord::max(
++            frame::Crypto::SIZE_BOUND + 1,
++            frame::ConnectionClose::SIZE_BOUND,
++        );
++        if level == EncryptionLevel::Initial
++            && (max_size < min_size || max_size.saturating_sub(buffer.len()) < required_frame_space)
++        {
++            buffer.truncate(partial_encode.start);
++            conn.kill(
++                TransportError::PROTOCOL_VIOLATION(
++                    "Initial token leaves insufficient packet space",
++                )
++                .into(),
++            );
++            return None;
++        }
+         debug_assert!(max_size >= min_size);
+ 
+         qlog.header(&header, Some(packet_number), level, path_id);
+--- a/src/connection/transmit_buf.rs
++++ b/src/connection/transmit_buf.rs
+@@ -215,6 +215,11 @@
+         self.buf.len()
+     }
+ 
++    /// BreezeRDP: takes back a packet that was only begun
++    pub(super) fn truncate(&mut self, len: usize) {
++        self.buf.truncate(len);
++    }
++
+     /// Returns the already written bytes in the buffer
+     pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
+         self.buf.as_mut_slice()
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -39,8 +39,6 @@
+ pub mod coding;
+ mod constant_time;
+ mod range_set;
+-#[cfg(all(test, feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+-mod tests;
+ pub mod transport_parameters;
+ mod varint;
+ 

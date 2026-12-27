@@ -18,6 +18,17 @@ The default address `127.0.0.1` works locally. If you already have SSH access to
 
 **Reconnect if the connection is dropped** (under **Experience**) is optional. With it the viewer can reconnect to the same computer up to three times. The viewer keeps the password in memory while a session is open and erases it afterwards. Every new connection verifies the certificate again and stops on certificate or logon errors. A restarted BreezeRDP host needs a new invitation. The equivalent command-line option is `connect --reconnect`.
 
+## Reach a computer from any network (Link)
+
+Link connects your own devices to a computer behind a home router. No port is opened there. Both sides meet at a small server that you run yourself. Traffic is encrypted between the two ends, and a session goes on when the network changes.
+
+1. On a server with a domain name, run `breezerdp-meet` behind nginx: `meet/nginx.conf` and `meet/breezerdp-meet.service` are ready but for the name. The unit's first lines say how to add a computer. That prints one line for it.
+2. On the computer you want to reach, run `breezerdp link on` and paste that line. On Windows with the installed program, Windows asks for an administrator once and Link then also runs with nobody signed in. Remote Desktop has to be on.
+3. Run `breezerdp link show` there. Open the link it prints on your other device, or paste it into **Computer**. It pairs one device and is good for ten minutes.
+4. The computer is now in the list on that device. Your user name and password for it are still needed.
+
+`breezerdp link devices` lists the paired devices, `breezerdp link remove NAME` ends the access of one at once, and `breezerdp link off` ends it for all. Link leads to the remote desktop port chosen with `link on` and nowhere else.
+
 ## Command line
 
 Use a terminal on each machine. On Windows, run `.\breezerdp.exe` in the folder containing the executable. On macOS or Linux, use `./breezerdp` or install it on your PATH.

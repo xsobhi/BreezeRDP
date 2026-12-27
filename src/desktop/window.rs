@@ -29,6 +29,8 @@ impl Desktop {
         let busy = self.viewer.is_some()
             || self.sharing.is_some()
             || self.check.is_some()
+            || self.offered.is_some()
+            || self.adding.is_some()
             || self.question.is_some();
         if busy {
             self.look_again(ui.ctx());
@@ -163,8 +165,20 @@ impl Desktop {
     }
 
     fn body(&mut self, ui: &mut Ui) {
-        if let Some(question) = &self.question {
-            pages::certificate(ui, question);
+        if let Some(link) = &self.offered {
+            pages::pairing(ui, link);
+        } else if self.adding.is_some() {
+            ui.label(Text::new(&self.info).font(look::strong(18.)));
+        } else if let Some(question) = &self.question {
+            // A paired computer has a key for an address.
+            let address = &question.address;
+            let host = address.rsplit_once(':').map_or("", |a| a.0);
+            let place = if known::is(host) {
+                self.called(host)
+            } else {
+                address.clone()
+            };
+            pages::certificate(ui, question, &place);
         } else if self.sharing.is_some() {
             self.shared_now(ui);
         } else if self.viewer.is_some() || self.check.is_some() {
@@ -216,10 +230,12 @@ impl Desktop {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
             let size = vec2(width - 40., 32.);
-            let hint = "Example: pc.example.com";
-            let host = &mut self.target.host;
+            let hint = "Name, IP address or link";
+            let mut shown = self.called(&self.target.host);
             let edit = ui
-                .allocate_ui(size, |ui| look::edit(ui, "computer", host, hint, false))
+                .allocate_ui(size, |ui| {
+                    look::edit(ui, "computer", &mut shown, hint, false)
+                })
                 .inner;
             // Unless the box for the name of "Save as" waits for it.
             if self.naming.is_none() && std::mem::take(&mut self.focus) {
@@ -227,9 +243,13 @@ impl Desktop {
             }
             self.left |= edit.lost_focus();
             if edit.changed() {
+                self.target.host = shown;
                 // Another computer: "Save" must not replace the chosen one.
                 self.name.clear();
-                if self.target.host.split_whitespace().count() == 7 && self.target.import().is_ok()
+                if self.offer(&self.target.host.clone()) {
+                    // The question comes with the next drawing.
+                } else if self.target.host.split_whitespace().count() == 7
+                    && self.target.import().is_ok()
                 {
                     self.error.clear();
                     self.info = "Invitation added. Check the pin with the other person.".into();
@@ -267,7 +287,7 @@ impl Desktop {
     }
 
     fn messages(&mut self, ui: &mut Ui) {
-        let quiet = self.viewer.is_none() && self.check.is_none();
+        let quiet = self.viewer.is_none() && self.check.is_none() && self.adding.is_none();
         let (text, color) = if !self.error.is_empty() {
             (&self.error, ui.visuals().error_fg_color)
         } else if !self.info.is_empty() && quiet {
@@ -296,7 +316,20 @@ impl Desktop {
     /// The buttons, from the right.
     fn foot(&mut self, ui: &mut Ui) {
         const W: f32 = 96.;
-        if self.question.is_some() {
+        if self.offered.is_some() {
+            let cancel = look::button(ui, "Cancel", W).clicked();
+            let yes = look::accented(ui, "Add this computer", W).clicked();
+            match self.offered.take_if(|_| cancel || yes) {
+                Some(link) if yes => self.add(link),
+                Some(_) => self.info = "Not added.".into(),
+                None => {}
+            }
+        } else if self.adding.is_some() {
+            if look::button(ui, "Cancel", W).clicked() {
+                self.adding = None;
+                self.info.clear();
+            }
+        } else if self.question.is_some() {
             let cancel = look::button(ui, "Cancel", W).clicked();
             let trust = look::accented(ui, "Trust this computer", W).clicked();
             match self.question.take_if(|_| cancel || trust) {
@@ -317,7 +350,7 @@ impl Desktop {
                 active.control.stop();
             }
         } else if self.viewer.is_some() || self.check.is_some() {
-            let running = self.info == "Desktop ready";
+            let running = self.info == "Desktop ready" || self.info.starts_with("Connected ");
             let label = if running { "Disconnect" } else { "Cancel" };
             if look::button(ui, label, W).clicked() {
                 self.viewer = None;

@@ -6,6 +6,10 @@ use egui::{RichText as Text, Stroke};
 
 /// "user at computer"
 pub fn place(c: &Computer) -> String {
+    if known::is(&c.host) {
+        // Its address is a key of 52 letters.
+        return format!("{} on a paired computer", c.user);
+    }
     format!("{} at {}", c.user, typed(&c.host, c.port, COMPUTER_PORT))
 }
 
@@ -13,7 +17,14 @@ fn head(ui: &mut Ui, text: &str) {
     ui.label(Text::new(text).font(look::strong(18.)));
 }
 
-pub fn certificate(ui: &mut Ui, question: &Question) {
+pub fn pairing(ui: &mut Ui, link: &Link) {
+    head(ui, "Add this computer?");
+    look::title(ui, &link.name);
+    ui.label("Only go on if you made this link yourself, on that computer. After this you reach it from any network, with your user name and password there.");
+    look::note(ui, format!("Meeting server: {}", link.server));
+}
+
+pub fn certificate(ui: &mut Ui, question: &Question, place: &str) {
     let color = if question.is_warning() {
         ui.visuals().error_fg_color
     } else {
@@ -21,7 +32,7 @@ pub fn certificate(ui: &mut Ui, question: &Question) {
     };
     let title = Text::new(question.title()).font(look::strong(18.));
     ui.label(title.color(color));
-    look::title(ui, &question.address);
+    look::title(ui, place);
     for line in question.explain() {
         ui.label(line);
     }
@@ -64,7 +75,7 @@ impl Desktop {
     /// Asked for after "Connect", as Windows does it.
     pub(super) fn password(&mut self, ui: &mut Ui) {
         head(ui, "Enter your password");
-        let host = self.target.host.trim();
+        let host = self.called(self.target.host.trim());
         look::note(ui, format!("It will be used to connect to {host}."));
         let first = std::mem::take(&mut self.focus);
         let user = &mut self.target.user;
@@ -132,7 +143,7 @@ impl Desktop {
 
     /// While the viewer starts and runs.
     pub(super) fn session(&mut self, ui: &mut Ui) {
-        head(ui, self.target.host.trim());
+        head(ui, &self.called(self.target.host.trim()));
         ui.label(&self.info);
         if self.viewer.is_some() {
             look::note(ui, &self.used);

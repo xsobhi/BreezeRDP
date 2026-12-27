@@ -137,16 +137,16 @@ impl PersistentCacheStore for Pictures {
     }
 
     fn save(&mut self, entries: &[CachedBitmap<'_>]) -> Result<(), PersistentCacheError> {
-        trust::write(&self.path, seal::close(&pack(entries))?)?;
+        trust::write(&self.path, seal::close(&pack(entries), false)?)?;
         tidy(self.path.parent().unwrap_or(Path::new(".")))?;
         Ok(())
     }
 }
 
 #[cfg(not(windows))]
-mod seal {
+pub mod seal {
     use anyhow::{Result, bail};
-    pub fn close(_: &[u8]) -> Result<Vec<u8>> {
+    pub fn close(_: &[u8], _: bool) -> Result<Vec<u8>> {
         bail!("Pictures are only kept on Windows")
     }
     pub fn open(_: &[u8]) -> Result<Vec<u8>> {
@@ -155,7 +155,7 @@ mod seal {
 }
 
 #[cfg(windows)]
-mod seal {
+pub mod seal {
     use anyhow::{Result, ensure};
     use std::{io::Error, ptr::null};
 
@@ -200,7 +200,7 @@ mod seal {
         fn LocalFree(memory: *mut u8) -> *mut u8;
     }
 
-    fn run(call: Protect, data: &[u8]) -> Result<Vec<u8>> {
+    fn run(call: Protect, data: &[u8], flags: u32) -> Result<Vec<u8>> {
         let data = Blob {
             size: u32::try_from(data.len())?,
             data: data.as_ptr().cast_mut(),
@@ -212,7 +212,7 @@ mod seal {
         // SAFETY: the input is only read. On success `out` is a block of `size`
         // bytes, copied and freed here. 1 is CRYPTPROTECT_UI_FORBIDDEN.
         unsafe {
-            let done = call(&data, null(), null(), null(), null(), 1, &mut out) != 0;
+            let done = call(&data, null(), null(), null(), null(), 1 | flags, &mut out) != 0;
             ensure!(done, "Encryption by Windows: {}", Error::last_os_error());
             let copy = std::slice::from_raw_parts(out.data, out.size as usize).to_vec();
             LocalFree(out.data);
@@ -220,11 +220,12 @@ mod seal {
         }
     }
 
-    pub fn close(data: &[u8]) -> Result<Vec<u8>> {
-        run(CryptProtectData, data)
+    /// `machine`: any account of this computer can open it again.
+    pub fn close(data: &[u8], machine: bool) -> Result<Vec<u8>> {
+        run(CryptProtectData, data, if machine { 4 } else { 0 })
     }
     pub fn open(data: &[u8]) -> Result<Vec<u8>> {
-        run(CryptUnprotectData, data)
+        run(CryptUnprotectData, data, 0)
     }
 }
 
@@ -278,7 +279,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn sealed_for_this_person() {
-        let sealed = seal::close(b"tile").unwrap();
+        let sealed = seal::close(b"tile", false).unwrap();
         assert!(!sealed.windows(4).any(|w| w == b"tile"));
         assert_eq!(seal::open(&sealed).unwrap(), b"tile");
         assert!(seal::open(&sealed[1..]).is_err());

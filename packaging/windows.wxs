@@ -23,6 +23,14 @@
         <Directory Id="BREEZEDIR" Name="BreezeRDP">
           <Component Id="BreezeCLI" Guid="be0ece3f-aa39-48d5-b311-449b54fd02b9" Win64="yes">
             <File Id="BreezeExe" Source="$(var.Binary)" KeyPath="yes" />
+            <RegistryKey Root="HKLM" Key="Software\Classes\breezerdp">
+              <RegistryValue Type="string" Value="URL:BreezeRDP" />
+              <RegistryValue Name="URL Protocol" Type="string" Value="" />
+              <RegistryValue Key="shell\open\command" Type="string"
+                             Value="&quot;[#BreezeExe]&quot; gui &quot;%1&quot;" />
+            </RegistryKey>
+            <!-- Link's service, if somebody has turned it on: `link on` made it. -->
+            <ServiceControl Id="LinkStops" Name="BreezeRDPLink" Stop="both" Wait="yes" />
             <Environment Id="BreezePath" Action="set" Name="PATH" Part="last"
                          System="yes" Value="[BREEZEDIR]" Permanent="no" />
           </Component>
@@ -54,6 +62,15 @@
         <RegistryValue Root="HKCU" Key="$(var.Settings)" Name="Desktop" Type="string" Value="1" KeyPath="yes" />
       </Component>
     </DirectoryRef>
+    <CustomAction Id="LinkGoes" FileKey="BreezeExe" ExeCommand="link uninstall"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="LinkStarts" Directory="BREEZEDIR"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; start BreezeRDPLink"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="LinkGoes" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="LinkStarts" After="InstallFiles">NOT REMOVE</Custom>
+    </InstallExecuteSequence>
     <Feature Id="Breeze" Title="BreezeRDP host and viewer" Level="1" Absent="disallow">
       <ComponentRef Id="BreezeCLI" />
       <ComponentRef Id="Licences" />

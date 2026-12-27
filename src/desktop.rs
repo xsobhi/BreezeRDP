@@ -11,13 +11,18 @@ mod window;
 use crate::{
     Profile, auth, capture, client,
     host::{self, Control, Status},
+    link::{
+        dial::State,
+        known,
+        pair::{self, Link},
+    },
     meter, monitors, pictures,
     trust::{self, Question, Store},
     vault,
     viewer::KeysGo,
 };
 use anyhow::{Context, Result, ensure};
-use book::{Choices, Computer, Start, damaged, load};
+use book::{Choices, Computer, Start, damaged, load, paired};
 use egui::{Ui, vec2};
 use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
 use egui_winit as _; // Native copy/paste for the local form.
@@ -286,6 +291,9 @@ enum Tab {
 }
 
 struct Desktop {
+    /// A pairing link somebody opened or pasted. Nothing happens before a yes.
+    offered: Option<Link>,
+    adding: Option<Receiver<Result<(String, String)>>>,
     target: Target,
     address: String,
     bind_port: String,
@@ -329,6 +337,8 @@ struct Desktop {
 impl Default for Desktop {
     fn default() -> Self {
         Self {
+            offered: None,
+            adding: None,
             target: Target::default(),
             computers: Vec::new(),
             name: String::new(),
@@ -376,6 +386,58 @@ impl Profile {
 }
 
 impl Desktop {
+    /// True: the text was a pairing link, or was meant as one.
+    fn offer(&mut self, text: &str) -> bool {
+        if !text.trim().starts_with(pair::START) {
+            return false;
+        }
+        self.target.host.clear();
+        self.name.clear();
+        self.info.clear();
+        self.error.clear();
+        match Link::read(text) {
+            Ok(link) => self.offered = Some(link),
+            Err(e) => self.error = e.to_string(),
+        }
+        true
+    }
+
+    fn add(&mut self, link: Link) {
+        let (tx, adding) = mpsc::channel();
+        thread::spawn(move || {
+            let add = || -> Result<(String, String)> {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?;
+                rt.block_on(known::add(link))
+            };
+            let _ = tx.send(add());
+        });
+        self.adding = Some(adding);
+        self.info = "Adding the computer…".into();
+    }
+
+    fn added(&mut self, host: &str, name: &str) -> Result<()> {
+        self.store_computers(|list| paired(list, host, name))?;
+        if let Some(computer) = self.computers.iter().find(|c| c.host == host) {
+            self.choose(computer.clone());
+            self.page = Page::Main;
+            self.info = format!(
+                "Added {}. Now connect with your user name and password on that computer.",
+                self.name
+            );
+        }
+        Ok(())
+    }
+
+    /// What people call this computer. A paired one has a key for an address.
+    fn called(&self, host: &str) -> String {
+        let saved = || self.computers.iter().find(|c| c.host == host);
+        let paired = known::is(host).then(saved).flatten();
+        paired.map_or(host, |c| &c.name).to_string()
+    }
+
     /// The button "Connect": ask for what is still missing first.
     fn go(&mut self) -> Result<()> {
         self.target.import()?;
@@ -491,8 +553,17 @@ impl Desktop {
         if self.name == gone.name {
             self.name.clear();
         }
-        self.store_computers(|list| list.retain(|c| c.name != gone.name))
-            .and(forgotten)
+        let stored = self.store_computers(|list| list.retain(|c| c.name != gone.name));
+        // The same computer may be saved twice.
+        let unpaired = if self.computers.iter().all(|c| c.host != gone.host) {
+            if self.target.host == gone.host && known::is(&gone.host) {
+                self.target.host.clear();
+            }
+            known::forget(&gone.host)
+        } else {
+            Ok(())
+        };
+        stored.and(forgotten).and(unpaired)
     }
 
     /// The computer used last is the first one, and in the form at the next start.
@@ -561,6 +632,7 @@ impl Desktop {
                     || line.starts_with(meter::TOLD)
                     || line.starts_with("Reconnecting ")
                     || line.starts_with("Error:")
+                    || State::ALL.iter().any(|s| s.words() == line)
                 {
                     let _ = tx.send(line.chars().take(240).collect());
                 }
@@ -659,6 +731,13 @@ impl Desktop {
     }
 
     fn poll(&mut self) {
+        if let Some(Ok(end)) = self.adding.as_ref().map(Receiver::try_recv) {
+            self.adding = None;
+            self.info.clear();
+            if let Err(e) = end.and_then(|(host, name)| self.added(&host, &name)) {
+                self.error = format!("{e:#}");
+            }
+        }
         if let Some(check) = &self.check
             && let Some(result) = match check.try_recv() {
                 Ok(result) => Some(result),
@@ -807,7 +886,7 @@ fn detach_launcher_console() {
     }
 }
 
-pub fn run() -> Result<()> {
+pub fn run(link: Option<String>) -> Result<()> {
     #[cfg(windows)]
     detach_launcher_console();
     let picture = window::picture(64)?;
@@ -832,6 +911,11 @@ pub fn run() -> Result<()> {
                 app.error = aside.map_or(String::new(), |aside| damaged(&aside));
             }
             Err(e) => app.error = format!("{e:#}"),
+        }
+        if let Some(link) = &link
+            && !app.offer(link)
+        {
+            app.error = "BreezeRDP does not know this kind of link.".into();
         }
         app
     })

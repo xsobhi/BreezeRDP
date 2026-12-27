@@ -162,6 +162,24 @@ impl Computer {
     }
 }
 
+/// Puts a newly paired computer in the list. What was saved before stays, also
+/// under the same name.
+pub fn paired(list: &mut Vec<Computer>, host: &str, name: &str) {
+    if list.iter().any(|c| c.host == host) {
+        return;
+    }
+    let names = std::iter::once(name.to_string()).chain((2..).map(|i| format!("{name} {i}")));
+    let free = |n: &String| list.iter().all(|c| c.name != *n);
+    let name = names.into_iter().find(free).unwrap_or_default();
+    list.push(Computer {
+        name,
+        host: host.into(),
+        port: 3389,
+        user: String::new(),
+        choices: Choices::default(),
+    });
+}
+
 /// The computers, and a copy of the file if a part of it could not be read:
 /// the next save writes only what was understood.
 pub fn load(path: &Path) -> Result<(Vec<Computer>, Option<PathBuf>)> {

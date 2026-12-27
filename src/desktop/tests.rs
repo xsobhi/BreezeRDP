@@ -1,5 +1,6 @@
 use super::*;
 use crate::trust::Doubt;
+use iroh_base::SecretKey;
 use egui::{Color32 as Color, Theme};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 
@@ -168,6 +169,31 @@ fn old_files_load_and_a_damaged_one_is_kept() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+#[test]
+fn a_paired_computer_replaces_nothing() {
+    let mut list = vec![Computer::parse("Desk\tdesk.example\t3389\tuser\tSlow").unwrap()];
+    for (host, name) in [("a.link", "Desk"), ("b.link", "Desk"), ("a.link", "Other")] {
+        paired(&mut list, host, name);
+    }
+    let list: Vec<_> = list.iter().map(|c| (&*c.name, &*c.host)).collect();
+    let wanted = [
+        ("Desk", "desk.example"),
+        ("Desk 2", "a.link"),
+        ("Desk 3", "b.link"),
+    ];
+    assert_eq!(list, wanted);
+}
+
+#[test]
+fn a_pairing_link_is_only_a_question() {
+    let mut app = Desktop::default();
+    assert!(!app.offer("desk.example"));
+    assert!(app.offer("breezerdp://link/AAAA"));
+    assert!(app.offered.is_none() && !app.error.is_empty());
+    assert!(app.offer(&crate::link::tests::link("Studio").text()));
+    assert!(app.offered.is_some() && app.adding.is_none() && app.error.is_empty());
+}
+
 fn views() -> Vec<(String, Desktop)> {
     let question = |doubt| Question {
         address: "desk.example:3389".into(),
@@ -233,6 +259,15 @@ fn views() -> Vec<(String, Desktop)> {
         app.question = Some(question(doubt));
         views.push((name.into(), app));
     }
+    let mut add = page(Page::Main);
+    add.offered = Some(crate::link::tests::link("Studio"));
+    views.push(("add".into(), add));
+    let mut far = page(Page::Main);
+    let host = SecretKey::from_bytes(&[1; 32]).public().to_z32() + ".link";
+    paired(&mut far.computers, &host, "Studio");
+    let studio = far.computers.iter().find(|c| c.host == host).unwrap();
+    far.choose(studio.clone());
+    views.push(("far".into(), far));
     let mut waiting = page(Page::Main);
     waiting.info = "Checking the computer…".into();
     waiting.check = Some(mpsc::channel().1);
