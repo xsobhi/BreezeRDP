@@ -149,6 +149,8 @@ The `slow` desktop starts at 1024×768. Other profiles start at 1600×900. To su
 | `balanced` (default) | 1600 px | 25 fps | 8 Mbit/s |
 | `native` | 4096 px | 45 fps | 50 Mbit/s |
 
+On a Mac, `balanced` starts the same way. Once the line has carried 3 Mbit/s for a few seconds, the viewer gets the size it asked for, up to the full size of the screen, at up to 60 fps. If the line falls below 1 Mbit/s, it goes back.
+
 Start with `slow` on a weak connection. Move up to `balanced` for clearer small text. The viewer's own `--profile` changes the resolution it requests from hosts that honor client sizing. The host sets the maximum shared size.
 
 On the slow profile, pacing starts at 448 kbit/s until the first usable estimate. For a known link, set the host's starting target and ceiling with `--max-kbps` (128 to 50000, bounded by the profile). For example, `breezerdp host --profile slow --max-kbps 300` starts a loopback host suitable for a private tunnel. The target covers screen updates. Short bursts and setup traffic can exceed it.

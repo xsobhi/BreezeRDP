@@ -50,7 +50,9 @@ impl Control {
         }
     }
 }
-use ironrdp_server::{Credentials, RdpServer, RdpServerInputHandler};
+use ironrdp_server::{
+    ConnectionHandler, ConnectionInfo, Credentials, RdpServer, RdpServerInputHandler,
+};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -162,6 +164,16 @@ impl AsyncWrite for Meter {
     }
 }
 
+/// Remembers how large the client's screen is.
+struct Greeter(crate::layout::Layout);
+
+impl ConnectionHandler for Greeter {
+    fn on_connection_info(&mut self, info: &ConnectionInfo) {
+        let size = info.client_desktop_size;
+        self.0.greet(size.width, size.height);
+    }
+}
+
 pub async fn connection(
     stream: TcpStream,
     identity: &auth::Identity,
@@ -190,6 +202,7 @@ pub async fn connection(
     let bytes = display.bytes.clone();
     let metrics = display.metrics.clone();
     let graphics = Box::new(display.graphics.clone());
+    let greeter = Greeter(display.layout.clone());
     let socket = Meter(stream, display.bytes.clone());
     let server = RdpServer::builder().with_addr(addr);
     #[cfg(target_os = "macos")]
@@ -211,7 +224,8 @@ pub async fn connection(
     let server = server
         .with_input_handler(input)
         .with_display_handler(display)
-        .with_gfx_factory(Some(graphics));
+        .with_gfx_factory(Some(graphics))
+        .with_connection_handler(Some(Box::new(greeter)));
     // Bound after the sign-in. If that fails, everything stays on TCP.
     #[cfg(target_os = "macos")]
     let server = if udp {
@@ -379,7 +393,14 @@ impl Offer {
             },
             _ => capture::dimensions(self.profile)?,
         };
-        let layout = crate::layout::Layout::new(size);
+        let layout = match &source {
+            #[cfg(target_os = "macos")]
+            Source::Desktop if self.profile == Profile::Balanced => {
+                let full = capture::dimensions(Profile::Native)?;
+                crate::layout::Layout::growing(size, full)
+            }
+            _ => crate::layout::Layout::new(size),
+        };
         let input = Controller::new(self.control, layout.clone())?;
         let display = Display {
             layout,
