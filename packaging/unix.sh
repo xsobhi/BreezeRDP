@@ -11,15 +11,17 @@ work=$(mktemp -d)
 case "$(uname -s)" in
   Darwin)
     app="$work/root/Applications/BreezeRDP.app/Contents"
-    mkdir -p "$work/root/usr/local/bin" "$app/MacOS"
+    mkdir -p "$work/root/usr/local/bin" "$app/MacOS" "$app/Resources"
     install -m 755 "$binary" "$app/MacOS/breezerdp"
     ln -s /Applications/BreezeRDP.app/Contents/MacOS/breezerdp "$work/root/usr/local/bin/breezerdp"
+    sips -z 512 512 -s format icns "$src/icon.png" --out "$app/Resources/BreezeRDP.icns"
     cat > "$app/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>breezerdp</string>
+  <key>CFBundleIconFile</key><string>BreezeRDP</string>
   <key>CFBundleName</key><string>BreezeRDP</string>
   <key>CFBundleIdentifier</key><string>com.github.xsobhi.breezerdp</string>
   <key>CFBundlePackageType</key><string>APPL</string>
