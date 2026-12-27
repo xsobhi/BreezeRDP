@@ -97,7 +97,7 @@
     <string name="speed">Receiving</string>
     <string name="kbits">%1$d kbit/s</string>
     <string name="mbits">%1$.1f Mbit/s</string>
-    <string name="way">Way</string>
+    <string name="way">Protocol</string>
     <string name="video">Video</string>
     <string name="off">Off</string>
     <string name="disconnect">Disconnect</string>
