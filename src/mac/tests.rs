@@ -96,7 +96,9 @@ async fn visit_at(guard: Arc<super::user::Guard>, password: &str) -> Result<()> 
         // The other tests make smaller ones.
         let made = || {
             let all = film::MADE.lock().unwrap();
-            all.iter().filter(|(w, h)| w * h >= 512 * 384).count()
+            all.iter()
+                .filter(|(kind, w, h)| *kind == film::Kind::Hevc && w * h >= 512 * 384)
+                .count()
         };
         let before = made();
         let pages: Vec<_> = (0..30).map(page).collect();

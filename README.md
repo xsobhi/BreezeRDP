@@ -73,7 +73,7 @@ On a Mac, sign-in uses the name and password of the Mac user who runs BreezeRDP.
 - **Ctrl** works as **⌘**, and so does the Windows key, so Ctrl+C copies. The Mac's own Control is the right Ctrl, or Ctrl together with the Windows key, for example to stop a program in Terminal. Ctrl with ←, →, Backspace or Delete goes by words, Ctrl+Y is redo, Ctrl+Tab the next tab and Alt+Tab the next program. Text from phones arrives as typed, in any language, whatever layout the Mac has.
 - Untick **Sign in as … with this Mac's password**, or leave out `--system-password`, for a temporary password and an invitation as on other systems.
 - Somebody has to be signed in to the Mac. If its screen sleeps or is locked, signing in wakes and unlocks it, with the password you sent. The display stays on while somebody is connected, and the Mac locks by itself again as usual afterwards. Sharing ends with the window and does not start by itself.
-- Video is made and shown by the media engine of the Mac (VideoToolbox, H.264).
+- Video is made and shown by the media engine of the Mac (VideoToolbox). A BreezeRDP viewer on a Mac gets it as HEVC, which needs about 40 percent less data for the same picture than H.264 (measured on an M4). Everybody else gets H.264: how Microsoft's apps want HEVC is not published.
 - Builds without an Apple certificate count as a new program after each update, so macOS asks for the permissions again.
 
 ## Windows connections

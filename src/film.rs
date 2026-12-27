@@ -9,6 +9,14 @@ mod maker;
 pub use maker::MADE;
 pub use maker::{Film, available};
 
+/// The ways to make video. Only BreezeRDP itself takes HEVC.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    H264,
+    Hevc,
+}
+
 /// What H.264 can have.
 pub fn size(width: usize, height: usize) -> (usize, usize) {
     (width.next_multiple_of(16), height.next_multiple_of(16))

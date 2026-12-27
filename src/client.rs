@@ -138,6 +138,14 @@ pub fn h264() -> Option<Box<dyn H264Decoder>> {
     None
 }
 
+/// The decoder shows HEVC too, for a host of BreezeRDP.
+fn hevc() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::mac::decode::hevc();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 /// The decoder, once it has turned a small known picture (64x64, red above blue)
 /// into the right colors. Some Windows editions have none, or one that only starts.
 pub fn tested_h264() -> Option<Box<dyn H264Decoder>> {
@@ -191,7 +199,7 @@ fn channels(
     let (painter, inlet): (_, Inlet) = Painter::new(graphics, pace);
     let channels = ironrdp_dvc::DrdynvcClient::new()
         .with_dynamic_channel(display)
-        .with_dynamic_channel(inlet);
+        .with_dynamic_channel(inlet.with_hevc(avc && hevc()));
     (channels, painter)
 }
 

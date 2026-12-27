@@ -1,5 +1,5 @@
 //! H.264 made by the video chip of the Mac.
-use super::{bits, size};
+use super::{Kind, bits, size};
 use crate::mac::toolbox::*;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -31,7 +31,7 @@ pub fn available() -> bool {
 
 /// The size of each picture that became video, for tests.
 #[cfg(test)]
-pub static MADE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+pub static MADE: Mutex<Vec<(Kind, usize, usize)>> = Mutex::new(Vec::new());
 
 /// What came out of the last picture.
 #[derive(Default)]
@@ -40,8 +40,18 @@ struct Made {
     sample: Option<Owned>,
 }
 
+/// HEVC looks the same with about 40 percent less. Where the line is the limit
+/// it uses all of it and looks better.
+fn rate(kind: Kind, speed: f64, pixels: usize) -> i32 {
+    match kind {
+        Kind::H264 => bits(speed, pixels),
+        Kind::Hevc => bits(speed, pixels).min(bits(f64::MAX, pixels) / 5 * 3),
+    }
+}
+
 /// One stream of pictures of one size.
 pub struct Film {
+    kind: Kind,
     session: Owned,
     /// Written by `take`. A box, because the session knows its place.
     made: Box<Mutex<Made>>,
@@ -65,6 +75,10 @@ extern "C" fn take(with: *mut c_void, _: *mut c_void, status: i32, _: u32, sampl
 impl Film {
     /// Sizes are rounded up to 16 by `size`. `speed` is in bytes per second.
     pub fn new(width: usize, height: usize, speed: f64) -> Result<Self> {
+        Self::of(Kind::H264, width, height, speed)
+    }
+
+    pub fn of(kind: Kind, width: usize, height: usize, speed: f64) -> Result<Self> {
         let (width, height) = size(width, height);
         let (format, wide, high) = (
             number(FULL as i32),
@@ -89,7 +103,10 @@ impl Film {
                 null(),
                 width as i32,
                 height as i32,
-                H264,
+                match kind {
+                    Kind::H264 => H264,
+                    Kind::Hevc => HEVC,
+                },
                 null(),
                 source.get(),
                 null(),
@@ -100,11 +117,12 @@ impl Film {
         };
         ensure!(done == 0, "VideoToolbox refuses {width} x {height}: {done}");
         let film = Self {
+            kind,
             session: Owned::new(session).context("VideoToolbox gave no session")?,
             made,
             width,
             height,
-            bitrate: bits(speed, width * height),
+            bitrate: rate(kind, speed, width * height),
             time: None,
         };
         // SAFETY: constants of the system.
@@ -116,7 +134,10 @@ impl Film {
             )?;
             film.set(
                 kVTCompressionPropertyKey_ProfileLevel,
-                kVTProfileLevel_H264_ConstrainedHigh_AutoLevel,
+                match kind {
+                    Kind::H264 => kVTProfileLevel_H264_ConstrainedHigh_AutoLevel,
+                    Kind::Hevc => kVTProfileLevel_HEVC_Main_AutoLevel,
+                },
             )?;
             film.set(
                 kVTCompressionPropertyKey_AverageBitRate,
@@ -174,7 +195,7 @@ impl Film {
         speed: f64,
         time: i64,
     ) -> Result<Vec<u8>> {
-        let bitrate = bits(speed, self.width * self.height);
+        let bitrate = rate(self.kind, speed, self.width * self.height);
         if (bitrate - self.bitrate).abs() * 5 > self.bitrate {
             self.bitrate = bitrate;
             // SAFETY: a constant of the system.
@@ -212,8 +233,12 @@ impl Film {
         let made = std::mem::take(&mut *self.made.lock().unwrap());
         ensure!(made.status == 0, "VideoToolbox failed: {}", made.status);
         #[cfg(test)]
-        MADE.lock().unwrap().push((self.width, self.height));
-        made.sample.as_ref().map_or(Ok(Vec::new()), stream)
+        MADE.lock()
+            .unwrap()
+            .push((self.kind, self.width, self.height));
+        made.sample
+            .as_ref()
+            .map_or(Ok(Vec::new()), |s| stream(self.kind, s))
     }
 
     fn picture<'a>(&self, rows: impl Iterator<Item = &'a [u32]>) -> Result<Owned> {
@@ -302,7 +327,7 @@ fn convert<'a>(
 }
 
 /// With start codes, and the settings of the stream in front of a whole picture.
-fn stream(sample: &Owned) -> Result<Vec<u8>> {
+fn stream(kind: Kind, sample: &Owned) -> Result<Vec<u8>> {
     const START: [u8; 4] = [0, 0, 0, 1];
     // SAFETY: what the sample owns lives as long as it, and sizes are those the
     // system gives.
@@ -314,7 +339,10 @@ fn stream(sample: &Owned) -> Result<Vec<u8>> {
         ensure!(done == 0, "The video cannot be read: {done}");
         let format = CMSampleBufferGetFormatDescription(sample.get());
         let (mut count, mut header) = (0, 0);
-        let set = CMVideoFormatDescriptionGetH264ParameterSetAtIndex;
+        let set = match kind {
+            Kind::H264 => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+            Kind::Hevc => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
+        };
         let done = set(format, 0, null_mut(), null_mut(), &mut count, &mut header);
         ensure!(done == 0 && header == 4, "An unknown kind of video");
         let mut out = Vec::with_capacity(units.len() + 128);
@@ -325,9 +353,17 @@ fn stream(sample: &Owned) -> Result<Vec<u8>> {
             let len = u32::from_be_bytes(*len) as usize;
             let unit = more.get(..len).context("A cut video picture")?;
             rest = &more[len..];
-            whole |= unit.first().is_some_and(|k| k & 31 == 5);
+            let first = unit.first().copied().unwrap_or_default();
+            let (key, note) = match kind {
+                Kind::H264 => (first & 31 == 5, first & 31 == 6),
+                Kind::Hevc => {
+                    let unit = first >> 1 & 63;
+                    ((16..24).contains(&unit), unit == 39 || unit == 40)
+                }
+            };
+            whole |= key;
             // Notes of the encoder to itself.
-            if unit.first().is_some_and(|k| k & 31 != 6) {
+            if !unit.is_empty() && !note {
                 body.extend(START);
                 body.extend(unit);
             }
@@ -396,6 +432,87 @@ mod tests {
         assert_eq!(kinds(&frame(0))[..3], [7, 8, 5]);
         for n in 1..30 {
             assert!(kinds(&frame(n)).iter().all(|k| *k == 1));
+        }
+    }
+
+    #[test]
+    fn hevc_goes_there_and_back() {
+        let (w, h) = (320, 192);
+        let mut film = Film::of(Kind::Hevc, w, h, 1e6).unwrap();
+        let mut decoder = Decoder::new();
+        for n in 0..12 {
+            let pixels = scene(w, h, n);
+            let data = film.encode(pixels.chunks(w), 1e6, n as i64 * 33).unwrap();
+            let whole = data.starts_with(&[0, 0, 0, 1, 0x40, 1]);
+            assert_eq!(whole, n == 0, "settings only in front of a whole picture");
+            let shown = decoder.decode(&data).unwrap();
+            assert!(likeness(&pixels, shown.data()) > 32., "picture {n}");
+        }
+        // The same decoder takes H.264 again.
+        let mut film = Film::new(w, h, 1e6).unwrap();
+        let pixels = scene(w, h, 0);
+        let data = film.encode(pixels.chunks(w), 1e6, 0).unwrap();
+        let shown = decoder.decode(&data).unwrap();
+        assert!(likeness(&pixels, shown.data()) > 32.);
+    }
+
+    /// PSNR in decibels.
+    fn likeness(pixels: &[u32], shown: &[u8]) -> f64 {
+        let sum: u64 = pixels
+            .iter()
+            .zip(shown.as_chunks::<4>().0)
+            .flat_map(|(p, s)| [(p >> 16, s[0]), (p >> 8, s[1]), (*p, s[2])])
+            .map(|(p, s)| u64::from((p as u8).abs_diff(s)).pow(2))
+            .sum();
+        10. * (65025. * pixels.len() as f64 * 3. / sum.max(1) as f64).log10()
+    }
+
+    /// BREEZERDP_PICTURE is a large picture, over which a window moves.
+    #[test]
+    #[ignore = "a measurement"]
+    fn hevc_against_h264() {
+        let path = std::env::var("BREEZERDP_PICTURE").unwrap();
+        let picture = xcap::image::open(path).unwrap().to_rgb8();
+        let (w, h) = (1280, 720);
+        let cut = |n: usize| -> Vec<u32> {
+            let (x0, y0) = (n * 13, n * 11);
+            let at = |i: usize| {
+                picture
+                    .get_pixel((x0 + i % w) as u32, (y0 + i / w) as u32)
+                    .0
+            };
+            (0..w * h)
+                .map(|i| u32::from_be_bytes([255, at(i)[0], at(i)[1], at(i)[2]]))
+                .collect()
+        };
+        let frames: Vec<_> = (0..60).map(cut).collect();
+        for kind in [Kind::H264, Kind::Hevc] {
+            for target in [150_000., 300_000., 600_000., 1.5e6, 4e6] {
+                // `bits` gives video 60 percent of the line.
+                let speed = target / 8. / 0.6;
+                let mut film = Film::of(kind, w, h, speed).unwrap();
+                let mut decoder = Decoder::new();
+                let (mut bytes, mut like, mut took) = (0, 0., std::time::Duration::ZERO);
+                for (n, pixels) in frames.iter().enumerate() {
+                    let start = Instant::now();
+                    let data = film
+                        .encode(pixels.chunks(w), speed, (n * 1000 / 30) as i64)
+                        .unwrap();
+                    took += start.elapsed();
+                    bytes += data.len();
+                    if !data.is_empty() {
+                        let shown = decoder.decode(&data).unwrap();
+                        like += likeness(pixels, shown.data());
+                    }
+                }
+                println!(
+                    "{kind:?} asked {:.2} Mbit/s, came {:.2}, {:.2} dB, {:.1} ms a picture",
+                    target / 1e6,
+                    bytes as f64 * 8. / 2. / 1e6,
+                    like / frames.len() as f64,
+                    took.as_secs_f64() * 1000. / frames.len() as f64
+                );
+            }
         }
     }
 

@@ -31,6 +31,7 @@ pub struct Callback {
 }
 
 pub const H264: u32 = u32::from_be_bytes(*b"avc1");
+pub const HEVC: u32 = u32::from_be_bytes(*b"hvc1");
 /// Brightness, then both colours in one plane: 0 to 255, or 16 to 235.
 pub const FULL: u32 = u32::from_be_bytes(*b"420f");
 pub const VIDEO: u32 = u32::from_be_bytes(*b"420v");
@@ -118,6 +119,23 @@ unsafe extern "C" {
         count: *mut usize,
         header: *mut i32,
     ) -> i32;
+    pub fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+        it: Ref,
+        index: usize,
+        at: *mut *const u8,
+        len: *mut usize,
+        count: *mut usize,
+        header: *mut i32,
+    ) -> i32;
+    pub fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        space: Ref,
+        count: usize,
+        sets: *const *const u8,
+        sizes: *const usize,
+        header: i32,
+        extensions: Ref,
+        out: *mut Ref,
+    ) -> i32;
     pub fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
         space: Ref,
         count: usize,
@@ -142,6 +160,7 @@ unsafe extern "C" {
     pub static kVTCompressionPropertyKey_YCbCrMatrix: Ref;
     pub static kVTDecompressionPropertyKey_RealTime: Ref;
     pub static kVTProfileLevel_H264_ConstrainedHigh_AutoLevel: Ref;
+    pub static kVTProfileLevel_HEVC_Main_AutoLevel: Ref;
     pub fn VTSessionSetProperty(session: Ref, key: Ref, value: Ref) -> i32;
     #[cfg(test)]
     pub static kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: Ref;
@@ -188,6 +207,7 @@ unsafe extern "C" {
         info: *mut u32,
     ) -> i32;
     pub fn VTDecompressionSessionInvalidate(session: Ref);
+    pub fn VTIsHardwareDecodeSupported(codec: u32) -> u8;
 }
 
 /// Something of the system that is given back when this goes.

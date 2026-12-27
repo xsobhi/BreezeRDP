@@ -7,7 +7,7 @@ use ironrdp_dvc::{
 };
 use ironrdp_egfx::{
     client::GraphicsPipelineClient,
-    pdu::{GfxPdu, QueueDepth},
+    pdu::{CapabilityVersion, GfxPdu, QueueDepth, RawCapabilitySet},
 };
 use ironrdp_pdu::PduResult;
 use ironrdp_session::{CompositedGraphics, composite_graphics_pipeline, image::DecodedImage};
@@ -22,18 +22,28 @@ use tokio::{
 /// no acknowledgement for a picture that still waits here.
 const MOST: usize = 64 << 20;
 
+/// How our viewer tells our host that it takes HEVC as well: a capability set
+/// "BR" 1 behind the counted ones, where Microsoft's clients have such too and
+/// other servers do not look. The video then comes where H.264 would.
+pub const HEVC: u32 = 0x4252_0001;
+
 enum Job {
-    Start,
+    /// Whether HEVC is offered.
+    Start(bool),
     Data(Vec<u8>),
     Close,
 }
 
 /// Stands for the graphics channel in the session and only passes on what comes.
-pub struct Inlet(UnboundedSender<(u32, Job)>);
+pub struct Inlet(UnboundedSender<(u32, Job)>, bool);
 
 ironrdp_core::impl_as_any!(Inlet);
 
 impl Inlet {
+    /// Tell a host of BreezeRDP that HEVC can be shown here.
+    pub fn with_hevc(self, yes: bool) -> Self {
+        Self(self.0, yes)
+    }
     fn put(&self, id: u32, job: Job) {
         // Without a painter the session is over.
         let _ = self.0.send((id, job));
@@ -45,7 +55,7 @@ impl DvcProcessor for Inlet {
         ironrdp_egfx::CHANNEL_NAME
     }
     fn start(&mut self, id: u32) -> PduResult<Vec<DvcMessage>> {
-        self.put(id, Job::Start);
+        self.put(id, Job::Start(self.1));
         Ok(Vec::new())
     }
     fn process(&mut self, id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
@@ -100,7 +110,7 @@ impl Painter {
             held: VecDeque::new(),
             last: Instant::now(),
         };
-        (painter, Inlet(put))
+        (painter, Inlet(put, false))
     }
 
     fn collect(&mut self) {
@@ -197,9 +207,28 @@ fn tell_depth(answer: &mut DvcMessage, waiting: usize) -> Result<bool> {
     Ok(false)
 }
 
+/// Put HEVC into the offer.
+fn offer(answers: Vec<DvcMessage>) -> Vec<DvcMessage> {
+    let more = |answer: DvcMessage| -> DvcMessage {
+        let Ok(bytes) = ironrdp_core::encode_vec(&*answer) else {
+            return answer;
+        };
+        let Ok(GfxPdu::CapabilitiesAdvertise(mut offer)) = ironrdp_core::decode(&bytes) else {
+            return answer;
+        };
+        offer.1.push(RawCapabilitySet {
+            version: CapabilityVersion(HEVC),
+            data: Vec::new(),
+        });
+        Box::new(GfxPdu::CapabilitiesAdvertise(offer))
+    };
+    answers.into_iter().map(more).collect()
+}
+
 fn work(mut graphics: Box<GraphicsPipelineClient>, id: u32, job: Job) -> Done {
     let answers = match job {
-        Job::Start => graphics.start(id),
+        Job::Start(false) => graphics.start(id),
+        Job::Start(true) => graphics.start(id).map(offer),
         Job::Data(data) => graphics.process(id, &data),
         Job::Close => {
             graphics.close(id);

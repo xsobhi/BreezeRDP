@@ -101,6 +101,8 @@ struct Link {
     news: Mutex<News>,
     /// What the client offered and what was chosen, for the log.
     offered: Mutex<String>,
+    /// A viewer of BreezeRDP that shows HEVC.
+    hevc: AtomicBool,
 }
 
 struct Handler(Arc<Link>);
@@ -120,7 +122,10 @@ fn version(number: u32) -> String {
 impl GraphicsPipelineHandler for Handler {
     fn capabilities_advertise(&mut self, offer: &CapabilitiesAdvertisePdu) {
         let versions: Vec<String> = offer.0.iter().map(|c| version(c.version.0)).collect();
-        *self.0.offered.lock().unwrap() = format!("offered {}", versions.join(" "));
+        let hevc = offer.1.iter().any(|c| c.version.0 == crate::paint::HEVC);
+        self.0.hevc.store(hevc, Ordering::Release);
+        let more = if hevc { " and HEVC" } else { "" };
+        *self.0.offered.lock().unwrap() = format!("offered {}{more}", versions.join(" "));
     }
     fn on_ready(&mut self, chosen: &CapabilitySet) {
         *self.0.offered.lock().unwrap() += &format!(", using {}", version(chosen.version().0));
@@ -1062,6 +1067,15 @@ impl Work {
                 id = s.create_surface(width as u16, height as u16);
                 None
             })?;
+            #[cfg(target_os = "macos")]
+            let film = if self.link.hevc.load(Ordering::Acquire) {
+                // A chip without HEVC has H.264.
+                Film::of(crate::film::Kind::Hevc, area.w, area.h, speed)
+                    .or_else(|_| Film::new(area.w, area.h, speed))?
+            } else {
+                Film::new(area.w, area.h, speed)?
+            };
+            #[cfg(not(target_os = "macos"))]
             let film = Film::new(area.w, area.h, speed)?;
             self.film = Some((film, area, id.context(CLOSED)?));
         }

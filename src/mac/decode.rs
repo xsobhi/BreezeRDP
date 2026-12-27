@@ -1,4 +1,4 @@
-//! H.264 shown with the video chip of the Mac.
+//! H.264 and HEVC shown with the video chip of the Mac.
 use super::toolbox::*;
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 use std::{
@@ -48,6 +48,9 @@ extern "C" fn take(
 
 #[derive(Default)]
 pub struct Decoder {
+    /// HEVC, which has one more kind of settings, in front of the others.
+    hevc: bool,
+    video: Vec<u8>,
     /// The settings of the stream as they came last: one, and one or more for
     /// its pictures.
     stream: Vec<u8>,
@@ -123,19 +126,23 @@ impl Decoder {
             return Err(DecoderError::msg("a picture before the settings"));
         }
         let mut format = null();
-        let sets = || std::iter::once(&self.stream).chain(&self.pictures);
+        let video = self.hevc.then_some(&self.video);
+        let sets = || {
+            let stream = std::iter::once(&self.stream);
+            video.into_iter().chain(stream).chain(&self.pictures)
+        };
         let at: Vec<_> = sets().map(|s| s.as_ptr()).collect();
         let sizes: Vec<_> = sets().map(Vec::len).collect();
         // SAFETY: the sets with their sizes, copied by the call.
         let done = unsafe {
-            CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                null(),
-                at.len(),
-                at.as_ptr(),
-                sizes.as_ptr(),
-                4,
-                &mut format,
-            )
+            let (count, at, sizes) = (at.len(), at.as_ptr(), sizes.as_ptr());
+            if self.hevc {
+                let make = CMVideoFormatDescriptionCreateFromHEVCParameterSets;
+                make(null(), count, at, sizes, 4, null(), &mut format)
+            } else {
+                let make = CMVideoFormatDescriptionCreateFromH264ParameterSets;
+                make(null(), count, at, sizes, 4, &mut format)
+            }
         };
         check("unusable settings", done)?;
         let format = Owned::new(format).ok_or_else(|| DecoderError::msg("no format"))?;
@@ -284,6 +291,12 @@ impl Session {
     }
 }
 
+/// Whether the chip shows HEVC too.
+pub fn hevc() -> bool {
+    // SAFETY: a question.
+    unsafe { VTIsHardwareDecodeSupported(HEVC) != 0 }
+}
+
 impl H264Decoder for Decoder {
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
         Ok(self.decode_yuv420(data)?.to_rgba())
@@ -291,15 +304,40 @@ impl H264Decoder for Decoder {
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
         let mut parts = Vec::with_capacity(data.len() + 16);
-        for unit in units(data) {
-            match unit[0] & 31 {
+        let units = units(data);
+        // The settings for the whole video come first, and only HEVC has them.
+        if let Some(video) = units.iter().find(|u| u.starts_with(&[0x40, 1])) {
+            if !self.hevc || self.video != *video {
+                *self = Self {
+                    hevc: true,
+                    video: video.to_vec(),
+                    session: self.session.take(),
+                    ..Self::default()
+                };
+            }
+        } else if self.hevc && units.iter().any(|u| u[0] & 0x9f == 7) {
+            *self = Self::default();
+        }
+        for unit in units {
+            // As H.264 numbers them.
+            let kind = match unit[0] >> 1 & 63 {
+                _ if !self.hevc => unit[0] & 31,
+                33 => 7,
+                34 => 8,
+                0..32 => 1,
+                _ => 0,
+            };
+            match kind {
                 7 if self.stream != unit => {
                     (self.stream, self.fresh) = (unit.to_vec(), true);
                     self.pictures.clear();
                 }
                 8 if !self.pictures.iter().any(|p| p == unit) => {
-                    let number = number_of(unit);
-                    self.pictures.retain(|p| number_of(p) != number);
+                    // The number comes after a header of one byte, or of two.
+                    let header = usize::from(self.hevc);
+                    let number = number_of(&unit[header.min(unit.len())..]);
+                    self.pictures
+                        .retain(|p| number_of(&p[header.min(p.len())..]) != number);
                     self.pictures.push(unit.to_vec());
                     self.fresh = true;
                 }
