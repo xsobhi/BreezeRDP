@@ -231,6 +231,18 @@ Files on the clipboard work in the Windows viewer only. Microphone, printer and 
 
 [BreezeRDP uses IronRDP](https://github.com/Devolutions/IronRDP) for RDP protocol handling, [XCap](https://github.com/nashaofu/xcap) for screen capture, [Enigo](https://github.com/enigo-rs/enigo) for local input [egui](https://github.com/emilk/egui) with a software renderer for the launcher and [minifb](https://github.com/emoon/rust_minifb) for the viewer. Cargo.lock records the dependency versions. The repository contains no Microsoft binaries or extracted implementation code.
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). This applies to the Windows releases that say so in their notes; earlier ones are unsigned.
+
+- Only the program and the installer of this project are signed, built from this repository by its [workflow](.github/workflows/desktop.yml) on GitHub's machines.
+- Committers and reviewers: [xsobhi](https://github.com/xsobhi). Changes from others are reviewed before they are merged.
+- Approvers: [xsobhi](https://github.com/xsobhi). Each release is approved by hand.
+
+**Privacy.** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. It connects to the computers you choose, to the meeting server you set up yourself for Link, and to GitHub when you press **Check for updates**. There is no telemetry.
+
+**Removing it.** Windows: **Settings**, **Apps**, **Installed apps**, BreezeRDP, **Uninstall**. If Link is on, its service goes with it. What stays is listed under [Getting a build](#getting-a-build). macOS: delete `/Applications/BreezeRDP.app` and `/usr/local/bin/breezerdp`. Ubuntu: `sudo apt remove breezerdp`.
+
 ## License
 
 BreezeRDP is open source under the [MIT License](LICENSE).
