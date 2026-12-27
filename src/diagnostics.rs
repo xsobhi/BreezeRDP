@@ -57,7 +57,7 @@ async fn run() -> Result<()> {
         host::connection(
             tcp,
             &identity,
-            password,
+            password.into(),
             Controller::new(false, display.layout.clone())?,
             display,
             &host::Control::default(),

@@ -64,9 +64,13 @@ async fn port_of(port: u16) -> Result<(Reader, Writer)> {
     // Little may stand in between, because what a person types waits behind it.
     socket.set_recv_buffer_size(4 * 1024)?;
     // Loopback has pieces of 64 kB, and Linux gives the sender room for many.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     socket2::SockRef::from(&socket).set_tcp_mss(1400)?;
     let stream = socket.connect((Ipv4Addr::LOCALHOST, port).into()).await?;
+    // macOS only makes them smaller, so there have to be some first. With large
+    // ones it works as well, a little less smoothly.
+    #[cfg(target_os = "macos")]
+    let _ = socket2::SockRef::from(&stream).set_tcp_mss(1400);
     stream.set_nodelay(true)?;
     let (r, w) = stream.into_split();
     Ok((Box::new(r), Box::new(w)))

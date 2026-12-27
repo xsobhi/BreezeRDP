@@ -78,6 +78,58 @@ pub fn local_address(ip: IpAddr) -> bool {
     }
 }
 
+/// Who may come in.
+#[derive(Clone)]
+pub enum SignIn {
+    /// "breeze" with a password for this time only.
+    Password(Zeroizing<String>),
+    /// The user of this Mac.
+    #[cfg(target_os = "macos")]
+    Account(Arc<crate::mac::user::Guard>),
+}
+
+impl From<String> for SignIn {
+    fn from(password: String) -> Self {
+        Self::Password(password.into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SignIn {
+    pub fn account() -> Result<Self> {
+        Ok(Self::Account(Arc::new(crate::mac::user::Guard::new()?)))
+    }
+}
+
+/// Clients accept the certificate once, so it has to stay the same.
+#[cfg(target_os = "macos")]
+fn kept(folder: &std::path::Path) -> Result<auth::Identity> {
+    use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+    let (cert, key) = (folder.join("certificate.der"), folder.join("key.der"));
+    if !cert.exists() || !key.exists() {
+        let (c, k) = auth::certificate()?;
+        fs::create_dir_all(folder)?;
+        for (path, bytes) in [(&key, k), (&cert, c)] {
+            let _ = fs::remove_file(path);
+            let mut new = fs::OpenOptions::new();
+            let mut file = new.write(true).create_new(true).mode(0o600).open(path)?;
+            file.write_all(&bytes)?;
+        }
+    }
+    auth::kept_identity(fs::read(cert)?, fs::read(key)?)
+}
+
+/// Notice a line that is gone within a minute, also when idle. Until then
+/// nobody else gets in.
+#[cfg(unix)]
+fn watch(stream: &TcpStream) -> io::Result<()> {
+    let often = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(20))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(4);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&often)
+}
+
 struct Meter(TcpStream, Arc<AtomicU64>);
 impl AsyncRead for Meter {
     fn poll_read(
@@ -111,7 +163,7 @@ impl AsyncWrite for Meter {
 pub async fn connection(
     stream: TcpStream,
     identity: &auth::Identity,
-    password: String,
+    sign_in: SignIn,
     input: impl RdpServerInputHandler + 'static,
     display: Display,
     control: &Control,
@@ -119,23 +171,42 @@ pub async fn connection(
     let peer = stream.peer_addr()?;
     let addr = stream.local_addr()?;
     stream.set_nodelay(true)?;
+    #[cfg(unix)]
+    watch(&stream)?;
+    #[cfg(target_os = "macos")]
+    let line = {
+        use std::os::fd::AsFd;
+        let account = matches!(sign_in, SignIn::Account(_));
+        account.then(|| stream.as_fd().try_clone_to_owned())
+    };
     let started = display.started.clone();
     let bytes = display.bytes.clone();
     let metrics = display.metrics.clone();
     let graphics = Box::new(display.graphics.clone());
     let socket = Meter(stream, display.bytes.clone());
-    let mut server = RdpServer::builder()
-        .with_addr(addr)
-        .with_hybrid(identity.tls.clone(), identity.key.clone())
+    let server = RdpServer::builder().with_addr(addr);
+    let server = match sign_in {
+        SignIn::Password(_) => server.with_hybrid(identity.tls.clone(), identity.key.clone()),
+        #[cfg(target_os = "macos")]
+        SignIn::Account(_) => server.with_tls(identity.tls.clone()),
+    };
+    let mut server = server
         .with_input_handler(input)
         .with_display_handler(display)
         .with_gfx_factory(Some(graphics))
         .build();
-    server.set_credentials(Some(Credentials {
-        username: "breeze".to_string(),
-        password,
-        domain: None,
-    }));
+    match sign_in {
+        SignIn::Password(password) => server.set_credentials(Some(Credentials {
+            username: "breeze".to_string(),
+            password: password.to_string(),
+            domain: None,
+        })),
+        #[cfg(target_os = "macos")]
+        SignIn::Account(guard) => {
+            let entry = crate::mac::user::Entry::new(guard, peer.ip());
+            server.set_credential_validator(Some(Arc::new(entry)));
+        }
+    }
     server.set_connection_local_addr(Some(addr));
     server.enable_autodetect();
     let probes = server.event_sender().clone();
@@ -143,8 +214,19 @@ pub async fn connection(
     tokio::select! {
         biased;
         _=control.cancelled()=>return Ok(()),
-        result=&mut session=>result?,
+        result=&mut session=>{
+            // Closing with something unread would throw away the refusal before
+            // the client sees it.
+            #[cfg(target_os = "macos")]
+            if result.is_err() && let Some(Ok(line)) = line {
+                drop(session);
+                let _ = tokio::time::timeout(Duration::from_millis(750), last_words(line.into())).await;
+            }
+            result?
+        }
         _=started.notified()=>{
+            #[cfg(target_os = "macos")]
+            let _awake = crate::mac::Awake::new();
             control.send(Status::Connected(peer));
             let mut last=std::time::Instant::now();
             let mut count=bytes.load(Ordering::Relaxed);
@@ -181,10 +263,19 @@ pub async fn connection(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+async fn last_words(line: std::net::TcpStream) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut line = TcpStream::from_std(line)?;
+    line.shutdown().await?;
+    while line.read(&mut [0; 4096]).await? > 0 {}
+    Ok(())
+}
+
 pub async fn serve(
     bind: SocketAddr,
     profile: Profile,
-    password: String,
+    sign_in: SignIn,
     control: bool,
     max_kbps: Option<u32>,
     lifecycle: Control,
@@ -193,13 +284,28 @@ pub async fn serve(
         local_address(bind.ip()),
         "Choose a private LAN, VPN or loopback address."
     );
-    ensure!(
-        password.chars().count() >= 12,
-        "Use at least 12 characters."
-    );
-    let password = Zeroizing::new(password);
+    match &sign_in {
+        SignIn::Password(password) => ensure!(
+            password.chars().count() >= 12,
+            "Use at least 12 characters."
+        ),
+        #[cfg(target_os = "macos")]
+        SignIn::Account(_) => {}
+    }
     let size = capture::dimensions(profile)?;
-    let identity = auth::identity()?;
+    // macOS asks for this permission now, not when somebody is waiting.
+    #[cfg(target_os = "macos")]
+    if control {
+        use anyhow::Context as _;
+        Controller::new(true, crate::layout::Layout::new(size)).context(
+            "Allow BreezeRDP under System Settings, Privacy & Security, Accessibility, and start sharing again",
+        )?;
+    }
+    let identity = match &sign_in {
+        SignIn::Password(_) => auth::identity()?,
+        #[cfg(target_os = "macos")]
+        SignIn::Account(_) => kept(&crate::trust::config_file("host")?)?,
+    };
     let listener = TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
     lifecycle.send(Status::Listening(addr, auth::format_pin(&identity.pin)));
@@ -208,14 +314,27 @@ pub async fn serve(
     } else {
         "VIEW ONLY"
     };
-    println!("BreezeRDP   {mode}   {addr}   user breeze");
-    println!(
-        "On the viewer, run\nbreezerdp connect {} --port {} --pin {}",
-        addr.ip(),
-        addr.port(),
-        auth::format_pin(&identity.pin)
-    );
-    println!("Share the password through a private channel. Press Ctrl+C here to stop.");
+    match &sign_in {
+        SignIn::Password(_) => {
+            println!("BreezeRDP   {mode}   {addr}   user breeze");
+            println!(
+                "On the viewer, run\nbreezerdp connect {} --port {} --pin {}",
+                addr.ip(),
+                addr.port(),
+                auth::format_pin(&identity.pin)
+            );
+            println!("Share the password through a private channel. Press Ctrl+C here to stop.");
+        }
+        #[cfg(target_os = "macos")]
+        SignIn::Account(guard) => {
+            println!("BreezeRDP   {mode}   {addr}   user {}", guard.user);
+            println!(
+                "Sign in with that user's password on this Mac. Certificate {}",
+                auth::format_pin(&identity.pin)
+            );
+            println!("Press Ctrl+C here to stop.");
+        }
+    }
     let run = async {
         loop {
             let (stream, peer) = tokio::select! {
@@ -242,7 +361,7 @@ pub async fn serve(
             if let Err(e) = Box::pin(connection(
                 stream,
                 &identity,
-                password.to_string(),
+                sign_in.clone(),
                 input,
                 display,
                 &lifecycle,

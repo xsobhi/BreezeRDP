@@ -232,6 +232,8 @@ struct Sharing {
     events: Receiver<Status>,
     worker: Option<thread::JoinHandle<()>>,
     invitation: String,
+    /// The certificate, where a client asks about it.
+    pin: String,
     peer: Option<SocketAddr>,
     traffic: String,
     stopping: bool,
@@ -290,6 +292,27 @@ enum Tab {
     Advanced,
 }
 
+/// Where others reach this computer, as a proposal. Asking for the way out
+/// sends nothing.
+fn own_address() -> String {
+    let out = || -> std::io::Result<IpAddr> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        socket.connect("192.0.2.1:9")?;
+        Ok(socket.local_addr()?.ip())
+    };
+    let found = cfg!(target_os = "macos").then(out).and_then(Result::ok);
+    let found = found.filter(|ip| host::local_address(*ip));
+    found.map_or_else(|| "127.0.0.1".into(), |ip| ip.to_string())
+}
+
+/// The name that goes with the password of this computer's user.
+fn own_name() -> String {
+    #[cfg(target_os = "macos")]
+    return crate::mac::user::name().unwrap_or_default();
+    #[cfg(not(target_os = "macos"))]
+    String::new()
+}
+
 struct Desktop {
     /// A pairing link somebody opened or pasted. Nothing happens before a yes.
     offered: Option<Link>,
@@ -299,6 +322,8 @@ struct Desktop {
     bind_port: String,
     budget: String,
     control: bool,
+    /// Whoever signs in here uses the name and password of this Mac's user.
+    account: bool,
     /// The quality of the desktop shared here.
     profile: Profile,
     page: Page,
@@ -345,10 +370,11 @@ impl Default for Desktop {
             check: None,
             check_since: Instant::now(),
             question: None,
-            address: "127.0.0.1".into(),
+            address: own_address(),
             bind_port: SHARED_PORT.to_string(),
             budget: String::new(),
-            control: false,
+            control: cfg!(target_os = "macos"),
+            account: cfg!(target_os = "macos"),
             profile: Profile::Balanced,
             page: Page::Main,
             options: false,
@@ -685,12 +711,20 @@ impl Desktop {
             Some(value)
         };
         ensure!(
-            self.secret.chars().count() >= 12,
+            self.account || self.secret.chars().count() >= 12,
             "Use a new sharing password of at least 12 characters."
         );
         let profile = self.profile;
         let allow = self.control;
         let secret = std::mem::take(&mut self.secret);
+        #[cfg(target_os = "macos")]
+        let sign_in = if self.account {
+            host::SignIn::account()?
+        } else {
+            host::SignIn::Password(secret)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let sign_in = host::SignIn::Password(secret);
         let (tx, events) = mpsc::channel();
         let control = Control::reporting(tx.clone());
         let lifecycle = control.clone();
@@ -704,12 +738,7 @@ impl Desktop {
                         .enable_all()
                         .build()?;
                     rt.block_on(Box::pin(host::serve(
-                        bind,
-                        profile,
-                        secret.to_string(),
-                        allow,
-                        limit,
-                        lifecycle,
+                        bind, profile, sign_in, allow, limit, lifecycle,
                     )))
                 };
                 let status = match run() {
@@ -723,6 +752,7 @@ impl Desktop {
             events,
             worker: Some(worker),
             invitation: String::new(),
+            pin: String::new(),
             peer: None,
             traffic: String::new(),
             stopping: false,
@@ -762,6 +792,10 @@ impl Desktop {
             let mut closed = false;
             loop {
                 match active.events.try_recv() {
+                    Ok(Status::Listening(a, pin)) if self.account => {
+                        active.invitation = a.to_string();
+                        active.pin = pin;
+                    }
                     Ok(Status::Listening(a, pin)) => {
                         active.invitation = format!(
                             "breezerdp connect {} --port {} --pin {pin}",
@@ -776,7 +810,11 @@ impl Desktop {
                         active.traffic.clear();
                     }
                     Ok(Status::Stopped) => {
-                        self.info = "Sharing stopped. The invitation has expired.".into();
+                        self.info = if self.account {
+                            "Sharing stopped.".into()
+                        } else {
+                            "Sharing stopped. The invitation has expired.".into()
+                        };
                         closed = true;
                         break;
                     }
@@ -795,7 +833,7 @@ impl Desktop {
             }
             if closed {
                 self.sharing = None;
-                self.control = false;
+                self.control = self.account;
             }
         }
         let mut ready = false;

@@ -1,6 +1,6 @@
 //! Who is at the door. Wrong passwords and unfinished sign-ins are counted for
 //! each visitor, so that nobody can lock out anybody else.
-use crate::session::Tries;
+use crate::tries::Tries;
 use std::{
     collections::HashMap,
     fmt,

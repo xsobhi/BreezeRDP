@@ -52,6 +52,21 @@ breezerdp host --bind 192.168.1.25:3390 --profile slow --control
 
 The default bind address is `127.0.0.1:3390`. The app accepts specific loopback, private, IPv6 ULA and shared-address-space interfaces. It does not configure the system RDP service, firewall or router. Keep port 3390 off the public internet.
 
+## Sharing a Mac
+
+On a Mac, sign-in uses the name and password of the Mac user who runs BreezeRDP. Choose **Share this computer**: the address on your network, port 3390 and mouse and keyboard control are filled in. **Start sharing** asks macOS for Screen Recording and Accessibility the first time. Allow BreezeRDP under **System Settings**, **Privacy & Security**, and start sharing again. On the other computer enter the shown address, your Mac user name and your Mac password. Remote Desktop Connection of Windows can connect as well.
+
+```sh
+/Applications/BreezeRDP.app/Contents/MacOS/breezerdp host --bind 192.168.1.25:3390 --control --system-password
+```
+
+- The password goes to the Mac inside TLS, macOS checks it, and nothing of it is stored. NLA cannot do that, so clients that insist on NLA cannot sign in. The certificate stays the same: compare its fingerprint when a client first asks, because whoever you accept there gets this password.
+- After five wrong passwords in a row, sign-in closes for that address for a minute, then for longer each time.
+- Untick **Sign in as … with this Mac's password**, or leave out `--system-password`, for a temporary password and an invitation as on other systems.
+- The Mac has to be signed in and unlocked. The display stays on while somebody is connected. Sharing ends with the window and does not start by itself.
+- Video is made and shown by the media engine of the Mac (VideoToolbox, H.264).
+- Builds without an Apple certificate count as a new program after each update, so macOS asks for the permissions again.
+
 ## Windows connections
 
 For a Windows PC that already runs Remote Desktop Services, the existing service handles Windows sign-in, session switching and disconnected desktops. The cross-platform viewer can connect to that service with `breezerdp connect`. See [existing servers](#connecting-to-an-existing-rdp-server) below.
@@ -217,7 +232,7 @@ The executable is in `target/release`. To package a release locally, run `bash p
 | Platform | Capture and input | Verification |
 | --- | --- | --- |
 | Windows | Windows Graphics Capture or GDI and standard desktop input | Built on Windows 11 x64. Captured a visible 1920×1080 desktop and decoded a 1024×576 version over an authenticated loopback session. Input tests use a test receiver. |
-| macOS | ScreenCaptureKit and Accessibility input | Requires Screen Recording permission and Accessibility for control. Pending hardware tests. |
+| macOS | ScreenCaptureKit and Accessibility input | Requires Screen Recording permission and Accessibility for control. Built and tested on an M4 with macOS 27: sign-in, and video over an authenticated loopback session with made-up pictures. Capture of a real screen and input are pending. |
 | Linux X11 | XCap and X11 input | Use an existing desktop or launch a virtual one. CI exercises capture, click and key input on virtual X11 displays. |
 | Linux Wayland | Experimental view-only capture through the compositor or portal | Use X11 for control. Portal availability depends on the desktop. |
 
@@ -225,7 +240,7 @@ Windows capture requires a connected desktop. If `check` reports a solid-color f
 
 One primary display and one viewer are supported. Restart the host after changing display topology. Common physical keys use the host keyboard layout. International input, shortcuts reserved by the OS, several monitors and high-DPI scaling need more testing.
 
-Files on the clipboard work in the Windows viewer only. Microphone, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard, sound, UDP or H.264. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
+Files on the clipboard work in the Windows viewer only. Microphone, printer and drive redirection are not implemented. A shared BreezeRDP desktop offers no clipboard, sound or UDP, and H.264 only from a Mac. Full-screen motion can be bandwidth intensive. No Windows feature or latency parity is claimed.
 
 ## Project components
 

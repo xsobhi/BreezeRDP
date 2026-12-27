@@ -11,9 +11,9 @@ use crate::{
     displays,
     gfx::Graphics,
     host::local_address,
+    host_sound::Sound,
     layout::Layout,
     seat::{Input, Left, Seat},
-    host_sound::Sound,
     x11,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -52,12 +52,8 @@ const FIRST_SIZE: DesktopSize = DesktopSize {
     height: 1080,
 };
 const NO_CODES: &str = "Codes after the password work only with --system-password. Turn them off with: breezerdp session code --off";
-/// Wrong passwords in a row before sign-in is closed for a while.
-const TRIES: u32 = 5;
 /// A screensaver waits a minute at least.
 const AWAKE: Duration = Duration::from_secs(50);
-const SHUT: Duration = Duration::from_secs(60);
-const SHUT_LONGEST: Duration = Duration::from_secs(900);
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -709,32 +705,6 @@ pub fn keyboard(display: &str, chosen: Option<&str>, windows: u32, repeats: bool
     quietly("xset", &["-display", display, "r", "rate", delay, "30"]);
 }
 
-/// Counts wrong passwords. All clients count together: through a tunnel they
-/// have one address, and there is only one account to guess.
-#[derive(Default)]
-pub struct Tries {
-    wrong: u32,
-    shut: Option<Instant>,
-}
-
-impl Tries {
-    pub fn result(&mut self, right: bool, now: Instant) {
-        if right {
-            *self = Self::default();
-            return;
-        }
-        self.wrong += 1;
-        if self.wrong >= TRIES {
-            let longer = 1 << (self.wrong - TRIES).min(8);
-            self.shut = Some(now + (SHUT * longer).min(SHUT_LONGEST));
-        }
-    }
-
-    pub fn closed(&self, now: Instant) -> bool {
-        self.shut.is_some_and(|until| now < until)
-    }
-}
-
 struct Door {
     tries: Tries,
     seat: Arc<Seat>,
@@ -980,30 +950,6 @@ fn own_password(dir: &Path) -> Result<Credentials> {
         password: password.to_owned(),
         domain: None,
     })
-}
-
-#[test]
-fn wrong_passwords_close_the_door() {
-    let start = Instant::now();
-    let mut tries = Tries::default();
-    for _ in 1..TRIES {
-        tries.result(false, start);
-        assert!(!tries.closed(start));
-    }
-    tries.result(false, start);
-    assert!(tries.closed(start) && tries.closed(start + SHUT / 2));
-    let later = start + SHUT;
-    assert!(!tries.closed(later));
-    // Still guessing: closed at once, for longer.
-    tries.result(false, later);
-    assert!(tries.closed(later + SHUT));
-    for _ in 0..40 {
-        tries.result(false, later);
-    }
-    assert!(!tries.closed(later + SHUT_LONGEST));
-    tries.result(true, later);
-    tries.result(false, later);
-    assert!(!tries.closed(later));
 }
 
 #[test]

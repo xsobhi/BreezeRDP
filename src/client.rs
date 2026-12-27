@@ -120,7 +120,7 @@ fn experience(profile: Profile) -> (ConnectionType, PerformanceFlags) {
     }
 }
 
-/// H.264 is offered only with the decoder that Windows brings along. Without
+/// H.264 is offered only with the decoder that Windows or macOS brings along. Without
 /// one the server uses its other codecs, which IronRDP decodes itself.
 pub fn h264() -> Option<Box<dyn H264Decoder>> {
     #[cfg(windows)]
@@ -132,6 +132,9 @@ pub fn h264() -> Option<Box<dyn H264Decoder>> {
             Err(e) => eprintln!("No H.264: {e}"),
         }
     }
+    #[cfg(target_os = "macos")]
+    return Some(Box::new(crate::mac::decode::Decoder::new()));
+    #[cfg(not(target_os = "macos"))]
     None
 }
 
@@ -356,7 +359,10 @@ fn logon_error(error: ConnectorError, nla: bool) -> anyhow::Error {
             "The computer does not allow this account to sign in remotely."
         }
         _ if nla => "The computer ended the sign-in. Check the user name and password.",
-        _ => "The computer ended the connection while the desktop was starting.",
+        // Without NLA a server says no in many ways, often just by leaving.
+        _ => {
+            "The computer ended the connection while the desktop was starting. Check the user name and password."
+        }
     };
     anyhow::Error::new(error).context(words)
 }

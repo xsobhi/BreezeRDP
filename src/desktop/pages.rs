@@ -174,7 +174,19 @@ impl Desktop {
         } else {
             "View only"
         });
-        if ready {
+        if ready && self.account {
+            look::title(ui, "Computer");
+            ui.label(Text::new(&active.invitation).monospace());
+            look::title(ui, "User name");
+            ui.label(Text::new(own_name()).monospace());
+            look::title(ui, "Password");
+            ui.label("The one of that user on this Mac");
+            look::title(ui, "Fingerprint of the certificate (SHA-256)");
+            if let Ok(pin) = crate::auth::parse_pin(&active.pin) {
+                ui.label(Text::new(trust::readable(&pin)).monospace().size(12.));
+            }
+            look::note(ui, "The other device asks about it the first time.");
+        } else if ready {
             look::title(ui, "Invitation");
             ui.label(Text::new(&active.invitation).monospace().size(12.));
             if look::button(ui, "Copy invitation", 0.).clicked() {
@@ -206,11 +218,18 @@ impl Desktop {
             ui,
             if self.local_only() {
                 "This address is for local use or an SSH tunnel. To connect from another device directly, use this computer's private LAN or VPN address."
+            } else if self.account {
+                "Whoever knows your password on this Mac can sign in from your network. Your primary display will be visible until you stop sharing."
             } else {
                 "Share your invitation only with a trusted viewer. Your primary display will be visible until you stop sharing."
             },
         );
         let first = std::mem::take(&mut self.focus);
+        if cfg!(target_os = "macos") {
+            let text = format!("Sign in as {} with this Mac's password", own_name());
+            look::check(ui, &mut self.account, &text);
+        }
+        let account = self.account;
         for (n, (label, value, hint, secret)) in [
             (
                 "Address:",
@@ -228,6 +247,7 @@ impl Desktop {
             ("Limit:", &mut self.budget, "Automatic, or kbit/s", false),
         ]
         .into_iter()
+        .filter(|row| !(row.3 && account))
         .enumerate()
         {
             let edit = look::row(ui, label, |ui| look::edit(ui, label, value, hint, secret));

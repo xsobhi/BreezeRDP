@@ -81,6 +81,9 @@ ironrdp-cliprdr-native = "0.10"
 iroh-relay = { version = "=1.7.0", features = ["server"] }
 ironrdp-server = { version = "0.15", default-features = false, features = ["egfx"] }
 futures-util = "0.3"
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 x11rb = { version = "0.13", features = ["damage", "randr", "shm", "xfixes", "xkb", "xtest"] }

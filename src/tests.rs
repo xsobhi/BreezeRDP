@@ -177,7 +177,7 @@ async fn scenario<const WIDTH: u16, const HEIGHT: u16>(case: Case) -> Result<()>
         Box::pin(host::connection(
             tcp,
             &identity,
-            password,
+            password.into(),
             Recorder(keys),
             display,
             &control,

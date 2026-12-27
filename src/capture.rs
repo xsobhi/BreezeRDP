@@ -169,6 +169,14 @@ fn sample(image: RgbaImage, size: DesktopSize) -> Vec<u8> {
     if image.dimensions() == (w, h) {
         image.into_raw()
     } else {
+        #[cfg(target_os = "macos")]
+        {
+            let (from, to) = (image.dimensions(), (w as usize, h as usize));
+            let from = (from.0 as usize, from.1 as usize);
+            if let Some(scaled) = crate::mac::scale(image.as_raw(), from, to) {
+                return scaled;
+            }
+        }
         imageops::resize(&image, w, h, imageops::FilterType::Nearest).into_raw()
     }
 }
@@ -207,10 +215,13 @@ impl Display {
             Source::Seat(_) => anyhow::bail!("A seat is read directly"),
             Source::Desktop => {
                 let (tx, rx) = watch::channel(Arc::default());
+                let wake = self.graphics.wake.clone();
                 std::thread::Builder::new()
                     .name("capture".into())
                     .spawn(move || {
-                        if let Err(e) = capture_loop(size, tx, delay) {
+                        #[cfg(target_os = "macos")]
+                        crate::mac::hurry();
+                        if let Err(e) = capture_loop(size, tx, delay, &wake) {
                             eprintln!("Capture stopped: {e:#}");
                         }
                     })?;
@@ -347,10 +358,12 @@ fn capture_loop(
     size: DesktopSize,
     tx: watch::Sender<Snapshot>,
     delay: Arc<AtomicU64>,
+    wake: &crate::gfx::Wake,
 ) -> Result<()> {
     let m = primary()?;
     let bounds = (m.width()?, m.height()?);
-    let stream = Stream::new(&m, (1000 / delay.load(Ordering::Relaxed).max(1)) as u32)?;
+    let pace = delay.load(Ordering::Relaxed).max(1);
+    let stream = Stream::new(&m, (1000 / pace) as u32)?;
     let mut first = true;
     let mut initial_blank = None;
     let opened = Instant::now();
@@ -393,6 +406,12 @@ fn capture_loop(
         let frame = sample(image, size);
         if tx.send(Arc::new(frame)).is_err() {
             break;
+        }
+        wake.set();
+        // The system sends no more than `pace` there. Waiting again would only
+        // make its next picture old.
+        if cfg!(target_os = "macos") && ms <= pace {
+            continue;
         }
         std::thread::sleep(Duration::from_millis(ms).saturating_sub(start.elapsed()));
     }

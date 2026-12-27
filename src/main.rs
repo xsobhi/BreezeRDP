@@ -19,7 +19,7 @@ mod door;
 // The viewer on Windows needs only the names. The rest is for other systems.
 #[allow(dead_code)]
 mod files;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod film;
 mod flow;
 #[cfg(any(windows, test))]
@@ -28,7 +28,8 @@ mod fullscreen;
 mod gfx;
 #[cfg(test)]
 mod gfx_tests;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod guests;
 mod host;
 #[cfg(target_os = "linux")]
@@ -39,6 +40,8 @@ mod input;
 mod late;
 mod layout;
 mod link;
+#[cfg(target_os = "macos")]
+mod mac;
 mod meter;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod monitors;
@@ -71,6 +74,8 @@ mod tiles;
 mod transfer;
 #[cfg(test)]
 mod transfer_tests;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod tries;
 mod trust;
 mod udp;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -116,6 +121,10 @@ enum Command {
         /// Select the resolution and maximum frame rate
         #[arg(long, value_enum, default_value_t)]
         profile: Profile,
+        /// Sign in with the name and password of the Mac user who runs this
+        #[cfg(target_os = "macos")]
+        #[arg(long)]
+        system_password: bool,
     },
     /// A desktop of its own on this computer that stays when you disconnect
     #[cfg(target_os = "linux")]
@@ -231,22 +240,35 @@ fn main() -> Result<()> {
             max_kbps,
             control,
             profile,
+            #[cfg(target_os = "macos")]
+            system_password,
         } => {
             ensure!(
                 host::local_address(bind.ip()),
                 "Use a specific loopback, LAN or VPN interface. Public and wildcard listeners are disabled."
             );
-            let password = rpassword::prompt_password(
-                "Set a temporary sharing password (12+ characters, separate from your OS password): ",
-            )?;
-            ensure!(
-                password.chars().count() >= 12,
-                "Sharing password must be at least 12 characters"
-            );
+            let ask = || -> Result<host::SignIn> {
+                let password = rpassword::prompt_password(
+                    "Set a temporary sharing password (12+ characters, separate from your OS password): ",
+                )?;
+                ensure!(
+                    password.chars().count() >= 12,
+                    "Sharing password must be at least 12 characters"
+                );
+                Ok(password.into())
+            };
+            #[cfg(target_os = "macos")]
+            let sign_in = if system_password {
+                host::SignIn::account()?
+            } else {
+                ask()?
+            };
+            #[cfg(not(target_os = "macos"))]
+            let sign_in = ask()?;
             rt.block_on(Box::pin(host::serve(
                 bind,
                 profile,
-                password,
+                sign_in,
                 control,
                 max_kbps,
                 host::Control::default(),

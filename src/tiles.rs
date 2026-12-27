@@ -679,7 +679,7 @@ impl Canvas {
     }
 
     /// It does not work. What was left to the video is looked at again.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn no_films(&mut self) {
         (self.films, self.film) = (false, None);
         for tile in &mut self.tiles {
@@ -688,7 +688,7 @@ impl Canvas {
     }
 
     /// Where a video plays now.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn film(&self) -> Option<Rect> {
         self.film.map(|f| f.area)
     }

@@ -214,7 +214,7 @@ impl Painter {
             drawing: None,
             shown: Vec::new(),
             ahead: HashMap::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             film: None,
             trust: (0., Instant::now()),
             totals: Totals::default(),
@@ -228,6 +228,8 @@ impl Painter {
         let thread = std::thread::Builder::new()
             .name("graphics".into())
             .spawn(move || {
+                #[cfg(target_os = "macos")]
+                crate::mac::hurry();
                 if let Err(e) = work.run() {
                     eprintln!("Desktop sharing stopped: {e:#}");
                 }
@@ -392,7 +394,7 @@ struct Work {
     /// the time of the last change they contain.
     ahead: HashMap<(usize, usize), ([Vec<u8>; 3], Quality, Instant)>,
     /// The video that plays, its place and the surface it is decoded on.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     film: Option<(crate::film::Film, Rect, u16)>,
     /// Bytes per second it may count on, and since when. It needs less than
     /// the line has, so only trying shows that there is more.
@@ -760,7 +762,7 @@ impl Work {
                 }
                 busy = now.elapsed();
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if canvas.film().is_none()
                 && let Some((_, _, old)) = self.film.take()
             {
@@ -832,12 +834,12 @@ impl Work {
             " (progressive {rough}, H.264 {}, small cache {})",
             able.avc420, able.small_cache
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let films = able.avc420 && crate::film::available();
         drop(server);
         let mut canvas = Canvas::new(size.width.into(), size.height.into(), slots);
         canvas.rough = rough;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             canvas.films = films;
         }
@@ -847,7 +849,7 @@ impl Work {
 
     fn resize(&mut self, canvas: &mut Canvas, size: DesktopSize) -> Result<()> {
         canvas.resized(size.width.into(), size.height.into());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.film = None;
         }
@@ -937,7 +939,7 @@ impl Work {
             batch.photos.push((picture, rect, quality));
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Op::Film { area, rects } = op {
             self.photos(batch)?;
             if let Err(e) = self.play(batch, canvas, area, rects) {
@@ -1029,7 +1031,7 @@ impl Work {
 
     /// The next picture of a video. It is decoded on a surface of its own and
     /// only what changed in it is copied to the desktop.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn play(
         &mut self,
         batch: &mut Batch,
