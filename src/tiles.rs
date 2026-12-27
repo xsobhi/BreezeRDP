@@ -275,6 +275,8 @@ pub struct Canvas {
     pub stages: bool,
     /// Compressed text takes about this many bytes per run of colour.
     pub run_bytes: f64,
+    /// The client is far away. In a house a slow line only means a busy computer.
+    pub far: bool,
     /// Where the user points. What is near it gets sharp first.
     pub focus: Option<(usize, usize)>,
     /// Bytes for a pixel of an exact photo.
@@ -326,6 +328,7 @@ impl Canvas {
             stages: false,
             run_bytes: 1.5,
             focus: None,
+            far: false,
             photo_bytes: PHOTO_BYTES,
             scene: None,
             later: Vec::new(),
@@ -345,6 +348,7 @@ impl Canvas {
             photo_bytes: self.photo_bytes,
             stages: self.stages,
             focus: self.focus,
+            far: self.far,
             ..Self::new(width, height, 0)
         };
     }
@@ -1525,7 +1529,8 @@ impl Canvas {
                 }
                 // The last bit of a photo is most of its bytes, and can hardly
                 // be seen. A thin line has better things to do, or costs money.
-                if !quick
+                if self.far
+                    && !quick
                     && goal == Quality::Exact
                     && (tile.kind, tile.quality) == (Kind::Photo, Quality::Fine)
                     && speed.is_some_and(|s| s < THIN)
@@ -1858,6 +1863,7 @@ mod tests {
         // Larger than what comes at once anyway.
         const THREAD: f64 = 25_000.;
         let mut rig = Rig::new(W, H, 100);
+        rig.canvas.far = true;
         rig.show(&photo(5), THREAD);
         rig.rest_at(THREAD);
         let used = &rig.client.log;

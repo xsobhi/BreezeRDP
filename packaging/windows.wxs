@@ -6,7 +6,7 @@
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
              Description="BreezeRDP" Comments="Remote desktop viewer and host" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of BreezeRDP is already installed." />
-    <MediaTemplate EmbedCab="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Icon Id="breeze.ico" SourceFile="packaging\icon.ico" />
     <Property Id="ARPPRODUCTICON" Value="breeze.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/xsobhi/BreezeRDP" />
