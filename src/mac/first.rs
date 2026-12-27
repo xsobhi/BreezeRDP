@@ -30,9 +30,11 @@ unsafe extern "C" {
     static kSecAttrAccount: Ref;
     static kSecValueData: Ref;
     static kSecReturnData: Ref;
+    static kSecReturnRef: Ref;
     fn SecItemAdd(item: Ref, out: *mut Ref) -> i32;
     fn SecItemCopyMatching(query: Ref, out: *mut Ref) -> i32;
-    fn SecItemDelete(query: Ref) -> i32;
+    fn SecKeychainItemDelete(item: Ref) -> i32;
+    fn SecKeychainSetUserInteractionAllowed(yes: u8) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -63,6 +65,11 @@ fn entry<T>(user: &str, more: &[(Ref, Ref)], act: impl FnOnce(Ref) -> T) -> T {
         ]
     };
     all.extend(more);
+    // An updated BreezeRDP is another program for the keychain, which would ask
+    // the user, while nobody may be there. Without an answer the hash is made
+    // again at the next sign-in.
+    // SAFETY: a setting of this process.
+    unsafe { SecKeychainSetUserInteractionAllowed(0) };
     act(dictionary(&all).get())
 }
 
@@ -86,8 +93,17 @@ fn load(user: &str) -> Option<Hash> {
 }
 
 fn delete(user: &str) {
-    // SAFETY: the query lives through the call. Fine if there is none.
-    entry(user, &[], |query| unsafe { SecItemDelete(query) });
+    let mut found = null();
+    // SAFETY: what is found belongs to us. SecItemDelete would leave what an
+    // earlier version put there, and this takes it away.
+    unsafe {
+        entry(user, &[(kSecReturnRef, yes_no(true))], |query| {
+            SecItemCopyMatching(query, &mut found)
+        });
+        if let Some(found) = Owned::new(found) {
+            SecKeychainItemDelete(found.get());
+        }
+    }
 }
 
 fn save(user: &str, hash: &str) {
@@ -225,4 +241,17 @@ fn the_keychain_keeps_it() {
     again.forget();
     assert_eq!(kept, Some(hash("right one")));
     assert!(load(user).is_none());
+    // What another program put there can be replaced, but not read. Nobody is
+    // asked, so it does not take long.
+    let start = Instant::now();
+    let put = std::process::Command::new("security")
+        .args(["add-generic-password", "-s", SERVICE, "-a", user])
+        .args(["-w", &hash("another")])
+        .status();
+    assert!(put.unwrap().success());
+    assert!(load(user).is_none());
+    save(user, &hash("right one"));
+    assert_eq!(load(user), Some(hash("right one")));
+    delete(user);
+    assert!(start.elapsed() < Duration::from_secs(5));
 }
