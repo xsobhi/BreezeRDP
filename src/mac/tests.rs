@@ -8,6 +8,7 @@ use crate::{
     layout::Layout,
 };
 use anyhow::{Context, Result, ensure};
+use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder};
 use ironrdp_server::DesktopSize;
 use std::{
     sync::Arc,
@@ -441,4 +442,101 @@ async fn the_silent_block_nobody_and_the_last_to_sign_in_stays() {
     let count = |wanted: fn(&host::Status) -> bool| seen.iter().filter(|s| wanted(s)).count();
     assert_eq!(count(|s| matches!(s, host::Status::Connected(_))), 2);
     assert_eq!(count(|s| matches!(s, host::Status::Waiting)), 2);
+}
+
+/// A decoder that shows the picture it is tested with and never another one.
+pub struct Blind;
+
+impl H264Decoder for Blind {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        if data == include_bytes!("../probe.h264") {
+            return super::decode::Decoder::new().decode(data);
+        }
+        Err(DecoderError::msg("No picture"))
+    }
+}
+
+/// Its decoder comes from the environment, so it gets a process of its own.
+#[test]
+fn a_video_that_is_not_decoded_is_not_black() {
+    let name = "mac::tests::a_video_for_a_blind_decoder";
+    let done = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored"])
+        .env("BREEZERDP_NO_PICTURES", "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&done.stdout);
+    assert!(done.status.success() && said.contains("1 passed"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "started by the test above"]
+async fn a_video_for_a_blind_decoder() {
+    let film = |n: usize| {
+        let mut page = vec![255_u8; W * H * 4];
+        for (i, pixel) in page.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % W, i / W);
+            if (128..640).contains(&x) && (128..512).contains(&y) {
+                let wave = |v: usize| 80 + (v % 160) as u8;
+                *pixel = [wave(x + n * 9), wave(y + n * 5), wave(x + y), 255];
+            }
+        }
+        Arc::new(page)
+    };
+    let identity = auth::identity().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (frames, rx) = watch::channel(film(0));
+    let size = (W as u16, H as u16);
+    let layout = Layout::new(DesktopSize {
+        width: size.0,
+        height: size.1,
+    });
+    let display = Display {
+        layout: layout.clone(),
+        max_kbps: None,
+        source: Source::Test(rx, size),
+        profile: Profile::Native,
+        bytes: Arc::default(),
+        metrics: Arc::default(),
+        started: Arc::default(),
+        refresh: Arc::default(),
+        graphics: Default::default(),
+    };
+    let control = host::Control::default();
+    let serve = async {
+        let (tcp, _) = listener.accept().await?;
+        let door = SignIn::Account(super::user::tests::guard());
+        let input = Controller::new(false, layout)?;
+        let host = host::connection(tcp, &identity, door, input, display, &control, false);
+        Box::pin(host).await
+    };
+    let view = async {
+        let mut session =
+            Box::pin(client::connect(options(port, identity.pin, "right one"))).await?;
+        let mut tick = tokio::time::interval(Duration::from_millis(33));
+        let (start, mut n, mut shown) = (Instant::now(), 0, false);
+        while start.elapsed() < Duration::from_secs(4) {
+            tokio::select! {
+                _ = tick.tick() => {
+                    n += 1;
+                    frames.send_replace(film(n));
+                }
+                outputs = session.read() => {
+                    session.outputs(outputs?).await?;
+                    let pixels = session.image.data().as_chunks::<4>().0;
+                    let black = pixels.iter().filter(|p| p[..3] == [0; 3]).count();
+                    shown |= black == 0;
+                    ensure!(!shown || black == 0, "{black} black pixels");
+                }
+            }
+        }
+        ensure!(shown, "nothing was shown");
+        session.close().await
+    };
+    let seen = tokio::select! {
+        end = serve => end.context("The host ended first").and(Err(anyhow::anyhow!("ended"))),
+        seen = view => seen,
+    };
+    seen.unwrap();
 }

@@ -188,7 +188,9 @@ impl RttEstimator {
     pub(crate) fn limit_backoff(&mut self) {
         let waited = self.rto;
         self.recompute_rto();
-        self.rto = waited.min(MAX_BACKOFF.max(self.rto));
+        // Without a measurement there is no own RTO, only the wait so far.
+        let own = self.srtt.map_or(Duration::ZERO, |_| self.rto);
+        self.rto = waited.min(MAX_BACKOFF.max(own));
     }
 
     /// Recompute RTO from SRTT and RTTVAR, applying floor and ceiling.

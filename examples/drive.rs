@@ -1,10 +1,10 @@
 //! Drives the library API the Android app uses, one command per input line.
 //! For tests against private servers: `drive HOST PORT USER TRUSTED_FILE`,
 //! password on the first line. A certificate question is answered with yes.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn main() {}
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() -> anyhow::Result<()> {
     use breezecore::{Desktop, Event, Input, Options, Profile};
     use std::{io::BufRead, path::PathBuf, time::Duration};

@@ -128,6 +128,10 @@ fn experience(profile: Profile) -> (ConnectionType, PerformanceFlags) {
 /// H.264 is offered only with the decoder that Windows, macOS or the phone brings
 /// along. Without one the server uses its other codecs, which IronRDP decodes itself.
 pub fn h264() -> Option<Box<dyn H264Decoder>> {
+    #[cfg(all(test, target_os = "macos"))]
+    if std::env::var_os("BREEZERDP_NO_PICTURES").is_some() {
+        return Some(Box::new(crate::mac::tests::Blind));
+    }
     #[cfg(windows)]
     {
         use ironrdp_egfx_native::{MediaFoundationH264Decoder, YuvMatrix};

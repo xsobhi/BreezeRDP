@@ -234,6 +234,13 @@ impl Pacer {
         speed * self.delay().as_secs_f64() * gain + self.margin(urgent)
     }
 
+    /// How long the oldest one on its way has waited for the client.
+    pub fn waited(&self, now: Instant) -> Duration {
+        self.flights
+            .front()
+            .map_or(Duration::ZERO, |f| now.saturating_duration_since(f.sent))
+    }
+
     /// How long until more may leave, if no confirmation is needed for that.
     pub fn pause(&self, urgent: bool) -> Option<Duration> {
         let urgent = urgent || self.grown.is_some();

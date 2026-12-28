@@ -8,7 +8,7 @@ pub mod open;
 pub mod pointer;
 pub mod screen;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 pub mod toolbox;
 pub mod unlock;
 pub mod user;

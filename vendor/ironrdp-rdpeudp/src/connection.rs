@@ -1961,7 +1961,13 @@ impl RdpeudpConnection {
     /// threshold in `LossDetector` is computed from an RTO that
     /// `RttEstimator::on_timeout` has already doubled and so always sits
     /// ahead of the elapsed time.
-    fn declare_oldest_pending_lost(&mut self) {
+    ///
+    /// BreezeRDP: and with it everything else that has waited as long. After a
+    /// line was gone for a moment nothing comes back that could show the rest
+    /// as lost. It then counted as on its way, left no room in the congestion
+    /// window, and one packet for each timeout made a picture stand still for
+    /// minutes.
+    fn declare_oldest_pending_lost(&mut self, now: MonotonicInstant) {
         let Some(send_window) = self.send_window.as_ref() else {
             return;
         };
@@ -1972,7 +1978,16 @@ impl RdpeudpConnection {
         };
 
         trace!(data_seq = oldest, "Retransmit timer expired on oldest pending packet");
+        let rto = self.effective_rto();
+        let late: Vec<u64> = send_window
+            .pending_entries()
+            .filter(|entry| entry.data_seq != oldest && now.duration_since(entry.sent_at) >= rto)
+            .map(|entry| entry.data_seq)
+            .collect();
         self.declare_lost(oldest);
+        for data_seq in late {
+            self.declare_lost(data_seq);
+        }
     }
 
     /// Update the retransmit timer based on send window state.
@@ -2391,7 +2406,7 @@ impl RdpeudpConnection {
 
         // Before the backoff, which moves the threshold this would be
         // measured against out of reach. See `declare_oldest_pending_lost`.
-        self.declare_oldest_pending_lost();
+        self.declare_oldest_pending_lost(now);
 
         // Apply exponential backoff
         self.rtt.on_timeout();
@@ -3346,6 +3361,65 @@ mod v1_tests {
         assert!(decoded.header.flags.contains(V1Flags::ACK));
         assert_eq!(decoded.header.sn_source_ack, REMOTE_ISN);
         conn
+    }
+
+    /// BreezeRDP: the line is gone from `gone` on, for a moment, while much is
+    /// on its way. Returns when the last of it arrived.
+    fn after_a_moment_without_a_line(log_window_size: u8, gone: u64, moment: u64) -> u64 {
+        let config = || ConnectionConfig {
+            cookie_hash: Some([7; 32]),
+            log_window_size,
+            ..Default::default()
+        };
+        let mut client = RdpeudpConnection::connect(config(), at(0)).unwrap();
+        let syn = client.poll_transmit(at(0)).unwrap();
+        let syn: V1Datagram = decode(&syn.contents).unwrap();
+        let mut both = [client, RdpeudpConnection::accept(config(), &syn, at(0)).unwrap()];
+        let mut line = alloc::collections::VecDeque::<(u64, usize, Vec<u8>)>::new();
+        let (mut sent, mut got, mut last) = (0, 0, 0);
+        for now in 0..gone + 60_000 {
+            while line.front().is_some_and(|(due, ..)| *due <= now) {
+                let (_, to, mut wire) = line.pop_front().unwrap();
+                both[to].handle_datagram(&mut wire, at(now)).unwrap();
+            }
+            // The first packet of the client completes the handshake.
+            if now == 100 {
+                both[0].send(vec![1]).unwrap();
+            }
+            if (200..gone + 50).contains(&now) && both[1].send(vec![1; 3000]).is_ok() {
+                sent += 3000;
+            }
+            for side in 0..2 {
+                if both[side].poll_timeout().is_some_and(|due| due <= at(now)) {
+                    both[side].handle_timeout(at(now));
+                }
+                while let Some(event) = both[side].poll_event() {
+                    if let (0, Event::DataReceived(data)) = (side, event) {
+                        got += data.len();
+                        last = now;
+                    }
+                }
+                while let Some(out) = both[side].poll_transmit(at(now)) {
+                    if !(gone..gone + moment).contains(&now) {
+                        line.push_back((now + 55, 1 - side, out.contents));
+                    }
+                }
+            }
+        }
+        assert!(sent > 0 && got == sent, "{got} of {sent}");
+        last - gone - moment
+    }
+
+    #[test]
+    fn a_moment_without_a_line_costs_little_more_than_that() {
+        for log_window_size in [6, 10, 12] {
+            for gone in [1000, 3000] {
+                for moment in [300, 700, 2500] {
+                    let took = after_a_moment_without_a_line(log_window_size, gone, moment);
+                    assert!(took < 6000, "{log_window_size} {gone} {moment}: {took} ms");
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! The connection core as a library: the same files the viewer is built from,
 //! plus a small session API for other front ends (Android). Not built on
-//! Windows, where the core also asks the viewer's window for its size.
-#![cfg(not(windows))]
+//! Windows, where the core also asks the viewer's window for its size, and not
+//! on a Mac, where it takes the decoder of the program.
+#![cfg(not(any(windows, target_os = "macos")))]
 // The library uses part of what the program needs.
 #![allow(dead_code)]
 

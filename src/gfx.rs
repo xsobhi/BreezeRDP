@@ -54,6 +54,9 @@ use tokio::sync::{mpsc::UnboundedSender, watch};
 const FRAME: Duration = Duration::from_millis(16);
 /// A delay that no network in a house has.
 const FAR: Duration = Duration::from_millis(40);
+/// Pictures that take longer than this to be confirmed are worth a line in the
+/// log.
+const STUCK: Duration = Duration::from_secs(5);
 /// A client offers the tiles it kept right after the pipeline opens.
 const OFFER: Duration = Duration::from_secs(3);
 
@@ -672,7 +675,7 @@ impl Work {
         let layout = self.display.layout.clone();
         let mut canvas = Canvas::new(0, 0, 0);
         let (mut opened, mut looked, mut busy) = (0, None::<Instant>, Duration::ZERO);
-        let mut hidden = None::<Instant>;
+        let (mut hidden, mut stuck) = (None::<Instant>, false);
         while !self.stop.load(Ordering::Acquire) {
             let news = {
                 let mut news = self.link.news.lock().unwrap();
@@ -760,7 +763,15 @@ impl Work {
                     self.ahead.insert((rect.x, rect.y), made);
                     continue;
                 }
-                self.link.wake.wait(self.pacer.pause(true));
+                let pause = self.pacer.pause(true);
+                self.link.wake.wait(Some(pause.unwrap_or(STUCK)));
+                let waited = self.pacer.waited(Instant::now());
+                if waited < STUCK {
+                    stuck = false;
+                } else if !stuck {
+                    stuck = true;
+                    println!("No picture was confirmed for {} s", waited.as_secs());
+                }
                 continue;
             }
             let mut batch = Batch::default();
@@ -1068,6 +1079,7 @@ impl Work {
     ) -> Result<()> {
         use crate::film::{Film, size};
         use ironrdp_egfx::pdu::Avc420Region;
+        let main = self.surface;
         let time = self.started.elapsed().as_millis() as u32;
         let speed = self.pacer.speed().unwrap_or(125_000.);
         let more = 1. + self.trust.1.elapsed().as_secs_f64().min(1.) * 0.1;
@@ -1086,7 +1098,11 @@ impl Work {
                     s.delete_surface(old);
                 }
                 id = s.create_surface(width as u16, height as u16);
-                None
+                // It would be black until the first picture is decoded, and
+                // some decoders are late with that one or leave it out.
+                let start = vec![Point { x: 0, y: 0 }];
+                s.try_send_surface_to_surface(main, edges(area), id?, start, time)
+                    .ok()
             })?;
             #[cfg(target_os = "macos")]
             let film = if self.link.hevc.load(Ordering::Acquire) {
@@ -1119,7 +1135,6 @@ impl Work {
                 Avc420Region::new(e.left, e.top, e.right, e.bottom, 26, 100)
             })
             .collect();
-        let main = self.surface;
         // Nothing in it is worth compressing.
         let mut sent = self.queue(batch, false, |s| {
             s.try_send_avc420_frame(id, &data, &regions, time).ok()
