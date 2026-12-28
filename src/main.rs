@@ -314,7 +314,22 @@ fn main() -> Result<()> {
                 udp,
             };
             let lifecycle = host::Control::default();
-            rt.block_on(Box::pin(host::serve(bind, sign_in, offer, lifecycle)))
+            #[cfg(target_os = "macos")]
+            let guard = match &sign_in {
+                host::SignIn::Account(guard) => Some(guard.clone()),
+                host::SignIn::Password(_) => None,
+            };
+            let end = rt.block_on(Box::pin(host::serve(bind, sign_in, offer, lifecycle)));
+            #[cfg(target_os = "macos")]
+            if let Some(guard) = guard
+                && end.is_ok()
+                && host::AGAIN.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(
+                    anyhow::Error::new(guard.restart()).context("The update does not start")
+                );
+            }
+            end
         }
         Command::Connect {
             host,

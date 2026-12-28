@@ -185,6 +185,11 @@ impl Guard {
         }
     }
 
+    /// See `First::restart`.
+    pub fn restart(&self) -> std::io::Error {
+        self.first.restart()
+    }
+
     /// Too many wrong passwords came from there.
     pub fn closed(&self, from: IpAddr) -> bool {
         let from = Visitor::Address(home(from));

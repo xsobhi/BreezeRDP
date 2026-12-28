@@ -59,7 +59,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -490,6 +490,10 @@ pub async fn everybody(
     tokio::task::LocalSet::new().run_until(door).await;
 }
 
+/// Sharing ended only to go on with the program that lies in our place now.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub static AGAIN: AtomicBool = AtomicBool::new(false);
+
 pub async fn serve(
     bind: SocketAddr,
     sign_in: SignIn,
@@ -625,8 +629,24 @@ pub async fn serve(
     if lifecycle.events.is_some() {
         return run.await;
     }
+    // For whoever puts an update in our place.
+    #[cfg(target_os = "macos")]
+    let mut replaced = {
+        use tokio::signal::unix::{SignalKind, signal};
+        signal(SignalKind::user_defined1())?
+    };
+    #[cfg(target_os = "macos")]
+    let replaced = replaced.recv();
+    #[cfg(not(target_os = "macos"))]
+    let replaced = std::future::pending::<Option<()>>();
     tokio::select! {
         result=&mut run=>result,
+        _=replaced=>{
+            lifecycle.stop();
+            let result=run.await;
+            AGAIN.store(true, Ordering::Release);
+            result
+        }
         signal=tokio::signal::ctrl_c()=>{
             signal?;
             lifecycle.stop();

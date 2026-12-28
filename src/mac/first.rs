@@ -8,8 +8,17 @@ use ironrdp_server::Credentials;
 use md4::{Digest, Md4};
 use std::{
     collections::HashMap,
+    io::{Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
+    process::Command,
     ptr::null,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -121,6 +130,41 @@ fn save(user: &str, hash: &str) {
     }
 }
 
+/// Names the pipe with the hash to a BreezeRDP that takes the place of this one.
+const PASSED: &str = "BREEZERDP_PASSED";
+
+/// The end of a pipe that has the hash in it. It stays open for the next
+/// program, and only for that one.
+fn pass(hash: &str) -> std::io::Result<OwnedFd> {
+    let (read, mut write) = std::io::pipe()?;
+    // Fits into the pipe, so nobody has to read yet.
+    write.write_all(hash.as_bytes())?;
+    // SAFETY: a setting of an open pipe.
+    if unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFD, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(read.into())
+}
+
+fn passed(pipe: OwnedFd) -> Option<Hash> {
+    let mut hash = Zeroizing::new(String::with_capacity(32));
+    let read = std::fs::File::from(pipe).take(33).read_to_string(&mut hash);
+    let whole = hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    (read.is_ok() && whole).then_some(hash)
+}
+
+/// What the BreezeRDP before this one knew. Only for the first who asks.
+fn inherited() -> Option<Hash> {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    let pipe: i32 = std::env::var(PASSED).ok()?.parse().ok()?;
+    if pipe < 3 || ASKED.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    // SAFETY: `restart` left it open for this, and nobody else uses it.
+    let open = unsafe { libc::fcntl(pipe, libc::F_GETFD) } != -1;
+    open.then(|| passed(unsafe { OwnedFd::from_raw_fd(pipe) }))?
+}
+
 /// Off, for this run only, or in the keychain.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Keep {
@@ -139,13 +183,38 @@ pub struct First {
 
 impl First {
     pub fn new(user: &str, keep: Keep) -> Self {
-        let hash = (keep == Keep::Keychain).then(|| load(user)).flatten();
+        let hash = (keep == Keep::Keychain).then(|| {
+            let hash = inherited().inspect(|hash| save(user, hash));
+            hash.or_else(|| load(user))
+        });
+        let hash = hash.flatten();
         Self {
             user: user.into(),
             keep,
             hash: Mutex::new(hash),
             refused: Mutex::default(),
         }
+    }
+
+    /// Become the program that lies in our place now. The keychain would not
+    /// give an updated one the hash, and Remote Desktop, which sends no
+    /// password without NLA, could not sign in. Returns only if that fails.
+    pub fn restart(&self) -> std::io::Error {
+        let program = match std::env::current_exe() {
+            Ok(program) => program,
+            Err(e) => return e,
+        };
+        let mut next = Command::new(program);
+        next.args(std::env::args_os().skip(1)).env_remove(PASSED);
+        let hash = self.hash.lock().unwrap().clone();
+        let pipe = match hash.map(|hash| pass(&hash)).transpose() {
+            Ok(pipe) => pipe,
+            Err(e) => return e,
+        };
+        if let Some(pipe) = &pipe {
+            next.env(PASSED, pipe.as_raw_fd().to_string());
+        }
+        next.exec()
     }
 
     /// Not wanted any more, so nothing stays behind.
@@ -205,6 +274,22 @@ impl First {
 fn hashes_as_windows_does() {
     // From MS-NLMP 4.2.2.1.2.
     assert_eq!(*hash("Password"), "a4f49c406510bdcab6824ee7c30fd852");
+}
+
+#[test]
+fn the_next_program_gets_it_and_no_other() {
+    let known = hash("right one");
+    let pipe = pass(&known).unwrap();
+    // As a program that is started with it sees it.
+    let said = Command::new("/bin/sh")
+        .args(["-c", &format!("cat <&{}", pipe.as_raw_fd())])
+        .output()
+        .unwrap();
+    assert_eq!(said.stdout, known.as_bytes());
+    assert_eq!(passed(pass(&known).unwrap()), Some(known));
+    for wrong in ["", "short", &"x".repeat(32), &"a".repeat(33)] {
+        assert_eq!(passed(pass(wrong).unwrap()), None);
+    }
 }
 
 #[test]
